@@ -1,0 +1,75 @@
+name: Sync Upstream & Auto Build
+
+on:
+  schedule:
+    # 每天 UTC 20:00（北京时间次日 04:00）自动检查上游更新
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '即使上游无新提交也强制重新编译发布'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: mwrt-sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync from Jack-bin183/Mwrt-Mu5250
+    runs-on: ubuntu-24.04
+    outputs:
+      updated: ${{ steps.sync.outputs.updated }}
+      new_commits: ${{ steps.sync.outputs.new_commits }}
+    steps:
+      - name: Checkout fork main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream main
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/Jack-bin183/Mwrt-Mu5250.git
+          git fetch upstream main
+
+          NEW_COMMITS="$(git rev-list --count HEAD..upstream/main)"
+          echo "new_commits=${NEW_COMMITS}" >> "$GITHUB_OUTPUT"
+
+          if [ "$NEW_COMMITS" = "0" ]; then
+            echo "上游 Jack-bin183/Mwrt-Mu5250 暂无新提交，跳过同步与编译。"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "检测到上游有 ${NEW_COMMITS} 个新提交，正在合并到 main..."
+          git log --oneline HEAD..upstream/main
+
+          if ! git merge --no-edit -m "chore: sync upstream Jack-bin183/Mwrt-Mu5250 ($(git rev-parse --short upstream/main))" upstream/main; then
+            echo "::error::合并上游提交时发生冲突，请本地手动处理冲突后推送。"
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push origin main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "已成功同步上游更新并推送到 origin/main，接下来自动触发编译与发布。"
+
+  build:
+    name: Auto Build & Release after Sync
+    needs: sync
+    if: needs.sync.outputs.updated == 'true' || inputs.force_build == true
+    uses: ./.github/workflows/build-and-release.yml
+    with:
+      checkout_ref: main
+    secrets: inherit
