@@ -81,9 +81,9 @@ PYEOF
 echo "==> Installing honk + doona + tailscale + LuCI Chinese packages via host apk ..."
 SUDO=""
 [ "$(id -u)" = "0" ] || SUDO="sudo"
-$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --no-scripts update
-$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --no-scripts --allow-untrusted add "$TMP_KMOD_APK"
-$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --no-scripts add \
+$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic update
+$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --scripts=no --allow-untrusted add "$TMP_KMOD_APK"
+$SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --scripts=no add \
     vmlinux-btf-builtin@daeuniverse \
     honk@daeuniverse \
     luci-app-honk@daeuniverse \
