@@ -18,6 +18,20 @@ on:
         type: boolean
         required: false
         default: false
+  workflow_call:
+    inputs:
+      release_tag:
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        required: false
+        type: boolean
+        default: false
+      checkout_ref:
+        required: false
+        type: string
+        default: 'main'
 
 concurrency:
   group: mwrt-build-${{ github.ref }}
@@ -43,6 +57,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
 
       - name: Validate encrypted stock firmware & secret
         env:
@@ -166,7 +182,7 @@ jobs:
           SHA256="$(awk '{print $1}' release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256)"
           SIZE_BYTES="$(stat -c%s release/mwrt-u60pro-7.3.9-installer.tar.gz)"
           BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          COMMIT_SHA="${{ github.sha }}"
+          COMMIT_SHA="$(git rev-parse HEAD)"
           COMMIT_MSG="$(git log -1 --pretty=%s)"
 
           cat > release/release-info.json <<EOF
@@ -229,7 +245,7 @@ jobs:
             release/release-info.json \
             --title "Mwrt U60 Pro ${TAG}" \
             --notes-file /tmp/release-notes.md \
-            --target "${{ github.sha }}" \
+            --target "$(git rev-parse HEAD)" \
             $PRERELEASE_FLAG
 
       - name: Update release branch with latest installer & metadata
