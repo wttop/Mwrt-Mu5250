@@ -140,9 +140,17 @@ install_stock_devui_hook() {
 if [ ! -f /tmp/u60-allow-diag-usb ]; then
 	case "${2:-}:${3:-}" in
 		0x0016:*|0x16:*|16:*|22:*|*:*diag*)
-			[ -f /sys/class/android_usb/android0/usb_op ] && echo 2 > /sys/class/android_usb/android0/usb_op 2>/dev/null || :
-			export from_adb="${from_adb:-y}"
-			exec /tmp/.u60-stock-ui/usb_switch.orig "0x19d2" "0x1405" "ecm" "${4:-MU5250}"
+			# USB-debug compositions include diag *and* ffs (ADB), e.g. rndis_gsi,diag,serial,modem,mass_storage,ffs,dpl,qdss.
+			# Redirecting them to the ECM-only 0x1405 hides ADB, so let requests that ask for ffs/adb reach stock usb_switch.
+			case "${3:-}" in
+				*ffs*|*adb*)
+					;;
+				*)
+					[ -f /sys/class/android_usb/android0/usb_op ] && echo 2 > /sys/class/android_usb/android0/usb_op 2>/dev/null || :
+					export from_adb="${from_adb:-y}"
+					exec /tmp/.u60-stock-ui/usb_switch.orig "0x19d2" "0x1405" "ecm" "${4:-MU5250}"
+					;;
+			esac
 			;;
 	esac
 fi

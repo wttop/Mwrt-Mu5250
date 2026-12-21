@@ -278,14 +278,63 @@ done
 [ -x "${HOST_ROOT}/sbin/abctl" ] || die "缺少高通 A/B 槽位控制程序 ${HOST_ROOT}/sbin/abctl"
 [ -x "$STOCK_LOADER" ] || die "缺少原厂运行库加载器 $STOCK_LOADER"
 
-# 校验 A 槽 system_a 完整性（确保 A 槽始终具备可独立启动的原厂系统）
+# 校验 A 槽 system_a 完整性与原厂固件版本（仅允许 V1.0.0B31 底包刷入，非 B31 直接中止）
+_sysa_ver=""
 _sysa_chk="/tmp/.mwrt-sysa-$$"
 mkdir -p "$_sysa_chk"
 if mount -t ext4 -o ro,noload /dev/mmcblk0p59 "$_sysa_chk" 2>/dev/null; then
-	[ -x "$_sysa_chk/sbin/procd" ] || { umount "$_sysa_chk" 2>/dev/null || :; die "A 槽 system_a 缺少 /sbin/procd，中止刷入以保护双系统切换能力。"; }
+	[ -x "$_sysa_chk/sbin/procd" ] || { umount "$_sysa_chk" 2>/dev/null || :; rmdir "$_sysa_chk" 2>/dev/null || :; die "A 槽 system_a 缺少 /sbin/procd，中止刷入以保护双系统切换能力。"; }
+	if [ -f "$_sysa_chk/etc/config/zwrt_common_info" ]; then
+		_sysa_ver="$(awk -F"'" '/wa_inner_version|integrate_version/ {if ($2 != "") {print $2; exit}}' "$_sysa_chk/etc/config/zwrt_common_info" 2>/dev/null || :)"
+	fi
 	umount "$_sysa_chk" 2>/dev/null || :
+else
+	rmdir "$_sysa_chk" 2>/dev/null || :
+	die "无法以只读方式挂载 A 槽 /dev/mmcblk0p59 校验原厂固件版本，已中止刷入。"
 fi
 rmdir "$_sysa_chk" 2>/dev/null || :
+
+_zov_ver=""
+_zov_chk="/tmp/.mwrt-zov-$$"
+mkdir -p "$_zov_chk"
+if mount -t ext4 -o ro,noload /dev/mmcblk0p64 "$_zov_chk" 2>/dev/null; then
+	if [ -f "$_zov_chk/etc-upper_a/config/zwrt_common_info" ]; then
+		_zov_ver="$(awk -F"'" '/wa_inner_version|integrate_version/ {if ($2 != "") {print $2; exit}}' "$_zov_chk/etc-upper_a/config/zwrt_common_info" 2>/dev/null || :)"
+	fi
+	umount "$_zov_chk" 2>/dev/null || :
+fi
+rmdir "$_zov_chk" 2>/dev/null || :
+
+if [ "$IN_MWRT" = "0" ]; then
+	_live_ver="$(stock_uci_get zwrt_common_info.common_config.wa_inner_version)"
+	[ -n "$_live_ver" ] || _live_ver="$(stock_uci_get zwrt_common_info.common_config.integrate_version)"
+else
+	_live_ver=""
+fi
+
+STOCK_FW_VER="${_zov_ver:-${_sysa_ver:-$_live_ver}}"
+case "$STOCK_FW_VER" in
+	*B31) ;;
+	*)
+		die "检测到 A 槽原厂固件版本为 [${STOCK_FW_VER:-未知}]（非 B31）！Mwrt 7.3.9 双槽主线固件仅在 V1.0.0B31 原厂底包实测通过，为避免变砖已中止安装。请先在原厂系统中升级至 B31 固件；若仅想无刷写尝鲜体验，建议使用单用户态项目: https://github.com/Jack-bin183/openwrt-Mu5250"
+		;;
+esac
+if [ -n "$_sysa_ver" ]; then
+	case "$_sysa_ver" in
+		*B31) ;;
+		*)
+			die "检测到 A 槽底层 system_a 分区版本为 [$_sysa_ver]（非 B31）！为避免引导不兼容变砖已中止安装。请确保 A 槽为完整 B31 原厂系统，或使用免刷分区方案: https://github.com/Jack-bin183/openwrt-Mu5250"
+			;;
+	esac
+fi
+if [ "$IN_MWRT" = "0" ] && [ -n "$_live_ver" ]; then
+	case "$_live_ver" in
+		*B31) ;;
+		*)
+			die "当前正在运行的原厂系统版本为 [$_live_ver]（非 B31）！请先在原厂系统升级至 B31 并确保当前处于 A 槽 B31 系统后再安装。"
+			;;
+	esac
+fi
 
 VOICE_CAPABLE=1
 for _vreq in "${HOST_ROOT}/usr/lib/libdiag.so.1" "${HOST_ROOT}/usr/bin/diag-router" "${HOST_ROOT}/usr/bin/agm_server" "${HOST_ROOT}/usr/bin/csd_server"; do
@@ -314,7 +363,7 @@ case "${AVAIL_KB:-0}" in ''|*[!0-9]*) AVAIL_KB=0 ;; esac
 if [ "$AVAIL_KB" -gt 0 ] && [ "$AVAIL_KB" -lt 262144 ]; then
 	die "/data 分区剩余空间不足 (当前 $((AVAIL_KB / 1024)) MB，至少需要 256 MB)。"
 fi
-ok "设备预检通过 (型号: ${MODEL:-MU5250} | 当前内核: $KREL | /data 可用: $((AVAIL_KB / 1024)) MB)。"
+ok "设备预检通过 (型号: ${MODEL:-MU5250} | 原厂底包: $STOCK_FW_VER | 当前内核: $KREL | /data 可用: $((AVAIL_KB / 1024)) MB)。"
 
 IS_UPGRADE=0
 if [ -L "$CUSTOM_BASE/current" ] && [ -d "$CUSTOM_BASE/current/etc/config" ] && [ "$RESET_CONFIG" = "0" ]; then

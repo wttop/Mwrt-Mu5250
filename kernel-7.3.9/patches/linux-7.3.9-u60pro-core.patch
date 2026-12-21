@@ -3432,7 +3432,20 @@
  };
  
  enum ath12k_hw_rev {
-@@ -1314,6 +1315,17 @@
+@@ -512,6 +513,12 @@
+ 
+ 	/* peer addr based rhashtable list pointer */
+ 	struct rhash_head rhash_addr;
++
++	/* U60_ATH12K_SAME_PDEV_ROAM_EVICT: firmware peer & station slot were
++	 * already evicted when this client roamed onto another vdev of the
++	 * same pdev; delayed mac80211 teardown skips firmware/slot release.
++	 */
++	bool u60_roam_evicted;
+ };
+ 
+ struct ath12k_sta {
+@@ -1314,6 +1321,17 @@
  	return (struct ath12k_skb_rxcb *)skb->cb;
  }
  
@@ -3536,7 +3549,7 @@
  	enum ath12k_htc_ep_id eid;
  	struct completion htt_tgt_version_received;
  	u8 htt_tgt_ver_major;
-@@ -749,4 +751,24 @@
+@@ -749,4 +751,25 @@
  struct ath12k_tx_desc_info *ath12k_dp_get_tx_desc(struct ath12k_dp *dp,
  						  u32 desc_id);
  void ath12k_dp_reoq_lut_addr_reset(struct ath12k_dp *dp);
@@ -3554,6 +3567,7 @@
 +void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab);
 +void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart);
 +void ath12k_u60_wdi3_on_vdev_delete(struct ath12k_link_vif *arvif);
++void ath12k_u60_wdi3_on_peer_evicted(const u8 *addr);
 +void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 +				  struct ieee80211_vif *vif,
 +				  struct ieee80211_sta *sta,
@@ -3720,7 +3734,16 @@
  {
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -6992,7 +6992,9 @@
+@@ -6749,6 +6749,8 @@
+ 	lockdep_assert_wiphy(wiphy);
+ 
+ 	arsta = container_of(wk, struct ath12k_link_sta, update_wk);
++	if (arsta->u60_roam_evicted)
++		return;
+ 	sta = ath12k_ahsta_to_sta(arsta->ahsta);
+ 	arvif = arsta->arvif;
+ 	vif = ath12k_ahvif_to_vif(arvif->ahvif);
+@@ -6992,7 +6994,9 @@
  	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA && !sta->tdls)
  		return;
  
@@ -3731,7 +3754,138 @@
  
  	if (arvif->num_stations) {
  		arvif->num_stations--;
-@@ -7763,6 +7765,41 @@
+@@ -7017,7 +7021,8 @@
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+-	ath12k_mac_dec_num_stations(arvif, arsta);
++	if (!arsta->u60_roam_evicted)
++		ath12k_mac_dec_num_stations(arvif, arsta);
+ 
+ 	spin_lock_bh(&dp->dp_lock);
+ 
+@@ -7105,6 +7110,62 @@
+ 	return 0;
+ }
+ 
++/* U60_ATH12K_SAME_PDEV_ROAM_EVICT
++ *
++ * WCN7850 runs 2.4/5/6 GHz AP vdevs on a single pdev (one ar) and indexes
++ * ab->rhead_sta_addr and pdev firmware peers by client MAC. When a client
++ * roams between same-SSID vdevs before hostapd expires the old BSS station,
++ * evict the stale firmware peer, rhash entry, WDI3 route, and station count
++ * immediately so the new BSS association succeeds without waiting 5 minutes.
++ */
++static void ath12k_mac_u60_evict_stale_link_sta(struct ath12k *ar,
++						struct ath12k_link_vif *arvif,
++						struct ath12k_link_sta *arsta)
++{
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_link_vif *old_arvif;
++	struct ath12k_link_sta *old;
++	int ret;
++
++	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
++
++	spin_lock_bh(&ab->base_lock);
++	old = ath12k_link_sta_find_by_addr(ab, arsta->addr);
++	spin_unlock_bh(&ab->base_lock);
++
++	if (!old || old == arsta || old->u60_roam_evicted)
++		return;
++
++	old_arvif = old->arvif;
++	if (!old_arvif || old_arvif == arvif || old_arvif->ar != ar)
++		return;
++
++	if (ath12k_ahsta_to_sta(old->ahsta)->mlo ||
++	    ath12k_ahsta_to_sta(arsta->ahsta)->mlo)
++		return;
++
++	ath12k_info(ab, "roam: %pM moved vdev %d -> %d, evicting stale peer\n",
++		    old->addr, old_arvif->vdev_id, arvif->vdev_id);
++
++	old->u60_roam_evicted = true;
++	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &old->update_wk);
++
++	ath12k_dp_peer_cleanup(ar, old_arvif->vdev_id, old->addr);
++	ret = ath12k_peer_delete(ar, old_arvif->vdev_id, old->addr);
++	if (ret)
++		ath12k_warn(ab, "roam: failed to delete stale peer %pM vdev %d: %d\n",
++			    old->addr, old_arvif->vdev_id, ret);
++
++	ath12k_mac_dec_num_stations(old_arvif, old);
++
++	spin_lock_bh(&ab->base_lock);
++	if (ath12k_link_sta_find_by_addr(ab, old->addr) == old)
++		ath12k_link_sta_rhash_delete(ab, old);
++	spin_unlock_bh(&ab->base_lock);
++
++	ath12k_u60_wdi3_on_peer_evicted(old->addr);
++}
++
+ static int ath12k_mac_station_remove(struct ath12k *ar,
+ 				     struct ath12k_link_vif *arvif,
+ 				     struct ath12k_link_sta *arsta)
+@@ -7129,6 +7190,9 @@
+ 	if (sta->mlo)
+ 		return ret;
+ 
++	if (arsta->u60_roam_evicted)
++		goto post_remove;
++
+ 	ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
+ 
+ 	ret = ath12k_peer_delete(ar, arvif->vdev_id, arsta->addr);
+@@ -7139,13 +7203,14 @@
+ 		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "Removed peer: %pM for VDEV: %d\n",
+ 			   arsta->addr, arvif->vdev_id);
+ 
++post_remove:
+ 	ath12k_mac_station_post_remove(ar, arvif, arsta);
+ 
+ 	spin_lock_bh(&ar->ab->base_lock);
+ 
+-	/* To handle roaming and split phy scenario */
++	/* Only delete if the rhash slot still points to this exact arsta */
+ 	temp_arsta = ath12k_link_sta_find_by_addr(ar->ab, arsta->addr);
+-	if (temp_arsta && temp_arsta->arvif->ar == ar)
++	if (temp_arsta == arsta)
+ 		ath12k_link_sta_rhash_delete(ar->ab, arsta);
+ 
+ 	spin_unlock_bh(&ar->ab->base_lock);
+@@ -7170,6 +7235,9 @@
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
++	arsta->u60_roam_evicted = false;
++	ath12k_mac_u60_evict_stale_link_sta(ar, arvif, arsta);
++
+ 	ret = ath12k_mac_inc_num_stations(arvif, arsta);
+ 	if (ret) {
+ 		ath12k_warn(ab, "refusing to associate station: too many connected already (%d)\n",
+@@ -7361,6 +7429,10 @@
+ 	ath12k_dbg(ab, ATH12K_DBG_MAC, "mac handle link %u sta %pM state %d -> %d\n",
+ 		   arsta->link_id, arsta->addr, old_state, new_state);
+ 
++	if (arsta->u60_roam_evicted && new_state > old_state &&
++	    old_state != IEEE80211_STA_NOTEXIST)
++		return -ENOLINK;
++
+ 	/* IEEE80211_STA_NONE -> IEEE80211_STA_NOTEXIST: Remove the station
+ 	 * from driver
+ 	 */
+@@ -7422,7 +7494,8 @@
+ 	 */
+ 	} else if (old_state == IEEE80211_STA_AUTHORIZED &&
+ 		   new_state == IEEE80211_STA_ASSOC) {
+-		ath12k_mac_station_unauthorize(ar, arvif, arsta);
++		if (!arsta->u60_roam_evicted)
++			ath12k_mac_station_unauthorize(ar, arvif, arsta);
+ 
+ 	/* IEEE80211_STA_ASSOC -> IEEE80211_STA_AUTH: disassoc peer connected to
+ 	 * AP/mesh/ADHOC vif type.
+@@ -7763,6 +7836,41 @@
  	return 0;
  }
  
@@ -3762,7 +3916,7 @@
 +
 +		spin_lock_bh(&rb_ar->ab->base_lock);
 +		temp_arsta = ath12k_link_sta_find_by_addr(rb_ar->ab, rb_arsta->addr);
-+		if (temp_arsta && temp_arsta->arvif->ar == rb_ar)
++		if (temp_arsta == rb_arsta)
 +			ath12k_link_sta_rhash_delete(rb_ar->ab, rb_arsta);
 +		spin_unlock_bh(&rb_ar->ab->base_lock);
 +
@@ -3773,7 +3927,7 @@
  int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
  			    struct ieee80211_vif *vif,
  			    struct ieee80211_sta *sta,
-@@ -7894,29 +7931,41 @@
+@@ -7894,29 +8002,41 @@
  	}
  
  	/* Handle all the other state transitions in generic way */
@@ -3833,7 +3987,7 @@
  		}
  	}
  
-@@ -7951,6 +8000,9 @@
+@@ -7951,6 +8071,9 @@
  		ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
  	}
  
@@ -3843,7 +3997,7 @@
  	ret = 0;
  	goto exit;
  
-@@ -8221,29 +8273,37 @@
+@@ -8221,29 +8344,37 @@
  	if (WARN_ON(ahsta->links_map == 0))
  		return -EINVAL;
  
@@ -3900,7 +4054,7 @@
  		}
  	}
  
-@@ -9619,6 +9679,18 @@
+@@ -9619,6 +9750,18 @@
  		if (link != IEEE80211_LINK_UNSPECIFIED)
  			return link;
  
@@ -3919,7 +4073,7 @@
  		return ahvif->deflink.link_id;
  	}
  
-@@ -9934,6 +10006,10 @@
+@@ -9934,6 +10077,10 @@
  		return -EINVAL;
  	}
  
@@ -3930,7 +4084,7 @@
  	for_each_ar(ah, ar, i) {
  		ret = ath12k_mac_start(ar);
  		if (ret) {
-@@ -10085,6 +10161,12 @@
+@@ -10085,6 +10232,12 @@
  	for_each_ar(ah, ar, i)
  		ath12k_mac_stop(ar);
  
@@ -3943,7 +4097,7 @@
  	mutex_unlock(&ah->hw_mutex);
  }
  EXPORT_SYMBOL(ath12k_mac_op_stop);
-@@ -10207,10 +10289,11 @@
+@@ -10207,10 +10360,11 @@
  
  static void ath12k_mac_update_vif_offload(struct ath12k_link_vif *arvif)
  {
@@ -3956,7 +4110,7 @@
  	u32 param_id, param_value;
  	int ret;
  
-@@ -10222,6 +10305,18 @@
+@@ -10222,6 +10376,18 @@
  					IEEE80211_OFFLOAD_ENCAP_MCAST |
  					IEEE80211_OFFLOAD_ENCAP_4ADDR);
  
@@ -3975,7 +4129,7 @@
  	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
  		ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
  	else if (test_bit(ATH12K_FLAG_RAW_MODE, &ab->dev_flags))
-@@ -10256,6 +10351,9 @@
+@@ -10256,6 +10422,9 @@
  			    arvif->vdev_id, ret);
  		vif->offload_flags &= ~IEEE80211_OFFLOAD_DECAP_ENABLED;
  	}
@@ -3985,7 +4139,7 @@
  }
  
  void ath12k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
-@@ -10956,6 +11054,9 @@
+@@ -10956,6 +11125,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -3995,7 +4149,24 @@
  	reinit_completion(&ar->vdev_delete_done);
  
  	ret = ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
-@@ -11510,6 +11611,9 @@
+@@ -11146,9 +11318,15 @@
+ 	case IEEE80211_AMPDU_RX_START:
+ 		ret = ath12k_dp_rx_ampdu_start(ar, params, link_id);
+ 		break;
+-	case IEEE80211_AMPDU_RX_STOP:
++	case IEEE80211_AMPDU_RX_STOP: {
++		struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(params->sta);
++		struct ath12k_link_sta *arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
++
++		if (arsta && arsta->u60_roam_evicted)
++			return 0;
+ 		ret = ath12k_dp_rx_ampdu_stop(ar, params, link_id);
+ 		break;
++	}
+ 	case IEEE80211_AMPDU_TX_START:
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+ 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+@@ -11510,6 +11688,9 @@
  		ath12k_warn(ab, "failed to set txbf conf for vdev %d: %d\n",
  			    arvif->vdev_id, ret);
  
@@ -4005,7 +4176,7 @@
  	return 0;
  }
  
-@@ -14633,7 +14737,7 @@
+@@ -14633,7 +14814,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -4014,7 +4185,7 @@
  		}
  
  		goto out;
-@@ -14924,7 +15028,9 @@
+@@ -14924,7 +15105,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -5663,3 +5834,23 @@
  			return -EINVAL;
  
  		if (WARN_ON(!c->n_limits))
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.c
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
+@@ -594,7 +594,7 @@
+ 	 * already present
+ 	 */
+ 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id != hw_link_id)
++	if (temp_peer && temp_peer != peer)
+ 		ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
+ 
+ 	ret = ath12k_dp_link_peer_rhash_add(dp, peer);
+@@ -653,7 +653,7 @@
+ 
+ 	/* To handle roaming and split phy scenario */
+ 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id == hw_link_id)
++	if (temp_peer == peer)
+ 		ath12k_dp_link_peer_rhash_delete(dp, peer);
+ 
+ 	spin_unlock_bh(&dp->dp_lock);

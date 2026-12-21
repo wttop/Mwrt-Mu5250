@@ -15,6 +15,12 @@
 > [!IMPORTANT]
 > **Source-Only Distribution**: This repository distributes **pure source code only** — it does **not** include prebuilt binaries, firmware images, or online one-click flash links. You must extract the factory wireless calibration files from your own device, compile the firmware and dual-slot installer locally from source, and then flash your self-compiled bundle from **Stock OS**.
 
+> [!WARNING]
+> **Firmware Compatibility (`B31` Only) & Brick Risk Disclaimer**:
+> - This project has **ONLY been tested and verified on `V1.0.0B31` Stock firmware** (`u60-install.sh` strictly checks for `B31` and aborts installation on any other firmware version such as `B27` / `B28`). Compatibility on non-`B31` firmware is **not guaranteed**.
+> - Flashing custom `boot` partitions carries inherent **brick risks** — please evaluate carefully and proceed strictly at your own risk.
+> - **For casual / everyday users who simply want to try OpenWrt without flashing kernel partitions**, we strongly recommend using the zero-flash userspace project instead: **[https://github.com/Jack-bin183/openwrt-Mu5250](https://github.com/Jack-bin183/openwrt-Mu5250)**.
+
 ---
 
 ## WebUI Preview
@@ -84,7 +90,7 @@ cd Mwrt-Mu5250
 
 ### 2. Extract Factory Wireless Calibration & Firmware from Your U60 Pro
 
-Proprietary proprietary wireless blobs are not distributed in this repository. Connect your U60 Pro running **Stock OS** (compatible across Stock firmware versions such as `B27` / `B28` / `B31`, verifying the QCA 16-bit XOR checksum on `regdb.bin`) with root SSH enabled (default `192.168.0.1`) and run:
+Proprietary wireless blobs are not distributed in this repository. Connect your U60 Pro running **Stock OS `B31`** (verifying the QCA 16-bit XOR checksum on `regdb.bin`) with root SSH enabled (default `192.168.0.1`) and run:
 
 ```bash
 ./scripts/extract-stock-firmware.sh root@192.168.0.1
@@ -124,7 +130,7 @@ This script automatically builds everything from source:
 
 ## Step 2: Flash Your Self-Compiled Bundle from Stock OS
 
-> **Prerequisites**: Device booted into **Stock OS** on U60 Pro (`MU5250`), root SSH or WebSSH enabled, and battery ≥ 30%.
+> **Prerequisites**: Device booted into **Stock OS `V1.0.0B31`** on U60 Pro (`MU5250`) (non-`B31` versions are blocked automatically by the installer), root SSH or WebSSH enabled, and battery ≥ 30%.
 
 ### Option A: Offline Local Package Flash (Recommended)
 
