@@ -108,7 +108,7 @@ jobs:
           U60_FW_PASSPHRASE: ${{ secrets.U60_FW_PASSPHRASE }}
         run: |
           set -euo pipefail
-          TMP_FW="/mnt/u60-fw.tar.gz"
+          TMP_FW="$WORK_DIR/u60-fw.tar.gz"
           trap 'rm -f "$TMP_FW"' EXIT
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
             -in "$ENCRYPTED_FW_PATH" \
