@@ -38,7 +38,9 @@ def pack_ie(ie_id: int, payload: bytes) -> bytes:
 
 def build_board2(bdf_bytes: bytes, regdb_bytes: bytes) -> bytes:
     assert bdf_bytes[:4] == b"\x7fELF", "Expected ELF header on WCN7850 bdwlan.elf"
-    assert regdb_bytes[:2] == b"}{", "Expected 0x7b7d magic on WCN7850 regdb.bin"
+    assert len(regdb_bytes) >= 16 and (
+        regdb_bytes[:2] == b"}{" or regdb_bytes[2:4] == b"\x04\x00"
+    ), f"Unexpected WCN7850 regdb.bin header: {regdb_bytes[:4].hex()}"
 
     out = bytearray(pad4(ATH12K_BOARD_MAGIC))
 
