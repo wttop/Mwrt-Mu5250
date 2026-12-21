@@ -101,7 +101,13 @@ jobs:
             git curl wget rsync unzip xz-utils zstd file cpio bc \
             python3 python3-setuptools \
             libncurses-dev libssl-dev libelf-dev zlib1g-dev swig \
-            golang-go openssl ca-certificates
+            openssl ca-certificates
+
+      - name: Set up Go 1.24 (for better-speedtest)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
 
       - name: Decrypt & import stock WCN7850 firmware
         env:
@@ -149,6 +155,7 @@ jobs:
           restore-keys: |
             mwrt-dl-${{ env.OPENWRT_TAG }}-
             mwrt-dl-
+          save-always: true
 
       - name: Prepare OpenWrt source tree with shared dl cache
         run: |
