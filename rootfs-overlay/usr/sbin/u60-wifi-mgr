@@ -413,8 +413,19 @@ function read_factory_macs() {
 	let wtxt = fs.readfile('/proc/1/root/etc/config/wireless') || fs.readfile('/etc/config/wireless') || '';
 	let m2 = match(wtxt, /config wifi-iface 'main_2g'[\s\S]*?option macaddr '([0-9a-fA-F:]{17})'/);
 	let m5 = match(wtxt, /config wifi-iface 'main_5g'[\s\S]*?option macaddr '([0-9a-fA-F:]{17})'/);
-	let mac2 = m2 ? lc(m2[1]) : '02:52:50:00:01:fe';
-	let mac5 = m5 ? lc(m5[1]) : '02:52:50:00:02:fe';
+	let mac2 = m2 ? lc(m2[1]) : '';
+	let mac5 = m5 ? lc(m5[1]) : '';
+	if (!mac2 || !mac5) {
+		let p0 = lc(trim(fs.readfile(`/sys/class/ieee80211/${get_phy()}/macaddress`) || ''));
+		let pm = match(p0, /^([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2}):([0-9a-f]{2})$/);
+		if (pm && p0 != '00:00:00:00:00:00') {
+			let b3 = hex(pm[4]);
+			if (!mac2) mac2 = p0;
+			if (!mac5) mac5 = sprintf('%s:%s:%s:%02x:%s:%s', pm[1], pm[2], pm[3], (b3 ^ 0x08) & 0xff, pm[5], pm[6]);
+		}
+	}
+	if (!mac2) mac2 = '02:52:50:00:01:fe';
+	if (!mac5) mac5 = '02:52:50:00:02:fe';
 	if (mac2 == mac5) mac2 = '02:52:50:00:01:fe';
 	return { mac2, mac5 };
 }
@@ -442,7 +453,7 @@ function load_cfg() {
 		country_code: cc_val,
 		prefer_pair: g.prefer_pair || '2g_5g',
 		mlo_supported: is_mainline,
-		mlo: is_mainline ? ((g.mlo ?? '1') == '1') : false,
+		mlo: is_mainline ? ((g.mlo ?? '0') == '1') : false,
 		idle_off_min,
 		idle_sleeping: !!fs.access(IDLE_SLEEP_FILE),
 		repeater: {

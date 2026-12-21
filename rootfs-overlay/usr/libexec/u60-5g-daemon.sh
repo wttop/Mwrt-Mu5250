@@ -428,6 +428,27 @@ elif [ -s "$APN_CFG" ]; then
 	fi
 fi
 
+# Wait for NAS PS registration before launching WDS start_network so cold-boot RF search
+# never triggers transient QMI CallFailed (14) restart loops.
+nas_wait=0
+nas_logged=0
+while [ "$nas_wait" -lt 25 ]; do
+	if [ -f /data/openwrt-custom/state/mobile-data.disabled ] || [ -f /data/openwrt-custom/state/airplane-mode.enabled ]; then
+		exit 0
+	fi
+	nas_ss="$(qmicli --device=qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
+	if printf '%s\n' "$nas_ss" | grep -q "Registration state: 'registered'"; then
+		break
+	fi
+	if [ "$nas_logged" = "0" ]; then
+		log "Waiting for modem NAS network registration before WDS dial..."
+		nas_logged=1
+	fi
+	nas_wait=$((nas_wait + 1))
+	sleep 1 &
+	wait $! || exit 0
+done
+
 log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
 # shellcheck disable=SC2086
 /usr/sbin/u60-qmi-wwan --node=3 --ep-iface="$EP_IFACE" --mux-id="$MUX_ID" --profile="$PROFILE" --subscription="$SUB" \
@@ -436,13 +457,25 @@ log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$E
 	$COLD_FLAG --state-file="$STATE_FILE" &
 QMI_PID=$!
 
+dial_backoff_exit() {
+	_bk="$(cat /tmp/run/u60-5g.backoff 2>/dev/null || echo 1)"
+	[ "$_bk" -ge 1 ] 2>/dev/null || _bk=1
+	_nxt=$((_bk * 2))
+	[ "$_nxt" -le 16 ] || _nxt=16
+	printf '%s\n' "$_nxt" > /tmp/run/u60-5g.backoff
+	log "Backing off ${_nxt}s before next WDS dial attempt"
+	sleep "$_nxt" &
+	wait $! || exit 0
+	exit 1
+}
+
 # 4. Wait for READY=1 in state file
 ready=0
 for _i in $(seq 1 60); do
 	if ! kill -0 "$QMI_PID" 2>/dev/null; then
 		log "u60-qmi-wwan exited prematurely during connection setup"
 		wait "$QMI_PID" 2>/dev/null || :
-		exit 1
+		dial_backoff_exit
 	fi
 	if [ -f "$STATE_FILE" ] && grep -q '^READY=1$' "$STATE_FILE" 2>/dev/null; then
 		ready=1
@@ -454,8 +487,10 @@ done
 if [ "$ready" != "1" ]; then
 	log "Timed out waiting for 5G session READY=1"
 	kill -TERM "$QMI_PID" 2>/dev/null || :
-	exit 1
+	dial_backoff_exit
 fi
+
+rm -f /tmp/run/u60-5g.backoff
 
 # shellcheck disable=SC1090
 . "$STATE_FILE"
@@ -700,6 +735,12 @@ if ! grep -q '^# u60-repeater$' "$RESOLV_AUTO" 2>/dev/null; then
 	killall -HUP dnsmasq 2>/dev/null || :
 fi
 fi # end non-Ethernet L3 IP configuration
+
+/etc/init.d/firewall reload >/dev/null 2>&1 || :
+[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
+if [ -n "${CUR_IPA_IFIDX:-}" ] && [ "$CUR_IPA_IFIDX" != "0" ]; then
+	printf '%s\n' "$CUR_DPM_KEY" > /tmp/run/u60-dpm.ifindex 2>/dev/null || :
+fi
 
 # Signal u60-modemd to refresh QCI / AMBR / SIM / WAN state immediately on PDU session up
 : > /tmp/.u60-force-slow 2>/dev/null || :

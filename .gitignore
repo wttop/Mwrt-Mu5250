@@ -1,9 +1,9 @@
-build/
-bin/
-release/
-kernel-7.3.9/bin/
-kernel-7.3.9/fw/
-kernel-7.3.9/fw_raw/
+/build/
+/bin/
+/release/
+/kernel-7.3.9/bin/
+/kernel-7.3.9/fw/
+/kernel-7.3.9/fw_raw/
 *.img
 *.img.gz
 *.cpio

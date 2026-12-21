@@ -802,7 +802,9 @@ klog "Launching Mwrt 25.12.6 procd from $OWRT_RUN_ROOT via $UNSHARE_BIN"
     chmod 0755 "$R" 2>/dev/null || :
     mount --bind "$R" "$R"
     mount -t tmpfs -o mode=1777,nosuid,nodev,noatime,size=256M tmpfs "$R/tmp"
-    mkdir -p -m 0755 "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state"
+    mkdir -p -m 0755 "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state" "$R/tmp/resolv.conf.d"
+    [ -f "$R/tmp/resolv.conf.d/resolv.conf.auto" ] || : > "$R/tmp/resolv.conf.d/resolv.conf.auto"
+    ln -snf /tmp/resolv.conf.d/resolv.conf.auto "$R/tmp/resolv.conf"
     [ -f /tmp/.u60-usb-ids ] && cp -pf /tmp/.u60-usb-ids "$R/tmp/.u60-usb-ids" 2>/dev/null || :
     mount --bind /proc "$R/proc"
     mount --rbind /sys "$R/sys"
@@ -831,7 +833,9 @@ klog "Launching Mwrt 25.12.6 procd from $OWRT_RUN_ROOT via $UNSHARE_BIN"
             fi
         fi
     fi
-    if [ -x "$R/usr/sbin/hostapd" ]; then
+    # A bind mount follows hostapd -> wpad and would also intercept wpa_supplicant.
+    # u60-wifi-hapd.sh already strips vendor options from mainline AP configs.
+    if [ -x "$R/usr/sbin/hostapd" ] && [ ! -L "$R/usr/sbin/hostapd" ]; then
         mkdir -p "$R/tmp/.u60-hapd-orig"
         : > "$R/tmp/.u60-hapd-orig/hostapd"
         mount --bind "$R/usr/sbin/hostapd" "$R/tmp/.u60-hapd-orig/hostapd" 2>/dev/null || :
