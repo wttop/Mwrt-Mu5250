@@ -18,6 +18,16 @@ on:
         type: boolean
         required: false
         default: false
+      rebuild_openwrt:
+        description: '忽略缓存，强制从头重新编译 OpenWrt 基础系统（约 70 分钟）'
+        type: boolean
+        required: false
+        default: false
+      rebuild_kernel:
+        description: '忽略缓存，强制重新编译 Linux 7.3.9 内核镜像（约 10 分钟）'
+        type: boolean
+        required: false
+        default: false
   workflow_call:
     inputs:
       release_tag:
@@ -157,12 +167,35 @@ jobs:
             mwrt-dl-
           save-always: true
 
+      - name: Cache compiled OpenWrt base rootfs & toolchain (~70 min saved on hit)
+        id: openwrt-cache
+        if: inputs.rebuild_openwrt != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            /mnt/mwrt-work/openwrt/staging_dir
+            /mnt/mwrt-work/freetype-musl
+            build/openwrt-25.12.6-stage5-raw-rootfs.tar.gz
+            bin/procd
+            bin/dropbearconvert
+          key: mwrt-openwrt-base-${{ env.OPENWRT_TAG }}-${{ hashFiles('configs/u60-b31-stage5.config', 'patches/900-u60-subreaper-init.patch') }}
+
+      - name: Cache compiled Linux 7.3.9 BTF boot image (~10 min saved on hit)
+        id: kernel-cache
+        if: inputs.rebuild_kernel != true && inputs.rebuild_openwrt != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            kernel-7.3.9/mwrt-7.3.9-boot.img
+            rootfs-overlay/lib/modules/7.3.9-u60pro/modules.builtin.modinfo
+          key: mwrt-kernel-7.3.9-btf-${{ hashFiles('kernel-7.3.9/**', 'native-screen/**', 'configs/u60-b31-stage5.config', 'firmware/u60-fw.tar.gz.enc', 'src/u60-reboot-bootloader.c') }}
+
       - name: Prepare OpenWrt source tree with shared dl cache
+        if: steps.openwrt-cache.outputs.cache-hit != 'true' || inputs.rebuild_openwrt == true
         run: |
           set -euo pipefail
-          if [ ! -d "$OPENWRT_DIR/.git" ]; then
-            git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
-          fi
+          rm -rf "$OPENWRT_DIR"
+          git clone --depth 1 -b "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git "$OPENWRT_DIR"
           rm -rf "$OPENWRT_DIR/dl"
           ln -sfn "$OPENWRT_DL_CACHE" "$OPENWRT_DIR/dl"
 
@@ -182,8 +215,22 @@ jobs:
           ln -sfn ../init.d/u60-screen    rootfs-overlay/etc/rc.d/K12u60-screen
           ln -sfn ../init.d/u60-ncm-ready rootfs-overlay/etc/rc.d/S96u60-ncm-ready
 
+          BUILD_FLAGS=(--base-url "${{ steps.meta.outputs.base_url }}")
+          if [ "${{ steps.openwrt-cache.outputs.cache-hit }}" = "true" ] && \
+             [ -d "$OPENWRT_DIR/staging_dir" ] && \
+             [ -f "build/openwrt-25.12.6-stage5-raw-rootfs.tar.gz" ] && \
+             [ -f "bin/procd" ]; then
+            echo "==> [CACHE HIT] Reusing cached OpenWrt 25.12.6 toolchain & base rootfs (--bins-only)"
+            BUILD_FLAGS+=(--bins-only)
+          fi
+          if [ "${{ steps.kernel-cache.outputs.cache-hit }}" = "true" ] && \
+             [ -s "kernel-7.3.9/mwrt-7.3.9-boot.img" ]; then
+            echo "==> [CACHE HIT] Reusing cached Linux 7.3.9 BTF boot image (--skip-kernel)"
+            BUILD_FLAGS+=(--skip-kernel)
+          fi
+
           chmod +x scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh native-screen/build.sh
-          ./scripts/build-from-source.sh --base-url "${{ steps.meta.outputs.base_url }}"
+          ./scripts/build-from-source.sh "${BUILD_FLAGS[@]}"
 
           # Embed exact release tag into u60-install.sh banner without altering the tarball SHA256
           sed -i "s|^PKG_VERSION=.*|PKG_VERSION=\"${{ steps.meta.outputs.tag }}\"|" release/u60-install.sh
