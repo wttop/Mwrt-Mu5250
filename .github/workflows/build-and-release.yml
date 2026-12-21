@@ -229,11 +229,20 @@ jobs:
             BUILD_FLAGS+=(--skip-kernel)
           fi
 
-          chmod +x scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh native-screen/build.sh
+          chmod +x scripts/build-from-source.sh kernel-7.3.9/build_kernel_7_3_9.sh native-screen/build.sh scripts/inject-custom-apps.sh
           ./scripts/build-from-source.sh "${BUILD_FLAGS[@]}"
 
-          # Embed exact release tag into u60-install.sh banner without altering the tarball SHA256
-          sed -i "s|^PKG_VERSION=.*|PKG_VERSION=\"${{ steps.meta.outputs.tag }}\"|" release/u60-install.sh
+          # Pre-install honk (+ doona) and tailscale (+ LuCI Chinese UI) into rootfs & repack installer
+          ./scripts/inject-custom-apps.sh build/openwrt-25.12.6-stage5-raw-rootfs.tar.gz build/mwrt-base-rootfs.tar.gz
+          if [ -f build/pycrate-runtime.zip ]; then
+            export U60_SIGNALING_RUNTIME_ZIP="$PWD/build/pycrate-runtime.zip"
+          elif [ -f build/pycrate-src.zip ]; then
+            export U60_SIGNALING_RUNTIME_ZIP="$PWD/build/pycrate-src.zip"
+          fi
+          python3 scripts/package-mwrt-installer.py \
+            --base-rootfs build/mwrt-base-rootfs.tar.gz \
+            --base-url "${{ steps.meta.outputs.base_url }}" \
+            --version "${{ steps.meta.outputs.tag }}"
           chmod 0755 release/u60-install.sh
 
           echo "=== Release artifacts ==="
