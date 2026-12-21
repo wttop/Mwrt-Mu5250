@@ -1,5 +1,5 @@
 #!/bin/sh
-# 5G Data Plane Supervisor for ZTE U60 Pro (B31 / SDXPINN)
+# 5G Data Plane Supervisor for U60 Pro (B31 / SDXPINN)
 # Initializes IPA/RMNET mux channel on cold boot and maintains dual-stack QRTR QMI session.
 set -u
 

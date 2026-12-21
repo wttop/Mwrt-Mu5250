@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * Minimal Mainline Device Tree for ZTE U60 Pro (MU5250 / Qualcomm SDX75)
+ * Minimal Mainline Device Tree for U60 Pro (MU5250 / Qualcomm SDX75)
  * Step 1: CPU, Gunyah/TZ Reserved-Memory + Ramoops, SPMI PMICs, RPMh Regulators,
  *         8-bit HS200 eMMC (8804000.sdhci), and USB 3.x / eUSB2 Gadget (a600000.usb)
  */
@@ -21,7 +21,7 @@
 /delete-node/ &{/memory@80000000};
 
 / {
-	model = "ZTE U60 Pro (MU5250)";
+	model = "U60 Pro (MU5250)";
 	compatible = "zte,mu5250", "qcom,sdx75-idp", "qcom,sdx75";
 	qcom,msm-id = <0x262 0x10000 0x22c 0x10000 0x261 0x10000 0x244 0x10000 0x2cc 0x10000>;
 	qcom,board-id = <0x2010022 0x402 0x2010022 0x302>;

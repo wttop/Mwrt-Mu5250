@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Builds the Full OpenWrt 25.12.6 + Mainline Linux 7.3.9 Stage-0/Stage-1 Initramfs
-(`build/mainline/initramfs-openwrt.cpio`) for ZTE U60 Pro (MU5250 / Qualcomm SDX75):
+(`build/mainline/initramfs-openwrt.cpio`) for U60 Pro (MU5250 / Qualcomm SDX75):
 
 Architecture:
   - Stage-0 (`/init` in initramfs):
@@ -326,7 +326,7 @@ exec /sbin/switch_root /newroot /sbin/u60-mainline-init
 
 
 STAGE1_TEMPLATE = r"""#!/bin/sh
-# Stage-1 PID 1 Mainline Linux 7.3.9 Host Supervisor for ZTE U60 Pro (OpenWrt 25.12.6)
+# Stage-1 PID 1 Mainline Linux 7.3.9 Host Supervisor for U60 Pro (OpenWrt 25.12.6)
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
@@ -651,8 +651,8 @@ echo 0x00   > "$G/bDeviceSubClass" 2>/dev/null || true
 echo 0x00   > "$G/bDeviceProtocol" 2>/dev/null || true
 echo super-speed-plus > "$G/max_speed" 2>/dev/null || true
 echo "$_usb_ser"            > "$G/strings/0x409/serialnumber"
-echo "ZTE,Incorporated"     > "$G/strings/0x409/manufacturer"
-echo "ZTE Mobile Broadband" > "$G/strings/0x409/product"
+echo "Mobile Broadband"     > "$G/strings/0x409/manufacturer"
+echo "Mobile Broadband" > "$G/strings/0x409/product"
 echo 1         > "$G/os_desc/use" 2>/dev/null || true
 echo 0xbc      > "$G/os_desc/b_vendor_code" 2>/dev/null || true
 echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true

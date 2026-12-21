@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ==============================================================================
-# End-to-End Pure-Source Build Script for ZTE U60 Pro (MU5250) Mwrt 7.3.9
+# End-to-End Pure-Source Build Script for U60 Pro (MU5250) Mwrt 7.3.9
 # (Mainline Linux 7.3.9 + OpenWrt 25.12.6 + Dual-Slot Stock-OS Installer)
 #
 # Usage (Ubuntu 22.04 / 24.04 x86_64 or arm64 with clang / lld / llvm):
@@ -61,7 +61,7 @@ if [ "$SKIP_KERNEL" = "0" ] && [ "$DOWNLOAD_ONLY" = "0" ]; then
         cat >&2 <<'EOF'
 ERROR: Missing factory WCN7850 wireless firmware/calibration files.
 Before running ./scripts/build-from-source.sh, extract them once from your own
-ZTE U60 Pro (Stock ZTE OS):
+U60 Pro (Stock OS):
 
   ./scripts/extract-stock-firmware.sh root@192.168.0.1
 EOF

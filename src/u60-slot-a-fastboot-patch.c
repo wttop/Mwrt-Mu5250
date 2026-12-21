@@ -3,7 +3,7 @@
  * u60-slot-a-fastboot-patch.c
  *
  * Self-contained, zero-dependency ARM64 boot partition verifier, flasher, and
- * Slot A pre-kernel GPIO 93 -> Fastboot anti-brick stub installer for ZTE U60 Pro (MU5250).
+ * Slot A pre-kernel GPIO 93 -> Fastboot anti-brick stub installer for U60 Pro (MU5250).
  *
  * Usage:
  *   u60-slot-a-fastboot-patch patch-slot-a <boot_a_dev> <backup_gz_path>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ZTE U60 Pro (MU5250 / SDX75 + WCN7850) Native IPAv6.0 + GSIv5.0 WDI3_V2 Offload
+ * U60 Pro (MU5250 / SDX75 + WCN7850) Native IPAv6.0 + GSIv5.0 WDI3_V2 Offload
  *
  * Stage 1:
  *  - Dual-SMMU page-refcounted IOVA mirroring (WCN7850 PCIe SID 0x801 -> IPA WLAN SID 0x421)

@@ -1,6 +1,6 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: GPL-3.0-or-later
-// u60-ctl: Unified Control & Query CLI for ZTE U60 Pro (Modem, Neighbors, Lock, IMEI, SMS, AT, Wi-Fi 7, Mwrt, Screen)
+// u60-ctl: Unified Control & Query CLI for U60 Pro (Modem, Neighbors, Lock, IMEI, SMS, AT, Wi-Fi 7, Mwrt, Screen)
 
 import * as fs from 'fs';
 import * as uci from 'uci';

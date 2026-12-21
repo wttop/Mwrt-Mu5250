@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Encapsulates ZTE U60 Pro (MU5250) factory WCN7850 calibration BDF (`bdwlan.elf`)
+Encapsulates U60 Pro (MU5250) factory WCN7850 calibration BDF (`bdwlan.elf`)
 and regulatory database (`regdb.bin`) into a mainline-compliant `ath12k` API-2
 `board-2.bin` (`QCA-ATH12K-BOARD`) for `/lib/firmware/ath12k/WCN7850/hw2.0/`.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * u60-qmi-wwan: Lightweight QRTR QMI Dual-Stack 5G Session Manager for ZTE U60 Pro (SDXPINN)
+ * u60-qmi-wwan: Lightweight QRTR QMI Dual-Stack 5G Session Manager for U60 Pro (SDXPINN)
  *
  * Uses upstream libqmi-glib + libqrtr-glib in a single process so QmiEndpointQrtr sockets
  * and WDS Client IDs remain open for the lifetime of the cellular session without requiring

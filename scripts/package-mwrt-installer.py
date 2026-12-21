@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-Packages the distributable ZTE U60 Pro (MU5250) Mwrt 7.3.9 Dual-Slot Stock-OS Installer:
+Packages the distributable U60 Pro (MU5250) Mwrt 7.3.9 Dual-Slot Stock-OS Installer:
   - release/mwrt-u60pro-7.3.9-installer.tar.gz
   - release/mwrt-u60pro-7.3.9-installer.tar.gz.sha256
   - release/u60-install.sh

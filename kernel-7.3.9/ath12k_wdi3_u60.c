@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 /*
- * ZTE U60 Pro (MU5250 / SDX75 + WCN7850) ath12k Native WDI3_V2 Offload Glue
+ * U60 Pro (MU5250 / SDX75 + WCN7850) ath12k Native WDI3_V2 Offload Glue
  */
 
 #include <linux/dma-mapping.h>
