@@ -160,8 +160,12 @@ enable_init() {
     local s k
     s="$(grep -m1 '^START=' "$f" | cut -d= -f2 | tr -dc '0-9' || true)"
     k="$(grep -m1 '^STOP=' "$f" | cut -d= -f2 | tr -dc '0-9' || true)"
-    [ -n "$s" ] && ln -sfn "../init.d/$name" "$STAGE/etc/rc.d/S${s}${name}"
-    [ -n "$k" ] && ln -sfn "../init.d/$name" "$STAGE/etc/rc.d/K${k}${name}"
+    if [ -n "$s" ]; then
+        ln -sfn "../init.d/$name" "$STAGE/etc/rc.d/S${s}${name}"
+    fi
+    if [ -n "$k" ]; then
+        ln -sfn "../init.d/$name" "$STAGE/etc/rc.d/K${k}${name}"
+    fi
 }
 enable_init honk
 enable_init tailscale
