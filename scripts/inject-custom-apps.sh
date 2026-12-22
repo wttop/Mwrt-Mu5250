@@ -22,8 +22,11 @@ if [ ! -f "$RAW_ROOTFS" ]; then
 fi
 
 STAGE="$(mktemp -d "${WORK_DIR:-/tmp}/mwrt-rootfs-inject.XXXXXX")"
+EMPTY_DIR="$(mktemp -d "${WORK_DIR:-/tmp}/mwrt-kmods-empty.XXXXXX")"
 TMP_KMOD_APK="$(mktemp "${WORK_DIR:-/tmp}/u60-builtin-kmods.XXXXXX.apk")"
-trap 'rm -rf "$STAGE" "$TMP_KMOD_APK"' EXIT
+SUDO=""
+[ "$(id -u)" = "0" ] || SUDO="sudo"
+trap '$SUDO rm -rf "$STAGE" "$EMPTY_DIR" "$TMP_KMOD_APK"' EXIT
 
 echo "==> Extracting raw OpenWrt rootfs into $STAGE ..."
 tar -xzf "$RAW_ROOTFS" -C "$STAGE"
@@ -39,48 +42,17 @@ cat > "$STAGE/etc/apk/repositories.d/daeuniverse.list" <<'EOF'
 @daeuniverse https://openwrt.daeuniverse.org/25.12/packages/aarch64_generic/packages.adb
 EOF
 
-echo "==> Generating u60-builtin-kmods virtual apk (Linux 7.3.9 built-in features) ..."
-python3 - "$TMP_KMOD_APK" <<'PYEOF'
-import gzip, hashlib, io, sys, tarfile
-
-out_path = sys.argv[1]
-data_buf = io.BytesIO()
-with gzip.GzipFile(filename="", mode="wb", fileobj=data_buf, mtime=0) as gz:
-    with tarfile.open(mode="w", fileobj=gz, format=tarfile.USTAR_FORMAT):
-        pass
-data_bytes = data_buf.getvalue()
-datahash = hashlib.sha256(data_bytes).hexdigest()
-
-pkginfo = (
-    "pkgname = u60-builtin-kmods\n"
-    "pkgver = 7.3.9-r1\n"
-    "pkgdesc = Built-in Linux 7.3.9 kernel features for U60 Pro\n"
-    "arch = aarch64_generic\n"
-    "size = 0\n"
-    "provides = kmod-nfnetlink-queue=7.3.9\n"
-    "provides = kmod-nft-queue=7.3.9\n"
-    "provides = kmod-sched-bpf=7.3.9\n"
-    "provides = kmod-sched-core=7.3.9\n"
-    "provides = kmod-veth=7.3.9\n"
-    f"datahash = {datahash}\n"
-).encode("ascii")
-
-ctrl_buf = io.BytesIO()
-with gzip.GzipFile(filename="", mode="wb", fileobj=ctrl_buf, mtime=0) as gz:
-    with tarfile.open(mode="w", fileobj=gz, format=tarfile.USTAR_FORMAT) as tf:
-        ti = tarfile.TarInfo(name=".PKGINFO")
-        ti.size = len(pkginfo)
-        ti.mode = 0o644
-        ti.mtime = 0
-        tf.addfile(ti, io.BytesIO(pkginfo))
-
-with open(out_path, "wb") as f:
-    f.write(ctrl_buf.getvalue() + data_bytes)
-PYEOF
+echo "==> Generating native v3 u60-builtin-kmods virtual apk via host apk mkpkg ..."
+"$APK_BIN" mkpkg \
+    --info "name:u60-builtin-kmods" \
+    --info "version:7.3.9-r1" \
+    --info "arch:aarch64_generic" \
+    --info "description:Built-in Linux 7.3.9 kernel features for U60 Pro" \
+    --info "provides:kmod-nfnetlink-queue=7.3.9 kmod-nft-queue=7.3.9 kmod-sched-bpf=7.3.9 kmod-sched-core=7.3.9 kmod-veth=7.3.9" \
+    --files "$EMPTY_DIR" \
+    --output "$TMP_KMOD_APK"
 
 echo "==> Installing honk + doona + tailscale + LuCI Chinese packages via host apk ..."
-SUDO=""
-[ "$(id -u)" = "0" ] || SUDO="sudo"
 $SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic update
 $SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --scripts=no --allow-untrusted add "$TMP_KMOD_APK"
 $SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --scripts=no add \
