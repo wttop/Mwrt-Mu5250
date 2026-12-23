@@ -218,10 +218,41 @@ static int request(struct modem *m, unsigned id, const uint8_t *payload, size_t 
     return request_result(m, id, payload, len, s, NULL);
 }
 
+static int read_active_wds_sub(void)
+{
+    static const char *const paths[] = { "/tmp/run/u60-5g.env", "/tmp/u60-5g.state" };
+    for (size_t i = 0; i < 2; ++i) {
+        FILE *fp = fopen(paths[i], "r");
+        if (!fp) continue;
+        bool ready = false;
+        int wds = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (!strncmp(line, "READY=1", 7) &&
+                (line[7] == '\0' || line[7] == '\n' || line[7] == '\r'))
+                ready = true;
+            else if (!strncmp(line, "WDS_SUBSCRIPTION=1", 18) &&
+                     (line[18] == '\0' || line[18] == '\n' || line[18] == '\r'))
+                wds = 1;
+            else if (!strncmp(line, "WDS_SUBSCRIPTION=2", 18) &&
+                     (line[18] == '\0' || line[18] == '\n' || line[18] == '\r'))
+                wds = 2;
+        }
+        fclose(fp);
+        if (ready && (wds == 1 || wds == 2))
+            return wds;
+    }
+    return 0;
+}
+
 static const char *current_card(const struct status *s)
 {
     const char *selected = state(s);
     if (strcmp(selected, "both")) return selected;
+
+    int wds = read_active_wds_sub();
+    if (wds == 1) return names[EXTERNAL];
+    if (wds == 2) return names[INTERNAL];
 
     struct modem dsd = { .fd = -1 };
     uint32_t dds = 0;

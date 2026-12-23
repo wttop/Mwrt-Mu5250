@@ -1,5 +1,5 @@
 /*
- * state.c - Non-blocking OpenWrt 25.12.6 Native Telemetry & Action Controller
+ * state.c - Non-blocking OpenWrt 25.12.7 Native Telemetry & Action Controller
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "state.h"

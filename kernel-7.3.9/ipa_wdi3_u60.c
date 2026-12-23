@@ -192,6 +192,7 @@ struct u60_wdi3_vdev_entry {
 	struct net_device *ndev;
 	u8 mac[ETH_ALEN];
 	u8 vdev_id;
+	bool is_sta;
 	bool valid;
 };
 
@@ -201,6 +202,7 @@ struct u60_wdi3_peer_entry {
 	u16 peer_id;
 	u16 ast_hash;
 	unsigned long last_active_jiffies;
+	bool is_sta;
 	bool valid;
 };
 
@@ -704,6 +706,7 @@ static void u60_wdi3_touch_peer_activity(const u8 *mac)
 	rcu_read_lock();
 	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
 		if (READ_ONCE(g_wdi3.peers[i].valid) &&
+		    !g_wdi3.peers[i].is_sta &&
 		    ether_addr_equal(g_wdi3.peers[i].mac, mac)) {
 			WRITE_ONCE(g_wdi3.peers[i].last_active_jiffies, jiffies);
 			break;
@@ -723,6 +726,7 @@ unsigned long ipa_u60_wdi3_get_peer_last_active(const u8 *sta_mac)
 	rcu_read_lock();
 	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
 		if (READ_ONCE(g_wdi3.peers[i].valid) &&
+		    !g_wdi3.peers[i].is_sta &&
 		    ether_addr_equal(g_wdi3.peers[i].mac, sta_mac)) {
 			last = READ_ONCE(g_wdi3.peers[i].last_active_jiffies);
 			break;
@@ -743,6 +747,7 @@ static bool u60_wdi3_has_authorized_peer_mac(const u8 *mac)
 	rcu_read_lock();
 	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
 		if (READ_ONCE(g_wdi3.peers[i].valid) &&
+		    !g_wdi3.peers[i].is_sta &&
 		    ether_addr_equal(g_wdi3.peers[i].mac, mac)) {
 			rcu_read_unlock();
 			return true;
@@ -3062,7 +3067,8 @@ static bool u60_wdi3_is_wlan_ap_ndev(const struct net_device *ndev,
 
 	rcu_read_lock();
 	for (i = 0; i < U60_WDI3_MAX_VDEVS; i++) {
-		if (!READ_ONCE(g_wdi3.vdevs[i].valid))
+		if (!READ_ONCE(g_wdi3.vdevs[i].valid) ||
+		    g_wdi3.vdevs[i].is_sta)
 			continue;
 		if (READ_ONCE(g_wdi3.vdevs[i].ndev) == ndev) {
 			if (out_bssid)
@@ -4102,7 +4108,8 @@ static bool u60_wdi3_has_active_vdev(void)
 	int i;
 
 	for (i = 0; i < U60_WDI3_MAX_VDEVS; i++) {
-		if (READ_ONCE(g_wdi3.vdevs[i].valid))
+		if (READ_ONCE(g_wdi3.vdevs[i].valid) &&
+		    !g_wdi3.vdevs[i].is_sta)
 			return true;
 	}
 	return false;
@@ -4349,7 +4356,8 @@ void ipa_u60_wdi3_unregister_wlan(void *priv)
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_unregister_wlan);
 
-void ipa_u60_wdi3_register_vdev(struct net_device *ndev, u8 vdev_id, const u8 *mac)
+static void u60_wdi3_register_vdev_common(struct net_device *ndev, u8 vdev_id,
+					  const u8 *mac, bool is_sta)
 {
 	unsigned long flags;
 	int i, free_idx = -1;
@@ -4370,16 +4378,31 @@ void ipa_u60_wdi3_register_vdev(struct net_device *ndev, u8 vdev_id, const u8 *m
 		WRITE_ONCE(g_wdi3.vdevs[free_idx].ndev, ndev);
 		ether_addr_copy(g_wdi3.vdevs[free_idx].mac, mac);
 		g_wdi3.vdevs[free_idx].vdev_id = vdev_id;
+		g_wdi3.vdevs[free_idx].is_sta = is_sta;
 		smp_wmb();
 		WRITE_ONCE(g_wdi3.vdevs[free_idx].valid, true);
 	}
 	spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
 
-	mutex_lock(&g_wdi3.lock);
-	(void)u60_wdi3_try_activate_locked();
-	mutex_unlock(&g_wdi3.lock);
+	if (!is_sta) {
+		mutex_lock(&g_wdi3.lock);
+		(void)u60_wdi3_try_activate_locked();
+		mutex_unlock(&g_wdi3.lock);
+	}
+}
+
+void ipa_u60_wdi3_register_vdev(struct net_device *ndev, u8 vdev_id, const u8 *mac)
+{
+	u60_wdi3_register_vdev_common(ndev, vdev_id, mac, false);
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_register_vdev);
+
+void ipa_u60_wdi3_register_sta_vdev(struct net_device *ndev, u8 vdev_id,
+				    const u8 *mac)
+{
+	u60_wdi3_register_vdev_common(ndev, vdev_id, mac, true);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_wdi3_register_sta_vdev);
 
 void ipa_u60_wdi3_unregister_vdev(u8 vdev_id)
 {
@@ -4414,8 +4437,8 @@ void ipa_u60_wdi3_unregister_vdev(u8 vdev_id)
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_unregister_vdev);
 
-void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
-			    const u8 *sta_mac, bool add)
+static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
+				      const u8 *sta_mac, bool add, bool is_sta)
 {
 	unsigned long flags;
 	int i, free_idx = -1;
@@ -4425,24 +4448,27 @@ void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
 
 	spin_lock_irqsave(&g_wdi3.mac_lock, flags);
 	if (!add) {
-		bool removed = false;
+		bool removed_ap = false;
 
 		for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
 			if (g_wdi3.peers[i].valid &&
+			    g_wdi3.peers[i].is_sta == is_sta &&
 			    ether_addr_equal(g_wdi3.peers[i].mac, sta_mac)) {
 				WRITE_ONCE(g_wdi3.peers[i].valid, false);
-				removed = true;
+				if (!is_sta)
+					removed_ap = true;
 			}
 		}
-		if (removed)
+		if (removed_ap)
 			g_wdi3.purge_pending = true;
 		spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
-		if (removed)
+		if (removed_ap)
 			schedule_work(&g_wdi3.peer_purge_work);
 		return;
 	}
 	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
 		if (g_wdi3.peers[i].valid &&
+		    g_wdi3.peers[i].is_sta == is_sta &&
 		    ether_addr_equal(g_wdi3.peers[i].mac, sta_mac)) {
 			free_idx = i;
 			break;
@@ -4456,71 +4482,162 @@ void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
 		g_wdi3.peers[free_idx].peer_id = peer_id;
 		g_wdi3.peers[free_idx].ast_hash = ast_hash;
 		g_wdi3.peers[free_idx].last_active_jiffies = jiffies;
+		g_wdi3.peers[free_idx].is_sta = is_sta;
 		smp_wmb();
 		WRITE_ONCE(g_wdi3.peers[free_idx].valid, true);
 	}
 	spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
 }
+
+void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
+			    const u8 *sta_mac, bool add)
+{
+	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, sta_mac, add, false);
+}
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_sync_peer);
 
+void ipa_u60_wdi3_sync_sta_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
+				const u8 *bssid, bool add)
+{
+	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, bssid, add, true);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_wdi3_sync_sta_peer);
+
 static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
+						      u16 proto,
 						      u8 *out_vdev_id,
 						      bool *out_src_peer_auth)
 {
-	struct net_device *fallback = NULL;
-	u8 fallback_vid = 0;
-	int i, j;
+	struct net_device *ap_fallback = NULL;
+	struct net_device *sta_assoc_ndev = NULL;
+	u8 ap_fallback_vid = 0, sta_assoc_vid = 0;
+	int i, j, pass;
 
 	*out_vdev_id = 0;
 	*out_src_peer_auth = false;
 
-	/* 1. Exact STA source MAC -> vdev_id match */
-	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
-		u8 vid;
+	/* 1. Exact peer source MAC -> vdev_id match (check local AP clients first,
+	 *    then WISP STA upstream AP BSSID).
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		bool want_sta = (pass == 1);
 
-		if (!READ_ONCE(g_wdi3.peers[i].valid))
-			continue;
-		if (!ether_addr_equal(g_wdi3.peers[i].mac, eth->h_source))
-			continue;
-		vid = g_wdi3.peers[i].vdev_id;
+		for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
+			u8 vid;
+
+			if (!READ_ONCE(g_wdi3.peers[i].valid) ||
+			    g_wdi3.peers[i].is_sta != want_sta)
+				continue;
+			if (!ether_addr_equal(g_wdi3.peers[i].mac, eth->h_source))
+				continue;
+			vid = g_wdi3.peers[i].vdev_id;
+			for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
+				struct net_device *ndev;
+
+				if (!READ_ONCE(g_wdi3.vdevs[j].valid) ||
+				    g_wdi3.vdevs[j].vdev_id != vid)
+					continue;
+				ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
+				if (ndev && (ndev->flags & IFF_UP)) {
+					WRITE_ONCE(g_wdi3.peers[i].last_active_jiffies,
+						   jiffies);
+					*out_vdev_id = vid;
+					*out_src_peer_auth = !want_sta;
+					return ndev;
+				}
+			}
+		}
+	}
+
+	/* 2. Pre-authorized 802.1X EAPOL from a newly associating AP client
+	 *    (WISP STA upstream BSSID is already registered at ASSOC in Step 1).
+	 */
+	if (unlikely(proto == ETH_P_PAE || proto == ETH_P_PREAUTH)) {
 		for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
 			struct net_device *ndev;
 
 			if (!READ_ONCE(g_wdi3.vdevs[j].valid) ||
-			    g_wdi3.vdevs[j].vdev_id != vid)
+			    g_wdi3.vdevs[j].is_sta)
 				continue;
 			ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
-			if (ndev && (ndev->flags & IFF_UP)) {
-				WRITE_ONCE(g_wdi3.peers[i].last_active_jiffies, jiffies);
-				*out_vdev_id = vid;
-				*out_src_peer_auth = true;
+			if (!ndev || !(ndev->flags & IFF_UP))
+				continue;
+			if (ether_addr_equal(g_wdi3.vdevs[j].mac, eth->h_dest) ||
+			    ether_addr_equal(ndev->dev_addr, eth->h_dest)) {
+				*out_vdev_id = g_wdi3.vdevs[j].vdev_id;
+				return ndev;
+			}
+			if (!ap_fallback) {
+				ap_fallback = ndev;
+				ap_fallback_vid = g_wdi3.vdevs[j].vdev_id;
+			}
+		}
+		if (ap_fallback) {
+			*out_vdev_id = ap_fallback_vid;
+			return ap_fallback;
+		}
+	}
+
+	/* 3. Unicast destination MAC match: check UP AP vdevs first, then UP STA
+	 *    vdevs (delivers WISP DHCP Offer / gateway-routed frames whose L2 SA
+	 *    differs from the upstream Wi-Fi BSSID directly to wlan0).
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		bool want_sta = (pass == 1);
+
+		for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
+			struct net_device *ndev;
+
+			if (!READ_ONCE(g_wdi3.vdevs[j].valid) ||
+			    g_wdi3.vdevs[j].is_sta != want_sta)
+				continue;
+			ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
+			if (!ndev || !(ndev->flags & IFF_UP))
+				continue;
+			if (!want_sta && !ap_fallback) {
+				ap_fallback = ndev;
+				ap_fallback_vid = g_wdi3.vdevs[j].vdev_id;
+			}
+			if (want_sta && !sta_assoc_ndev) {
+				for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
+					if (READ_ONCE(g_wdi3.peers[i].valid) &&
+					    g_wdi3.peers[i].is_sta &&
+					    g_wdi3.peers[i].vdev_id ==
+						    g_wdi3.vdevs[j].vdev_id) {
+						sta_assoc_ndev = ndev;
+						sta_assoc_vid = g_wdi3.vdevs[j].vdev_id;
+						break;
+					}
+				}
+			}
+			if (!is_multicast_ether_addr(eth->h_dest) &&
+			    (ether_addr_equal(g_wdi3.vdevs[j].mac, eth->h_dest) ||
+			     ether_addr_equal(ndev->dev_addr, eth->h_dest))) {
+				*out_vdev_id = g_wdi3.vdevs[j].vdev_id;
 				return ndev;
 			}
 		}
 	}
 
-	/* 2. Unicast destination MAC == AP BSSID / netdev MAC, or first UP AP vdev */
-	for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
-		struct net_device *ndev;
-
-		if (!READ_ONCE(g_wdi3.vdevs[j].valid))
-			continue;
-		ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
-		if (!ndev || !(ndev->flags & IFF_UP))
-			continue;
-		if (ether_addr_equal(g_wdi3.vdevs[j].mac, eth->h_dest) ||
-		    ether_addr_equal(ndev->dev_addr, eth->h_dest)) {
-			*out_vdev_id = g_wdi3.vdevs[j].vdev_id;
-			return ndev;
-		}
-		if (!fallback) {
-			fallback = ndev;
-			fallback_vid = g_wdi3.vdevs[j].vdev_id;
-		}
+	/* 4. Broadcast/multicast whose SA is NOT any associated local AP client:
+	 *    when WISP STA (wlan0) is associated upstream, deliver upstream
+	 *    broadcast DHCP Offer / ARP / IPv6 RA-ND to wlan0 without leaking
+	 *    upstream LAN broadcasts onto local AP br-lan.
+	 */
+	if (is_multicast_ether_addr(eth->h_dest) && sta_assoc_ndev) {
+		*out_vdev_id = sta_assoc_vid;
+		return sta_assoc_ndev;
 	}
 
-	*out_vdev_id = fallback_vid;
-	return fallback;
+	if (ap_fallback) {
+		*out_vdev_id = ap_fallback_vid;
+		return ap_fallback;
+	}
+	if (sta_assoc_ndev) {
+		*out_vdev_id = sta_assoc_vid;
+		return sta_assoc_ndev;
+	}
+	return NULL;
 }
 
 static bool u60_wdi3_has_authorized_peer_on_vdev(u8 vdev_id, const u8 *mac)
@@ -4528,7 +4645,8 @@ static bool u60_wdi3_has_authorized_peer_on_vdev(u8 vdev_id, const u8 *mac)
 	int i;
 
 	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
-		if (!READ_ONCE(g_wdi3.peers[i].valid))
+		if (!READ_ONCE(g_wdi3.peers[i].valid) ||
+		    g_wdi3.peers[i].is_sta)
 			continue;
 		if (g_wdi3.peers[i].vdev_id == vdev_id &&
 		    ether_addr_equal(g_wdi3.peers[i].mac, mac))
@@ -4561,7 +4679,7 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	atomic_set(&g_wdi3.last_pkt_len, (int)length);
 
 	rcu_read_lock();
-	ndev = u60_wdi3_resolve_netdev_rcu(eth, &vdev_id, &src_peer_auth);
+	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &src_peer_auth);
 	if (unlikely(!ndev)) {
 		rcu_read_unlock();
 		atomic64_inc(&g_wdi3.exc_rx_drops);

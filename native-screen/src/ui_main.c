@@ -1,5 +1,5 @@
 /*
- * ui_main.c - 60 FPS Pure Native Frosted-Glass Touchscreen UI for U60 Pro (OpenWrt 25.12.6)
+ * ui_main.c - 60 FPS Pure Native Frosted-Glass Touchscreen UI for U60 Pro (OpenWrt 25.12.7)
  *             FreeType Vector Typography + Starry Earth Horizon + 5 Main Pages + 11 Subpages
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -5668,7 +5668,7 @@ static int draw_sub_charts(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
     gfx_glass_card(g, 10, y, 300, 68, 16, 0);
     snprintf(buf, sizeof(buf), "可用内存 %d MB / 总计 %d MB", s->mem_avail_mb, s->mem_total_mb);
     gfx_text_vcenter(g, FONT_UI, 13, 22, y + 24, buf, th->txt_main, 255, ALIGN_LEFT);
-    snprintf(buf, sizeof(buf), "Mwrt 25.12.6 · 内核 %s", s->kernel[0] ? s->kernel : "5.15.194");
+    snprintf(buf, sizeof(buf), "Mwrt 25.12.7 · 内核 %s", s->kernel[0] ? s->kernel : "5.15.194");
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 46, buf, th->txt_muted, 230, ALIGN_LEFT);
     return y + 80;
 }
@@ -7639,13 +7639,7 @@ int main(int argc, char **argv)
         usleep(35000);
     }
     backlight_set(st.brightness);
-    {
-        FILE *rfp = fopen("/dev/.u60-screen-ready", "w");
-        if (rfp) {
-            fputs("1\n", rfp);
-            fclose(rfp);
-        }
-    }
+    drm_disp_finish_handoff();
 
     int screen_on = 1;
     int passive_wake = 0;

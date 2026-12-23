@@ -84,13 +84,13 @@ def add_dir(tf: tarfile.TarFile, name: str, mode: int = 0o755) -> None:
 def main() -> None:
     default_base_tar = ROOT / "build" / "mwrt-base-rootfs.tar.gz"
     if not default_base_tar.is_file():
-        default_base_tar = ROOT / "build" / "openwrt-25.12.6-stage5-raw-rootfs.tar.gz"
+        default_base_tar = ROOT / "build" / "openwrt-25.12.7-stage5-raw-rootfs.tar.gz"
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-rootfs", default=str(default_base_tar))
     ap.add_argument("--boot-img", default=str(KERNEL_DIR / "mwrt-7.3.9-boot.img"))
     ap.add_argument("--out-dir", default=str(ROOT / "release"))
     ap.add_argument("--base-url", default="")
-    ap.add_argument("--version", default="7.3.9-25.12.6")
+    ap.add_argument("--version", default="7.3.9-25.12.7")
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out_dir)
@@ -125,7 +125,7 @@ def main() -> None:
                     add_dir(tf, d, 0o755)
                     emitted.add(d)
 
-                # 1. Base OpenWrt 25.12.6 rootfs
+                # 1. Base OpenWrt 25.12.7 rootfs
                 with tarfile.open(args.base_rootfs, "r:gz") as btf:
                     for m in btf:
                         rel = m.name.removeprefix("./").strip("/")
