@@ -155,20 +155,31 @@
 /* AP owns rule_ids 2..0x2ff (MPSS owns 0x300..0x3fe per QMI TLV 0x26; 0x3ff = MISS) */
 #define U60_RULE_ID_EXC_V4		2U
 #define U60_RULE_ID_EXC_V6		3U
+#define U60_RULE_ID_TCP_CTRL_V4_BASE	4U	/* 4..6 (TCP FIN, SYN, RST -> EP 46) */
+#define U60_RULE_ID_TCP_CTRL_V6_BASE	7U	/* 7..9 (TCP FIN, SYN, RST -> EP 46) */
 #define U60_RULE_ID_UL_V4_BASE		16U	/* 16..143 */
 #define U60_RULE_ID_UL_V6_BASE		144U	/* 144..271 */
 #define U60_RULE_ID_DL_RT_BASE		272U	/* 272..299 (14 peers * V4/V6) */
 #define U60_RULE_ID_BI_UL_BASE		304U	/* 304..431 */
 #define U60_RULE_ID_BI_DL_BASE		512U	/* 512..639 (< 0x300) */
 
-/* IPAv6.0 equation bits (verified in ipahal_fltrt.c) */
+/* IPAv6.0 equation bits (verified in ipahal_fltrt.c:1547-1565) */
 #define U60_FLT_EQ_PROTOCOL		BIT(1)
 #define U60_FLT_EQ_OFFSET_MEQ128_0	BIT(3)
 #define U60_FLT_EQ_OFFSET_MEQ128_1	BIT(4)
 #define U60_FLT_EQ_OFFSET_MEQ32_0	BIT(5)
 #define U60_FLT_EQ_OFFSET_MEQ32_1	BIT(6)
+#define U60_FLT_EQ_IHL_MEQ32_0		BIT(7)
 #define U60_FLT_EQ_IHL_RANGE16_0	BIT(10)
 #define U60_FLT_EQ_IHL_RANGE16_1	BIT(11)
+
+#define U60_FLT_EQ_TCP_CTRL		(U60_FLT_EQ_PROTOCOL | \
+					 U60_FLT_EQ_IHL_MEQ32_0)
+
+/* TCP control flags at L4 offset 12 big-endian 32-bit word (IPACM_Defs.h:137-139) */
+#define U60_TCP_FLAG_FIN		BIT(16)
+#define U60_TCP_FLAG_SYN		BIT(17)
+#define U60_TCP_FLAG_RST		BIT(18)
 
 #define U60_FLT_EQ_IPV4_5TUPLE		(U60_FLT_EQ_PROTOCOL | \
 					 U60_FLT_EQ_OFFSET_MEQ32_0 | \
@@ -785,6 +796,42 @@ static u64 u60_ipa55_flt_hdr_pack(u16 en_rule, u8 rt_tbl_idx, u8 stats_cnt_idx,
 }
 
 /*
+ * Emit priority-1 TCP FIN/SYN/RST exception rules on EP 1 -> EP 46 (3 x 24B = 72B),
+ * matching Stock IPACM_Iface.cpp:1136-1160 & QMI 0x23 eq=0x0082 so Linux nf_flowtable
+ * immediately observes TCP FIN/RST teardown and reused-5-tuple SYN packets.
+ */
+static __le64 *u60_emit_tcp_ctrl_exc_rules(__le64 *dst, u8 cnt_id, u16 base_rule_id)
+{
+	static const u32 tcp_flags[3] = {
+		U60_TCP_FLAG_FIN,
+		U60_TCP_FLAG_SYN,
+		U60_TCP_FLAG_RST,
+	};
+	u8 extra[8] = {
+		IPPROTO_TCP,	/* BIT(1): IPA_PROTOCOL_EQ */
+		12,		/* BIT(7): IPA_IHL_OFFSET_MEQ32_0 (TCP hdr bytes 12..15) */
+		0, 0, 0, 0, 0, 0
+	};
+	u64 extra_w = 0;
+	u32 i;
+
+	memcpy(&extra_w, extra, sizeof(extra_w));
+
+	for (i = 0; i < ARRAY_SIZE(tcp_flags); i++) {
+		u64 f = tcp_flags[i];
+
+		dst[0] = cpu_to_le64(u60_ipa55_flt_hdr_pack(
+			U60_FLT_EQ_TCP_CTRL, 0, cnt_id, 1,
+			base_rule_id + (u16)i,
+			U60_FLT_ACT_PASS_TO_EXCEPTION, 0, true));
+		dst[1] = (__force __le64)extra_w;
+		dst[2] = cpu_to_le64(f | (f << 32));
+		dst += 3;
+	}
+	return dst;
+}
+
+/*
  * Emit one 32-byte (4 x u64) IPAv6.0 IPv4 5-tuple filter rule:
  *   en_rule = 0x0c62 (PROTOCOL | MEQ32_0(saddr@12) | MEQ32_1(daddr@16) |
  *                     IHL_RANGE16_0(sport@0) | IHL_RANGE16_1(dport@2))
@@ -1090,6 +1137,15 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 	v6_p = bank_virt + U60_WDI3_BANK_V6_OFF;
 	v6_rule_dma = bank_dma + U60_WDI3_BANK_V6_OFF;
 
+	v4_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_UL_V4_EXC : 0;
+	v6_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_UL_V6_EXC : 0;
+
+	/* 0. Prepend priority-1 TCP FIN/SYN/RST exception rules -> EP 46 */
+	v4_p = u60_emit_tcp_ctrl_exc_rules(v4_p, v4_cnt_exc,
+					   U60_RULE_ID_TCP_CTRL_V4_BASE);
+	v6_p = u60_emit_tcp_ctrl_exc_rules(v6_p, v6_cnt_exc,
+					   U60_RULE_ID_TCP_CTRL_V6_BASE);
+
 	/* 1. Emit active IPv4 UL 5-tuple offload rules if Modem IPv4 UL route is ready */
 	if (g_wdi3.modem_v4_ul_valid) {
 		u32 emitted4 = 0;
@@ -1099,7 +1155,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 		bool has_q6_v4_rid = (g_wdi3.modem_v4_ul_rule_id >= 0x300U &&
 				      g_wdi3.modem_v4_ul_rule_id < 0x3ffU);
 
-		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted4 < 148U; i++) {
+		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted4 < 146U; i++) {
 			struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
 			struct ipa_u60_ul_flow_spec sp = {};
 			u16 rid;
@@ -1125,7 +1181,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 			emitted4++;
 		}
 
-		for (i = 0; i < U60_WDI3_MAX_UL_V4_FLOWS && emitted4 < 148U; i++) {
+		for (i = 0; i < U60_WDI3_MAX_UL_V4_FLOWS && emitted4 < 146U; i++) {
 			struct u60_ul_flow_entry *f = &g_wdi3.ul_v4_flows[i];
 			u8 cid = g_wdi3.fnr_stats_ready ? f->cnt_id : 0;
 			u16 rid;
@@ -1149,7 +1205,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 		bool has_q6_v6_rid = (g_wdi3.modem_v6_ul_rule_id >= 0x300U &&
 				      g_wdi3.modem_v6_ul_rule_id < 0x3ffU);
 
-		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted6 < 156U; i++) {
+		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted6 < 154U; i++) {
 			struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
 			struct ipa_u60_ul_flow_spec sp = {};
 			u16 rid;
@@ -1174,7 +1230,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 			emitted6++;
 		}
 
-		for (i = 0; i < U60_WDI3_MAX_UL_V6_FLOWS && emitted6 < 156U; i++) {
+		for (i = 0; i < U60_WDI3_MAX_UL_V6_FLOWS && emitted6 < 154U; i++) {
 			struct u60_ul_flow_entry *f = &g_wdi3.ul_v6_flows[i];
 			u8 cid = g_wdi3.fnr_stats_ready ? f->cnt_id : 0;
 			u16 rid;
@@ -1193,14 +1249,11 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 	}
 
 	/* 3. Append priority-255 catch-all Exception rule -> ep 46 + 0ULL terminator */
-	v4_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_UL_V4_EXC : 0;
-	v6_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_UL_V6_EXC : 0;
-
 	v4_p[0] = cpu_to_le64(u60_ipa55_flt_hdr_pack(U60_FLT_EQ_OFFSET_MEQ32_0,
 						     0, v4_cnt_exc, 255,
 						     U60_RULE_ID_EXC_V4,
 						     U60_FLT_ACT_PASS_TO_EXCEPTION,
-						     0, false));
+						     0, true));
 	v4_p[1] = cpu_to_le64(0);
 	v4_p[2] = cpu_to_le64(0);
 	v4_p[3] = cpu_to_le64(0); /* terminator */
@@ -1209,7 +1262,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 						     0, v6_cnt_exc, 255,
 						     U60_RULE_ID_EXC_V6,
 						     U60_FLT_ACT_PASS_TO_EXCEPTION,
-						     0, false));
+						     0, true));
 	v6_p[1] = cpu_to_le64(0);
 	v6_p[2] = cpu_to_le64(0);
 	v6_p[3] = cpu_to_le64(0); /* terminator */
@@ -2134,9 +2187,13 @@ static int u60_nat_table_dma_one_locked(struct ipa *ipa, u8 tbl_type,
 		return 0;
 	}
 
-	trans = ipa_cmd_trans_alloc(ipa, 1);
+	/* Prepend IPAHAL_HPS_CLEAR NO-OP so IPA drains in-flight packets
+	 * before mutating DDR NAT / on-chip NAT SRAM cache (ipa_nat.c:2238).
+	 */
+	trans = ipa_cmd_trans_alloc(ipa, 2);
 	if (!trans)
 		return -EBUSY;
+	ipa_cmd_register_write_add(trans, 0, 0, 0, false);
 	ipa_u60_cmd_table_dma_add(trans, tbl_type, offset, data);
 	gsi_trans_commit_wait(trans);
 	return 0;
@@ -2284,6 +2341,16 @@ static void u60_wdi3_nat_delete_locked(struct ipa *ipa, u16 nat_abs_idx,
 					    g_wdi3.bi_conns[k].indx_abs_idx == inext)
 						g_wdi3.bi_conns[k].indx_abs_idx = indx_abs_idx;
 				}
+				if (inext >= U60_NAT_BASE_ENTRIES) {
+					u32 islot = (u32)(inext - U60_NAT_BASE_ENTRIES);
+
+					(void)u60_nat_table_dma_one_locked(
+						ipa, U60_NAT_TBL_INDX_EXPN,
+						islot * 4U + U60_NAT_INDX_ENTRY_OFF, 0);
+					(void)u60_nat_table_dma_one_locked(
+						ipa, U60_NAT_TBL_INDX_EXPN,
+						islot * 4U + U60_NAT_INDX_NEXT_OFF, 0);
+				}
 				if (n_ie)
 					memset(n_ie, 0, sizeof(*n_ie));
 			}
@@ -2291,6 +2358,7 @@ static void u60_wdi3_nat_delete_locked(struct ipa *ipa, u16 nat_abs_idx,
 			u16 sh = u60_nat_src_hash(priv_ip_h, priv_port_h,
 						  trgt_ip_h, trgt_port_h, proto);
 			u16 cur = sh, guard = 0;
+			u32 eslot = (u32)(indx_abs_idx - U60_NAT_BASE_ENTRIES);
 
 			while (cur && guard++ < U60_NAT_EXPN_ENTRIES + 2U) {
 				struct u60_ipa_nat_indx_entry *ce = u60_nat_indx_ptr(cur);
@@ -2312,6 +2380,12 @@ static void u60_wdi3_nat_delete_locked(struct ipa *ipa, u16 nat_abs_idx,
 				}
 				cur = cnxt;
 			}
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_INDX_EXPN,
+				eslot * 4U + U60_NAT_INDX_ENTRY_OFF, 0);
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_INDX_EXPN,
+				eslot * 4U + U60_NAT_INDX_NEXT_OFF, 0);
 			memset(ie, 0, sizeof(*ie));
 		}
 	}
@@ -2336,6 +2410,8 @@ static void u60_wdi3_nat_delete_locked(struct ipa *ipa, u16 nat_abs_idx,
 					U60_NAT_PROTO_TOMBSTONE_DMA);
 			}
 		} else {
+			u32 eslot = (u32)(nat_abs_idx - U60_NAT_BASE_ENTRIES);
+
 			if (nprev) {
 				u8 ptbl = (nprev < U60_NAT_BASE_ENTRIES) ?
 					  U60_NAT_TBL_BASE : U60_NAT_TBL_EXPN;
@@ -2361,6 +2437,12 @@ static void u60_wdi3_nat_delete_locked(struct ipa *ipa, u16 nat_abs_idx,
 					memset(pne, 0, sizeof(*pne));
 				}
 			}
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_EXPN,
+				eslot * 32U + U60_NAT_FIELD_FLAGS_OFF, 0);
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_EXPN,
+				eslot * 32U + U60_NAT_FIELD_NEXT_OFF, 0);
 			memset(ne, 0, sizeof(*ne));
 		}
 		if (g_wdi3.nat_active_entries)
@@ -2415,32 +2497,16 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 			return ret;
 		nat_idx = dh;
 		slot_e = head;
-	} else if (head->protocol == U60_NAT_PROTO_INVALID) {
-		__le16 keep_next = head->next_index;
-
-		head->private_ip = cpu_to_le32(priv_ip_h);
-		head->target_ip = cpu_to_le32(trgt_ip_h);
-		head->next_index = keep_next;
-		head->public_port = cpu_to_le16(pub_port_h);
-		head->private_port = cpu_to_le16(priv_port_h);
-		head->target_port = cpu_to_le16(trgt_port_h);
-		head->ip_chksum = cpu_to_le16(ip_ck);
-		head->prev_index = 0;
-		head->pdn_info = 0;
-		head->tcp_udp_chksum = cpu_to_le16(l4_ck);
-		dma_wmb();
-
-		ret = u60_nat_table_dma_one_locked(
-			ipa, U60_NAT_TBL_BASE,
-			(u32)dh * 32U + U60_NAT_FIELD_PROTO_OFF,
-			((u16)proto) << 8);
-		if (ret)
-			return ret;
-		nat_idx = dh;
-		slot_e = head;
 	} else {
+		/*
+		 * Match Qualcomm ipa_table.c:242 & ipa_nat_drvi.c:126: never
+		 * overwrite an ENABLE=1 tombstone head in-place via CPU writes
+		 * (which leaves stale cached tuple fields in IPA's on-chip NAT
+		 * SRAM cache). Always chain into U60_NAT_TBL_EXPN and enable
+		 * the expansion slot via TABLE_DMA before linking prev->next.
+		 */
 		u16 tail = dh, e_idx = 0, guard = 0;
-		u32 e;
+		u32 e, eslot;
 
 		while (guard++ < U60_NAT_EXPN_ENTRIES + 2U) {
 			struct u60_ipa_nat_v4_entry *te = u60_nat_entry_ptr(tail);
@@ -2462,6 +2528,7 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 		if (!e_idx)
 			return -ENOSPC;
 
+		eslot = (u32)(e_idx - U60_NAT_BASE_ENTRIES);
 		slot_e = u60_nat_entry_ptr(e_idx);
 		memset(slot_e, 0, sizeof(*slot_e));
 		slot_e->private_ip = cpu_to_le32(priv_ip_h);
@@ -2470,12 +2537,20 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 		slot_e->private_port = cpu_to_le16(priv_port_h);
 		slot_e->target_port = cpu_to_le16(trgt_port_h);
 		slot_e->ip_chksum = cpu_to_le16(ip_ck);
-		slot_e->flags = cpu_to_le16(U60_NAT_FLAG_ENABLE);
 		slot_e->protocol = proto;
 		slot_e->prev_index = cpu_to_le16(tail);
 		slot_e->pdn_info = 0;
 		slot_e->tcp_udp_chksum = cpu_to_le16(l4_ck);
 		dma_wmb();
+
+		ret = u60_nat_table_dma_one_locked(
+			ipa, U60_NAT_TBL_EXPN,
+			eslot * 32U + U60_NAT_FIELD_FLAGS_OFF,
+			U60_NAT_FLAG_ENABLE);
+		if (ret) {
+			memset(slot_e, 0, sizeof(*slot_e));
+			return ret;
+		}
 
 		ret = u60_nat_table_dma_one_locked(
 			ipa,
@@ -2484,6 +2559,9 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 				32U + U60_NAT_FIELD_NEXT_OFF,
 			e_idx);
 		if (ret) {
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_EXPN,
+				eslot * 32U + U60_NAT_FIELD_FLAGS_OFF, 0);
 			memset(slot_e, 0, sizeof(*slot_e));
 			return ret;
 		}
@@ -2512,7 +2590,7 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 		indx_idx = sh;
 	} else {
 		u16 itail = sh, ie_idx = 0, guard = 0;
-		u32 e;
+		u32 e, islot;
 
 		while (guard++ < U60_NAT_EXPN_ENTRIES + 2U) {
 			struct u60_ipa_nat_indx_entry *te = u60_nat_indx_ptr(itail);
@@ -2536,10 +2614,22 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 						   trgt_ip_h, trgt_port_h, proto);
 			return -ENOSPC;
 		}
+		islot = (u32)(ie_idx - U60_NAT_BASE_ENTRIES);
 		islot_e = u60_nat_indx_ptr(ie_idx);
-		islot_e->tbl_entry = cpu_to_le16(nat_idx);
-		islot_e->next_index = 0;
+		memset(islot_e, 0, sizeof(*islot_e));
 		dma_wmb();
+
+		ret = u60_nat_table_dma_one_locked(
+			ipa, U60_NAT_TBL_INDX_EXPN,
+			islot * 4U + U60_NAT_INDX_ENTRY_OFF, nat_idx);
+		if (ret) {
+			u60_wdi3_nat_delete_locked(ipa, nat_idx, 0, priv_ip_h, priv_port_h,
+						   trgt_ip_h, trgt_port_h, proto);
+			return ret;
+		}
+		(void)u60_nat_table_dma_one_locked(
+			ipa, U60_NAT_TBL_INDX_EXPN,
+			islot * 4U + U60_NAT_INDX_NEXT_OFF, 0);
 
 		ret = u60_nat_table_dma_one_locked(
 			ipa,
@@ -2548,6 +2638,9 @@ static int u60_wdi3_nat_insert_locked(struct ipa *ipa,
 				4U + U60_NAT_INDX_NEXT_OFF,
 			ie_idx);
 		if (ret) {
+			(void)u60_nat_table_dma_one_locked(
+				ipa, U60_NAT_TBL_INDX_EXPN,
+				islot * 4U + U60_NAT_INDX_ENTRY_OFF, 0);
 			memset(islot_e, 0, sizeof(*islot_e));
 			u60_wdi3_nat_delete_locked(ipa, nat_idx, 0, priv_ip_h, priv_port_h,
 						   trgt_ip_h, trgt_port_h, proto);
@@ -2904,7 +2997,7 @@ static void u60_wdi3_teardown_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 		*out_need_commit = true;
 }
 
-static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto)
+static int u60_wdi3_find_evictable_hw_bi_victim_locked(int skip_idx, u8 new_proto)
 {
 	struct ipa *ipa = g_wdi3.ipa;
 	u64 now = get_jiffies_64();
@@ -2912,13 +3005,6 @@ static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto)
 	u64 victim_age = 0;
 	u32 k;
 
-	if ((g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <
-	    U60_WDI3_MAX_HW_BI_CONNS)
-		return true;
-
-	/* Look for an idle UDP probe (>= 3s idle, or 0-pkt UDP probe when TCP arrives)
-	 * or a long-idle TCP background keepalive (>= 30s with 0 new UL packets).
-	 */
 	for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
 		struct u60_bi_conn_entry *cand = &g_wdi3.bi_conns[k];
 		u64 cur_p = 0, cur_b = 0, age;
@@ -2942,7 +3028,7 @@ static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto)
 			if (age >= 3 * HZ ||
 			    (new_proto == IPPROTO_TCP && cand->last_ul_pkts == 0 && cur_p == 0))
 				evictable = true;
-		} else if (age >= 30 * HZ) {
+		} else if (age >= 5 * HZ) {
 			evictable = true;
 		}
 
@@ -2952,13 +3038,32 @@ static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto)
 		}
 	}
 
+	return victim;
+}
+
+static bool u60_wdi3_can_accommodate_hw_bi_locked(int skip_idx, u8 new_proto)
+{
+	if ((g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <
+	    U60_WDI3_MAX_HW_BI_CONNS)
+		return true;
+	return u60_wdi3_find_evictable_hw_bi_victim_locked(skip_idx, new_proto) >= 0;
+}
+
+static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto,
+						  bool *out_evicted)
+{
+	int victim;
+
+	if ((g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <
+	    U60_WDI3_MAX_HW_BI_CONNS)
+		return true;
+
+	victim = u60_wdi3_find_evictable_hw_bi_victim_locked(skip_idx, new_proto);
 	if (victim < 0)
 		return false;
 
-	u60_wdi3_teardown_bi_conn_hw_locked(&g_wdi3.bi_conns[victim], NULL);
-	g_wdi3.bi_conns[victim].slot_used = false;
-	g_wdi3.bi_conns[victim].ul_seen = false;
-	g_wdi3.bi_conns[victim].dl_seen = false;
+	u60_wdi3_teardown_bi_conn_hw_locked(&g_wdi3.bi_conns[victim], out_evicted);
+	memset(&g_wdi3.bi_conns[victim], 0, sizeof(g_wdi3.bi_conns[victim]));
 	return (g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <
 	       U60_WDI3_MAX_HW_BI_CONNS;
 }
@@ -2967,6 +3072,7 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 					      u32 slot_idx)
 {
 	struct ipa *ipa = g_wdi3.ipa;
+	bool evicted = false;
 	u8 rt_idx = 0;
 	u16 nat_idx = 0, indx_idx = 0;
 	u64 dl_rt_p = 0, dl_rt_b = 0;
@@ -2974,9 +3080,6 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 
 	if (!ipa || !g_wdi3.pipes_active)
 		return -ENODEV;
-
-	if (!u60_wdi3_ensure_hw_bi_capacity_locked((int)slot_idx, c->ip_proto))
-		return -ENOSPC;
 
 	u60_wdi3_refresh_modem_ul_routes_locked();
 	if (!g_wdi3.qmi_ul_0x24_notified)
@@ -2986,10 +3089,14 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	if (c->is_ipv6 && !g_wdi3.modem_v6_ul_valid)
 		return -EAGAIN;
 
+	if (!u60_wdi3_ensure_hw_bi_capacity_locked((int)slot_idx, c->ip_proto,
+						   &evicted))
+		return -ENOSPC;
+
 	ret = u60_wdi3_ensure_peer_dl_route_locked(ipa, c->sta_mac, c->ap_mac,
 						   &rt_idx);
 	if (ret)
-		return ret;
+		goto err_sync_evicted;
 
 	if (!c->is_ipv6) {
 		/* If WAN IP changed across redial, flush stale IPv4 bi_conns first */
@@ -3005,7 +3112,7 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 						g_wdi3.bi_conns[k].nat_abs_idx = 0;
 						g_wdi3.bi_conns[k].indx_abs_idx = 0;
 						u60_wdi3_teardown_bi_conn_hw_locked(
-							&g_wdi3.bi_conns[k], NULL);
+							&g_wdi3.bi_conns[k], &evicted);
 					}
 					memset(&g_wdi3.bi_conns[k], 0,
 					       sizeof(g_wdi3.bi_conns[k]));
@@ -3023,7 +3130,7 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 						 c->ip_proto,
 						 &nat_idx, &indx_idx);
 		if (ret)
-			return ret;
+			goto err_sync_evicted;
 	}
 
 	c->ap_rt_idx = rt_idx;
@@ -3050,11 +3157,20 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	ret = u60_wdi3_commit_ep1_filters_locked(ipa);
 	if (ret) {
 		u60_wdi3_teardown_bi_conn_hw_locked(c, NULL);
+		if (evicted)
+			schedule_work(&g_wdi3.qmi_dl_work);
 		return ret;
 	}
 
 	schedule_work(&g_wdi3.qmi_dl_work);
 	return 0;
+
+err_sync_evicted:
+	if (evicted) {
+		(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+		schedule_work(&g_wdi3.qmi_dl_work);
+	}
+	return ret;
 }
 
 static bool u60_wdi3_is_wlan_ap_ndev(const struct net_device *ndev,
@@ -3315,6 +3431,13 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 	for (i = 0; i < (int)U60_WDI3_MAX_BI_CONNS; i++) {
 		struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
 
+		if (c->slot_used && !c->hw_installed) {
+			u64 now_j = get_jiffies_64();
+
+			if (now_j > c->last_used_jiffies &&
+			    (now_j - c->last_used_jiffies) >= 5 * HZ)
+				memset(c, 0, sizeof(*c));
+		}
 		if (!c->slot_used) {
 			if (free_idx < 0)
 				free_idx = i;
@@ -3348,11 +3471,7 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 
 	if (!slot) {
 		if (free_idx < 0 ||
-		    !u60_wdi3_ensure_hw_bi_capacity_locked(-1, basic.key->ip_proto)) {
-			mutex_unlock(&g_wdi3.lock);
-			return -ENOSPC;
-		}
-		if (g_wdi3.bi_conns[free_idx].slot_used) {
+		    !u60_wdi3_can_accommodate_hw_bi_locked(-1, basic.key->ip_proto)) {
 			mutex_unlock(&g_wdi3.lock);
 			return -ENOSPC;
 		}
@@ -3403,18 +3522,8 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 
 	if (slot->ul_seen && slot->dl_seen && !slot->hw_installed) {
 		ret = u60_wdi3_install_bi_conn_hw_locked(slot, (u32)slot_idx);
-		if (ret) {
-			if (ret == -ENOSPC) {
-				memset(slot, 0, sizeof(*slot));
-			} else {
-				if (is_ul)
-					slot->ul_seen = false;
-				else
-					slot->dl_seen = false;
-				if (!slot->ul_seen && !slot->dl_seen)
-					slot->slot_used = false;
-			}
-		}
+		if (ret)
+			memset(slot, 0, sizeof(*slot));
 	}
 
 	mutex_unlock(&g_wdi3.lock);
@@ -4655,6 +4764,24 @@ static bool u60_wdi3_has_authorized_peer_on_vdev(u8 vdev_id, const u8 *mac)
 	return false;
 }
 
+static bool u60_wdi3_is_known_ethertype(u16 proto)
+{
+	switch (proto) {
+	case ETH_P_IP:
+	case ETH_P_IPV6:
+	case ETH_P_ARP:
+	case ETH_P_PAE:
+	case ETH_P_PREAUTH:
+	case ETH_P_8021Q:
+	case ETH_P_8021AD:
+	case ETH_P_PPP_DISC:
+	case ETH_P_PPP_SES:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /*
  * Deliver an 802.3 Ethernet exception packet from WDI3 RX (src_ep == 1) on AP_LAN_RX (ep 46).
  */
@@ -4662,6 +4789,8 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 			       const void *data2, u32 length)
 {
 	const struct ethhdr *eth = data2;
+	struct ethhdr synth_eth;
+	bool l3_stripped = false;
 	bool src_peer_auth = false;
 	struct net_device *ndev;
 	struct sk_buff *skb;
@@ -4674,9 +4803,42 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	}
 
 	proto = ntohs(eth->h_proto);
+	if (unlikely(!u60_wdi3_is_known_ethertype(proto) &&
+		     length >= sizeof(struct iphdr))) {
+		const struct iphdr *iph = data2;
+
+		if (iph->version == 4 && iph->ihl >= 5 &&
+		    ntohs(iph->tot_len) == length) {
+			bool recovered = false;
+			u32 k;
+
+			for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
+				const struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[k];
+
+				if (READ_ONCE(c->slot_used) && !c->is_ipv6 &&
+				    c->v4.priv_ip == iph->saddr &&
+				    is_valid_ether_addr(c->sta_mac) &&
+				    is_valid_ether_addr(c->ap_mac)) {
+					ether_addr_copy(synth_eth.h_dest, c->ap_mac);
+					ether_addr_copy(synth_eth.h_source, c->sta_mac);
+					synth_eth.h_proto = htons(ETH_P_IP);
+					recovered = true;
+					break;
+				}
+			}
+			if (!recovered) {
+				atomic64_inc(&g_wdi3.exc_rx_drops);
+				return true;
+			}
+			eth = &synth_eth;
+			proto = ETH_P_IP;
+			l3_stripped = true;
+		}
+	}
+
 	atomic_cmpxchg(&g_wdi3.first_ethertype, 0, (int)proto);
 	atomic_set(&g_wdi3.last_ethertype, (int)proto);
-	atomic_set(&g_wdi3.last_pkt_len, (int)length);
+	atomic_set(&g_wdi3.last_pkt_len, (int)(l3_stripped ? (length + ETH_HLEN) : length));
 
 	rcu_read_lock();
 	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &src_peer_auth);
@@ -4686,17 +4848,19 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 		return true;
 	}
 
-	skb = netdev_alloc_skb_ip_align(ndev, length);
+	skb = netdev_alloc_skb_ip_align(ndev, length + (l3_stripped ? ETH_HLEN : 0));
 	if (unlikely(!skb)) {
 		rcu_read_unlock();
 		atomic64_inc(&g_wdi3.exc_rx_drops);
 		return true;
 	}
 
+	if (unlikely(l3_stripped))
+		skb_put_data(skb, &synth_eth, ETH_HLEN);
 	skb_put_data(skb, data2, length);
-	dev_sw_netstats_rx_add(ndev, length);
+	dev_sw_netstats_rx_add(ndev, skb->len);
 	atomic64_inc(&g_wdi3.exc_rx_pkts);
-	atomic64_add(length, &g_wdi3.exc_rx_bytes);
+	atomic64_add(skb->len, &g_wdi3.exc_rx_bytes);
 
 	/*
 	 * 802.1X EAPOL / Pre-Auth control-port delivery:

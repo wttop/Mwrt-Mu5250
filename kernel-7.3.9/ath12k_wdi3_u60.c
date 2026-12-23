@@ -173,7 +173,16 @@ static void ath12k_u60_wdi3_set_reo_remap(struct ath12k_base *ab, bool wdi3_enab
 		       (HAL_HASH_ROUTING_RING_SW4 << 28);
 		ath12k_hif_write32(ab, reo_base + HAL_REO1_DEST_RING_CTRL_IX_0, ix0);
 	} else {
+		ix0 = HAL_HASH_ROUTING_RING_SW1 |
+		      (HAL_HASH_ROUTING_RING_SW1 << 4) |
+		      (HAL_HASH_ROUTING_RING_SW2 << 8) |
+		      (HAL_HASH_ROUTING_RING_SW3 << 12) |
+		      (HAL_HASH_ROUTING_RING_SW2 << 16) |
+		      (HAL_HASH_ROUTING_RING_REL << 20) |
+		      (HAL_HASH_ROUTING_RING_FW << 24) |
+		      (HAL_HASH_ROUTING_RING_FW << 28);
 		ix23 = ath12k_u60_wdi3_host_reo_hash_map(ab);
+		ath12k_hif_write32(ab, reo_base + HAL_REO1_DEST_RING_CTRL_IX_0, ix0);
 	}
 
 	ath12k_hif_write32(ab, reo_base + HAL_REO1_DEST_RING_CTRL_IX_2, ix23);

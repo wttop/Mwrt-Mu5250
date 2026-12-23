@@ -428,7 +428,7 @@ function migrate_txpower_once(ctx) {
 			continue;
 		let raw = ctx.get('u60_wifi', sec, 'txpower');
 		let cur = (raw != null && raw != '') ? int(raw, 10) : 0;
-		if ((!already && cur <= 23) || cur == 14) {
+		if (!already && cur <= 23) {
 			ctx.set('u60_wifi', sec, 'txpower', '30');
 			changed = true;
 		}
