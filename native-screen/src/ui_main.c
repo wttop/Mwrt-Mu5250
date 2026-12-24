@@ -262,16 +262,14 @@ static void set_screen_power_vote(int on)
 
 static void enter_deep_sleep_hw(drm_disp_t *disp, int dt2w)
 {
-    (void)disp;
-    (void)dt2w;
-    /* Keep QPIC DRM CRTC on its blanked black frame rather than calling SETCRTC(0)
-     * from userspace: stock kernel qpic_display_suspend() & sitronix pm_suspend()
-     * power down QPIC clocks & touch hardware natively inside dpm_suspend() during s2idle
-     * without double-unpreparing clocks (clk_core_unprepare WARN_ON). Setting g_in_deep_sleep=1
-     * also guarantees DT2W stays strictly ignored even across brief background IPA/QMI wakeups. */
+    /* Stage 2 Deep Sleep (10-min idle): suspend Sitronix touch & disable QPIC DRM CRTC
+     * (`SETCRTC(0)` -> `qpic_power_off_Locked`, guarded by `qd->panel_on` & `qd->clk_enabled`)
+     * so LCD GPIO83, 1.8V VDD vote, and RPMH_QPIC_CLK turn completely OFF and background
+     * 5G/RTC s2idle wakeups skip the 270ms ST77926 panel re-init. */
     g_in_deep_sleep = 1;
-    sysfs_write_fast(SITRONIX_STMT, "0\n");
-    sysfs_write_fast(SITRONIX_TS_DIR "/gesture", "0\n");
+    set_touch_hw_suspend(1, dt2w);
+    if (disp && disp->crtc_active)
+        drm_disp_suspend(disp);
     FILE *fp = fopen("/tmp/u60-screen.deep", "w");
     if (fp) { fputs("1\n", fp); fclose(fp); }
 }
@@ -3654,13 +3652,13 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
 {
     char buf[96];
 
-    /* Card 1: Mwrt Web Console & IPAv5.5 Hardware Offload Summary (y=70, h=104) */
+    /* Card 1: Mwrt Web Console & IPAv6.0 Hardware Offload Summary (y=70, h=104) */
     gfx_glass_card(g, 10, 70, 300, 104, 16, s->wan_up);
     gfx_hit_add(g, 10, 70, 300, 104, ACT_OPEN_SUB, SUB_CHARTS);
 
     gfx_round_rect(g, 22, 83, 62, 20, 10, RGB(59, 130, 246), 55, RGB(96, 165, 250), 85);
     gfx_text_vcenter(g, FONT_UI, 11, 53, 93, "Mwrt", RGB(125, 188, 255), 255, ALIGN_CENTER);
-    gfx_text_vcenter(g, FONT_UI, 12, 92, 93, "IPAv5.5 + WDI3 硬件加速", th->txt_muted, 240, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 12, 92, 93, "IPAv6.0 + WDI3 硬件加速", th->txt_muted, 240, ALIGN_LEFT);
     gfx_text_vcenter(g, FONT_UI, 11, 286, 93, "状态监控", RGB(92, 168, 255), 245, ALIGN_RIGHT);
     gfx_chevron_right(g, 293.0f, 93.0f, 3.4f, RGB(92, 168, 255), 235);
 
@@ -7669,6 +7667,7 @@ int main(int argc, char **argv)
     uint32_t last_sleep_down_ms = 0;
     int last_sleep_x = 0, last_sleep_y = 0;
     int swallow_until_release = 0;
+    int pwr_press_woke = 0;
 
     /* drag_mode: 0=undecided, 1=horiz, 2=vert, 3=noop, 4=cover_notif,
      * 5=shade_bright, 6=shade_open, 7=shade_notif_left, 8=shade_close, 9=shade_scroll */
@@ -7979,7 +7978,22 @@ int main(int argc, char **argv)
             if (kev != KEY_EV_NONE && !nv.pwr_exec_act) {
                 last_input_ms = now;
                 passive_wake = 0;
-                if (kev == KEY_EV_LONG) {
+                if (kev == KEY_EV_PRESS) {
+                    /* Wake on key-DOWN: grabs u60_screen_on before u60-modemd can
+                     * re-enter s2idle while the user is still holding the key. */
+                    if (!screen_on) {
+                        if (has_touch) {
+                            swallow_until_release = touch.pressed ? 1 : 0;
+                            touch_input_clear_taps(&touch);
+                        }
+                        wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 1);
+                        pwr_press_woke = 1;
+                        dirty = 1;
+                    }
+                } else if (kev == KEY_EV_SHORT && pwr_press_woke) {
+                    pwr_press_woke = 0;   /* release of the press that already woke us */
+                } else if (kev == KEY_EV_LONG) {
+                    pwr_press_woke = 0;
                     if (!screen_on && has_touch) {
                         swallow_until_release = touch.pressed ? 1 : 0;
                         touch_input_clear_taps(&touch);

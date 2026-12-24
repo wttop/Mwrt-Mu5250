@@ -229,15 +229,35 @@ function get_phy() {
 const WIFI_PCI_BDF = '0000:01:00.0';
 const WIFI_PCI_DEV = `/sys/bus/pci/devices/${WIFI_PCI_BDF}`;
 const WIFI_PCI_DRV = '/sys/bus/pci/drivers/ath12k_wifi7_pci';
+const WIFI_PCIE_EP_OFF = '/sys/kernel/u60_failsafe/pcie_ep_off';
 
 function is_wifi_pci_bound() {
 	return fs.access(`${WIFI_PCI_DRV}/${WIFI_PCI_BDF}`);
 }
 
 function ensure_wifi_pci_bound() {
-	if (fs.access('/sys/module/wlan') || !fs.access(WIFI_PCI_DEV) || is_wifi_pci_bound())
+	if (fs.access('/sys/module/wlan'))
 		return false;
-	fs.writefile(`${WIFI_PCI_DRV}/bind`, `${WIFI_PCI_BDF}\n`);
+	let was_bound = is_wifi_pci_bound() && fs.access('/sys/class/net/wlan0');
+	if (was_bound)
+		return false;
+	if (fs.access(WIFI_PCIE_EP_OFF)) {
+		let ep_st = trim(fs.readfile(WIFI_PCIE_EP_OFF) || '0');
+		if (ep_st != '0' && index(ep_st, '0 ') != 0)
+			fs.writefile(WIFI_PCIE_EP_OFF, '0\n');
+	}
+	if (!fs.access(WIFI_PCI_DEV) && fs.access('/sys/bus/pci/rescan')) {
+		fs.writefile('/sys/bus/pci/rescan', '1\n');
+		for (let i = 0; i < 30; i++) {
+			if (fs.access(WIFI_PCI_DEV))
+				break;
+			sleep(100);
+		}
+	}
+	if (!fs.access(WIFI_PCI_DEV))
+		return false;
+	if (!is_wifi_pci_bound())
+		fs.writefile(`${WIFI_PCI_DRV}/bind`, `${WIFI_PCI_BDF}\n`);
 	for (let i = 0; i < 40; i++) {
 		let entries = fs.lsdir('/sys/class/ieee80211');
 		if (entries && length(entries) > 0 && fs.access('/sys/class/net/wlan0'))
@@ -248,13 +268,27 @@ function ensure_wifi_pci_bound() {
 }
 
 function unbind_wifi_pci() {
-	if (fs.access('/sys/module/wlan') || !is_wifi_pci_bound())
+	if (fs.access('/sys/module/wlan'))
 		return false;
-	fs.writefile(`${WIFI_PCI_DRV}/unbind`, `${WIFI_PCI_BDF}\n`);
-	for (let i = 0; i < 25; i++) {
-		if (!is_wifi_pci_bound())
-			break;
-		sleep(100);
+	if (is_wifi_pci_bound()) {
+		fs.writefile(`${WIFI_PCI_DRV}/unbind`, `${WIFI_PCI_BDF}\n`);
+		for (let i = 0; i < 25; i++) {
+			if (!is_wifi_pci_bound())
+				break;
+			sleep(100);
+		}
+	}
+	if (!is_wifi_pci_bound() && fs.access(WIFI_PCIE_EP_OFF)) {
+		if (fs.access(`${WIFI_PCI_DEV}/remove`)) {
+			fs.writefile(`${WIFI_PCI_DEV}/remove`, '1\n');
+			for (let i = 0; i < 15; i++) {
+				if (!fs.access(WIFI_PCI_DEV))
+					break;
+				sleep(100);
+			}
+		}
+		if (!fs.access(WIFI_PCI_DEV))
+			fs.writefile(WIFI_PCIE_EP_OFF, '1\n');
 	}
 	return !is_wifi_pci_bound();
 }
@@ -304,12 +338,15 @@ function normalize_2g_channel(ch, country) {
 	return ch;
 }
 
-function normalize_5g_channel(ch, htmode) {
+function normalize_5g_channel(ch, htmode, country) {
 	ch = int(ch) || 36;
+	// CN regulatory domain enables 5150-5350 MHz (36..64) and 5725-5850 MHz (149..165); 100..144 are disabled
+	if (country == 'CN' && ch >= 100 && ch <= 144)
+		ch = 36;
 	if (htmode == 'EHT160' || htmode == 'HE160') {
 		// U60 Pro B31 regdb disables Ch 169..177, so Ch 149..165 CANNOT form 160 MHz!
 		// Only U-NII-1/2A (36..64 -> seg0=50) or U-NII-2C (100..128 -> seg0=114) are valid 160 MHz blocks.
-		if ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128))
+		if ((ch >= 36 && ch <= 64) || (country != 'CN' && ch >= 100 && ch <= 128))
 			return ch;
 		return 36;
 	}
@@ -335,8 +372,8 @@ function is_5g_ht40_plus(ch) {
 	return (int((ch - 36) / 4) % 2) == 0;
 }
 
-function compute_5g_seg0(ch, htmode) {
-	ch = normalize_5g_channel(ch, htmode);
+function compute_5g_seg0(ch, htmode, country) {
+	ch = normalize_5g_channel(ch, htmode, country);
 	if (ch == 165 || htmode == 'EHT20' || htmode == 'HT20') {
 		return ch;
 	}
@@ -358,10 +395,38 @@ function compute_5g_seg0(ch, htmode) {
 const IDLE_SLEEP_FILE    = '/tmp/u60-wifi-idle-sleep';
 const IDLE_SINCE_FILE    = '/tmp/u60-wifi-idle-since';
 const APPLYING_FILE      = '/tmp/u60-wifi-applying';
+const APPLY_PENDING_FILE = '/tmp/u60-wifi-apply.pending';
+const CFG_STAMP_FILE     = '/tmp/u60-wifi-cfg.ts';
+const ROLLBACK_STATE_FILE = '/tmp/u60-wifi-rollback.json';
 const STATUS_CACHE_FILE  = '/tmp/u60-wifi-status.json';
 const STA_CACHE_FILE     = '/tmp/u60-wifi-sta-cache.json';
 const STATUS_TTL_SEC     = 4;
 const STA_RATE_TTL_SEC   = 30;
+
+function resolve_hapd_cli() {
+	if (fs.access('/proc/1/root/usr/sbin/hostapd_cli') && fs.access('/proc/1/root/lib/ld-musl-aarch64.so.1'))
+		return '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	return '/usr/sbin/hostapd_cli';
+}
+
+function resolve_wpa_cli() {
+	if (fs.access('/proc/1/root/usr/sbin/wpa_cli') && fs.access('/proc/1/root/lib/ld-musl-aarch64.so.1'))
+		return '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/wpa_cli';
+	return '/usr/sbin/wpa_cli';
+}
+
+function bump_cfg_stamp() {
+	let ts = time();
+	let prev = int(trim(fs.readfile(CFG_STAMP_FILE) || '0'));
+	if (ts <= prev) ts = prev + 1;
+	fs.writefile(CFG_STAMP_FILE, '' + ts);
+	fs.unlink(ROLLBACK_STATE_FILE);
+	return ts;
+}
+
+function read_cfg_stamp() {
+	return int(trim(fs.readfile(CFG_STAMP_FILE) || '0'));
+}
 
 function is_wifi_applying() {
 	if (!fs.access(APPLYING_FILE)) return false;
@@ -371,6 +436,11 @@ function is_wifi_applying() {
 		return false;
 	}
 	return true;
+}
+
+function snapshot_wifi_backup() {
+	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
+		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
 }
 
 function write_json_private(path, obj) {
@@ -515,7 +585,7 @@ function load_cfg() {
 				ssid: r5.ssid || 'Mwrt_U60Pro',
 				key: r5.key || '12345678',
 				encryption: r5.encryption || 'sae-mixed',
-				channel: normalize_5g_channel(r5.channel || 36, r5.htmode || 'EHT80'),
+				channel: normalize_5g_channel(r5.channel || 36, r5.htmode || 'EHT80', cc_val),
 				htmode: r5.htmode || 'EHT80',
 				txpower: clamp_txpower(r5.txpower || 30),
 				hidden: (r5.hidden ?? '0') == '1'
@@ -593,7 +663,7 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, 
 		// 2) In 5G+6G HBS mode, WCN7851 SBS diplexer requires 5G Low (U-NII-1: ch 36..48, <= 5240 MHz, EHT80)
 		//    paired with 6G High (>= ch 133 on US/KR, or ch 85 EHT80 on U-NII-5 countries) to avoid 0 dBm / freq hijack.
 		let eff_ht = ((rep_on || hbs_5g_6g) && (r.htmode == 'EHT160' || r.htmode == 'HE160')) ? 'EHT80' : (r.htmode || 'EHT80');
-		let ch = normalize_5g_channel(r.channel || 36, eff_ht);
+		let ch = normalize_5g_channel(r.channel || 36, eff_ht, country);
 		if (hbs_5g_6g && ch > 48) ch = 36;
 		else if (rep_on && ch >= 52 && ch <= 144) ch = 36;
 		if (ch == 165) eff_ht = 'EHT20';
@@ -601,7 +671,7 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, 
 		let is40  = (eff_ht == 'EHT40' || eff_ht == 'HT40');
 		let is20  = (eff_ht == 'EHT20' || eff_ht == 'HT20');
 		let cw = is160 ? 2 : ((is40 || is20) ? 0 : 1);
-		let seg0 = compute_5g_seg0(ch, eff_ht);
+		let seg0 = compute_5g_seg0(ch, eff_ht, country);
 		// 5 GHz 160 MHz (Ch 36..64 or 100..128) spans DFS channels; country_code + ieee80211d + ieee80211h
 		// are required so Qualcomm hostapd completes DFS CAC -> state=ENABLED instead of stalling in UNINITIALIZED.
 		push(lines,
@@ -675,11 +745,22 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, 
 			'eht_su_beamformee=1',
 			'eht_mu_beamformer=1');
 		if (is320) {
-			push(lines,
-				'he_oper_chwidth=4',
-				`he_oper_centr_freq_seg0_idx=${seg0}`,
-				'eht_oper_chwidth=4',
-				`eht_oper_centr_freq_seg0_idx=${seg0}`);
+			if (is_ml) {
+				// Upstream OpenWrt 25.12 hostapd (wpad) defines CONF_OPER_CHWIDTH_320MHZ = 9 for EHT
+				// while 802.11ax HE caps at CONF_OPER_CHWIDTH_160MHZ = 2 on the primary 160 MHz subblock.
+				let he_seg0 = compute_6g_seg0(ch, 'EHT160');
+				push(lines,
+					'he_oper_chwidth=2',
+					`he_oper_centr_freq_seg0_idx=${he_seg0}`,
+					'eht_oper_chwidth=9',
+					`eht_oper_centr_freq_seg0_idx=${seg0}`);
+			} else {
+				push(lines,
+					'he_oper_chwidth=4',
+					`he_oper_centr_freq_seg0_idx=${seg0}`,
+					'eht_oper_chwidth=4',
+					`eht_oper_centr_freq_seg0_idx=${seg0}`);
+			}
 		} else {
 			push(lines,
 				`he_oper_chwidth=${is160 ? 2 : 1}`,
@@ -950,14 +1031,14 @@ function build_wpa_conf(rep, country) {
 		push(lines, '\tkey_mgmt=NONE');
 	} else if (enc == 'sae') {
 		let qkey = replace(replace(safe_key, '\\', '\\\\'), '"', '\\"');
-		push(lines, '\tkey_mgmt=SAE', '\tieee80211w=2', `\tsae_password="${qkey}"`);
+		push(lines, '\tkey_mgmt=SAE SAE-EXT-KEY', '\tieee80211w=2', `\tsae_password="${qkey}"`);
 	} else if (enc == 'psk2') {
 		let qkey = replace(replace(safe_key, '\\', '\\\\'), '"', '\\"');
 		push(lines, '\tkey_mgmt=WPA-PSK', '\tieee80211w=0', `\tpsk="${qkey}"`);
 	} else {
-		// Auto WPA2-PSK / WPA3-SAE mixed client compatibility
+		// Auto WPA2-PSK / WPA3-SAE / Wi-Fi 7 MLO SAE-EXT-KEY mixed client compatibility
 		let qkey = replace(replace(safe_key, '\\', '\\\\'), '"', '\\"');
-		push(lines, '\tkey_mgmt=WPA-PSK SAE', '\tieee80211w=1', `\tpsk="${qkey}"`, `\tsae_password="${qkey}"`);
+		push(lines, '\tkey_mgmt=WPA-PSK SAE SAE-EXT-KEY', '\tieee80211w=1', `\tpsk="${qkey}"`, `\tsae_password="${qkey}"`);
 	}
 	push(lines, '}');
 	return join('\n', lines) + '\n';
@@ -1342,7 +1423,7 @@ function get_repeater_live(cfg, ui_active, force_sta, scache, mono_now) {
 	let bssid = '', ssid = rep.ssid || '', freq = 0, sig = -100, rx_mbps = 0, tx_mbps = 0;
 
 	if (rep.enabled && fs.access('/sys/class/net/wlan0')) {
-		const WPA_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/wpa_cli';
+		const WPA_CLI = resolve_wpa_cli();
 		let ws = sh(`${WPA_CLI} -i wlan0 -p /var/run/wpa_supplicant status`);
 		for (let l in split(ws, '\n')) {
 			let m;
@@ -1679,7 +1760,7 @@ function get_live_status(opts) {
 		wifi_sta_total++;
 		push(clients, item);
 	};
-	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	const HAPD_CLI = resolve_hapd_cli();
 	for (let ifn in ['wlan0', 'wlan2', 'wlan2_link0', 'wlan2_link1']) {
 		let li = live_ifaces[ifn];
 		if (!li || li.type != 'AP' || li.is_mld_parent) {
@@ -1697,7 +1778,7 @@ function get_live_status(opts) {
 		if (sm) li.hapd_state = sm[1];
 		let cm = match(hst, /cac_time_left_seconds=(\d+)/);
 		if (cm) li.dfs_cac_left_sec = int(cm[1]);
-		if (!li.up && (li.hapd_state == 'DFS' || li.hapd_state == 'ENABLED' || li.hapd_state == 'HT_SCAN')) {
+		if (!li.up && (li.hapd_state == 'DFS' || li.hapd_state == 'ENABLED' || li.hapd_state == 'HT_SCAN' || li.hapd_state == 'COUNTRY_UPDATE' || li.hapd_state == 'ACS')) {
 			let fm = match(hst, /\nfreq=(\d+)/);
 			let chm = match(hst, /\nchannel=(\d+)/);
 			let ssm = match(hst, /\nssid\[0\]=(.+)/);
@@ -1710,7 +1791,7 @@ function get_live_status(opts) {
 			}
 			if (cwm) {
 				let cwv = int(cwm[1]);
-				li.width_mhz = (cwv == 4) ? 320 : ((cwv == 2) ? 160 : ((cwv == 1) ? 80 : 40));
+				li.width_mhz = (cwv == 4 || cwv == 9) ? 320 : ((cwv == 2) ? 160 : ((cwv == 1) ? 80 : 40));
 			}
 			if (li.freq_mhz > 0) li.up = true;
 		}
@@ -2045,6 +2126,12 @@ function get_live_status(opts) {
 		write_json_private(STA_CACHE_FILE, scache);
 	}
 
+	let rb_info = safe_json(fs.readfile(ROLLBACK_STATE_FILE), null);
+	if (rb_info && rb_info.ts && (time() - int(rb_info.ts)) > 45) {
+		fs.unlink(ROLLBACK_STATE_FILE);
+		rb_info = null;
+	}
+
 	let res_obj = {
 		ok: true,
 		applying: is_wifi_applying(),
@@ -2064,6 +2151,9 @@ function get_live_status(opts) {
 		repeater: rep_live,
 		radios: cfg.radios,
 		clients,
+		_cfg_ts: read_cfg_stamp(),
+		rolled_back_ts: rb_info ? int(rb_info.ts) : 0,
+		warning: rb_info ? ('' + (rb_info.warning || '')) : '',
 		_mono_ts: mono_now,
 		_sta_mono_ts: (wifi_sta_total > 0) ? oldest_sta_mono : mono_now,
 		_wifi_sta_total: wifi_sta_total,
@@ -2094,7 +2184,7 @@ function sync_phy_country(cc) {
 	let cur_cc = get_phy_reg_country();
 	if (cur_cc == cc || !fs.access('/sys/module/wlan')) return true;
 
-	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	const HAPD_CLI = resolve_hapd_cli();
 	for (let ifn in ['wlan2', 'wlan0']) {
 		if (!fs.access(`/sys/class/net/${ifn}`) || !is_netdev_up(ifn)) continue;
 		if (fs.access(`/var/run/hostapd/${ifn}`))
@@ -2147,9 +2237,9 @@ function apply_wifi() {
 		resume_ext_if_paused();
 	}
 
-	// Wait up to 9s for expected interfaces to reach AP / STA mode
+	// Wait up to 12s for expected interfaces to reach AP / STA mode
 	let ok = (expected == 0 && !res.repeater_active);
-	for (let i = 0; i < 9 && !ok; i++) {
+	for (let i = 0; i < 12 && !ok; i++) {
 		sleep(1000);
 		let st = get_live_status({ daemon: true, fresh: true });
 		let up_cnt = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
@@ -2181,7 +2271,7 @@ function apply_wifi() {
 		if (index(elnk, 'xhci') >= 0 || index(elnk, 'usb') >= 0)
 			sh_rc(`ip link set dev ${eif} master br-lan; ip link set dev ${eif} up`);
 	}
-	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
+	const HAPD_CLI = resolve_hapd_cli();
 	if (fs.access(`${HAPD_DIR}/wlan2-link0.meta`) || fs.access(`${HAPD_DIR}/wlan2-link1.meta`)) {
 		if (fs.access('/sys/class/net/wlan2'))
 			sh_rc('ip link set dev wlan2 master br-lan; ip link set dev wlan2 up');
@@ -2237,19 +2327,42 @@ function apply_wifi() {
 }
 
 function apply_wifi_checked() {
-	let st = apply_wifi();
-	let ctx = uci.cursor();
-	ctx.load('u60_wifi');
-	let want_2g = (ctx.get('u60_wifi', 'radio_2g', 'enabled') == '1');
-	let want_5g = (ctx.get('u60_wifi', 'radio_5g', 'enabled') == '1');
-	let want_6g = (ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1');
-	let want_cnt = (want_2g ? 1 : 0) + (want_5g ? 1 : 0) + (want_6g ? 1 : 0);
-	let got_cnt  = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
-	if (((want_cnt > 0 && got_cnt == 0) || (want_6g && !st.radios['6g'].active)) && fs.access('/tmp/u60_wifi.bak')) {
-		sh_rc('cp -f /tmp/u60_wifi.bak /etc/config/u60_wifi');
+	let st = null;
+	for (let pass = 0; pass < 4; pass++) {
+		fs.unlink(APPLY_PENDING_FILE);
+		let cfg_snap = fs.readfile('/etc/config/u60_wifi') || '';
 		st = apply_wifi();
-		st.rolled_back = true;
-		st.warning = '新无线参数（如 6GHz 频段或信道组合）未能启动 AP，已自动回退到上一份可用配置';
+		let cur_cfg = fs.readfile('/etc/config/u60_wifi') || '';
+		if (fs.access(APPLY_PENDING_FILE) || (cfg_snap != '' && cur_cfg != '' && cur_cfg != cfg_snap)) {
+			// A newer user Wi-Fi modification arrived while hostapd was restarting; apply the newer config instead of rolling back!
+			continue;
+		}
+		let ctx = uci.cursor();
+		ctx.load('u60_wifi');
+		let want_2g = (ctx.get('u60_wifi', 'radio_2g', 'enabled') == '1');
+		let want_5g = (ctx.get('u60_wifi', 'radio_5g', 'enabled') == '1');
+		let want_6g = (ctx.get('u60_wifi', 'radio_6g', 'enabled') == '1');
+		let want_cnt = (want_2g ? 1 : 0) + (want_5g ? 1 : 0) + (want_6g ? 1 : 0);
+		let got_cnt  = (st.radios['2g'].active ? 1 : 0) + (st.radios['5g'].active ? 1 : 0) + (st.radios['6g'].active ? 1 : 0);
+		if (((want_cnt > 0 && got_cnt == 0) || (want_6g && !st.radios['6g'].active)) && fs.access('/tmp/u60_wifi.bak')) {
+			let bak_cfg = fs.readfile('/tmp/u60_wifi.bak') || '';
+			if (bak_cfg != '' && bak_cfg != cur_cfg) {
+				sh_rc('cp -f /tmp/u60_wifi.bak /etc/config/u60_wifi');
+				let warn_msg = '新无线参数（如 6GHz 频段或信道组合）未能启动 AP，已自动回退到上一份可用配置';
+				let rb_ts = bump_cfg_stamp();
+				write_json_private(ROLLBACK_STATE_FILE, { ts: rb_ts, warning: warn_msg });
+				st = apply_wifi();
+				st.rolled_back = true;
+				st.rolled_back_ts = rb_ts;
+				st.warning = warn_msg;
+				write_json_private(STATUS_CACHE_FILE, st);
+			}
+		} else if (want_cnt == 0 || got_cnt > 0) {
+			// Refresh known-good backup to the newly verified user configuration so future rollbacks never revert to boot defaults
+			sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+			fs.unlink(ROLLBACK_STATE_FILE);
+		}
+		break;
 	}
 	fs.writefile('/tmp/.u60-force-slow', '1');
 	return st;
@@ -2259,20 +2372,23 @@ function schedule_apply_bg(check_rollback) {
 	fs.unlink(IDLE_SLEEP_FILE);
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	fs.writefile(APPLYING_FILE, '' + time());
+	let prev_pend = trim(fs.readfile(APPLY_PENDING_FILE) || '');
+	fs.writefile(APPLY_PENDING_FILE, (check_rollback || prev_pend == 'checked') ? 'checked\n' : 'plain\n');
 	invalidate_wifi_status_cache(false);
 	fs.writefile('/tmp/.u60-force-slow', '1');
 	let st = get_live_status({ fresh: true });
 	st.applying = true;
 	write_json_private(STATUS_CACHE_FILE, st);
-	let sub = check_rollback ? 'apply-checked' : 'apply';
+	let sub = (check_rollback || prev_pend == 'checked') ? 'apply-checked' : 'apply';
 	// Detach all inherited CGI/rpcd pipe descriptors and wait 1s before restarting hostapd
 	// so HTTP/ubus responses over Wi-Fi complete and ACK cleanly before radio teardown.
-	system(`(trap '' HUP PIPE; exec </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; sleep 1; exec 9>/tmp/u60-wifi-apply.lock; flock -w 45 9 || exit 0; exec 8>&-; /usr/sbin/u60-wifi-mgr ${sub} --locked) &`);
+	system(`(trap '' HUP PIPE; exec </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>/tmp/u60-wifi-next.lock; flock -n 8 || exit 0; sleep 1; exec /usr/sbin/u60-wifi-mgr ${sub} --from-next-queue) &`);
 	return st;
 }
 
 let is_bg = false;
 let has_lock = false;
+let from_next_queue = false;
 let is_daemon = false;
 let is_fresh = false;
 let is_force_sta = false;
@@ -2281,6 +2397,7 @@ let args = [];
 for (let a in ARGV) {
 	if (a == '--bg') is_bg = true;
 	else if (a == '--locked') has_lock = true;
+	else if (a == '--from-next-queue') from_next_queue = true;
 	else if (a == '--daemon') is_daemon = true;
 	else if (a == '--fresh') is_fresh = true;
 	else if (a == '--force-sta') is_force_sta = true;
@@ -2289,9 +2406,52 @@ for (let a in ARGV) {
 }
 let cmd = args[0] || 'status';
 
+let g_held_locks = [];
+function acquire_flock(path, wait_sec) {
+	let f = fs.open(path, 'a+') || fs.open(path, 'w');
+	if (!f) return null;
+	let t0 = clock(true);
+	let limit_ms = int((wait_sec || 0) * 1000);
+	while (true) {
+		if (f.lock('xn')) {
+			push(g_held_locks, f);
+			return f;
+		}
+		if (limit_ms <= 0) break;
+		let now = clock(true);
+		let elapsed_ms = ((now[0] - t0[0]) * 1000) + int((now[1] - t0[1]) / 1000000);
+		if (elapsed_ms >= limit_ms) break;
+		sleep(50);
+	}
+	f.close();
+	return null;
+}
+
+function ensure_cfg_lock(wait_sec) {
+	return !!acquire_flock('/tmp/u60-wifi-cfg.lock', wait_sec ?? 10);
+}
+
+function ensure_apply_lock(wait_sec) {
+	if (has_lock) return true;
+	if (!acquire_flock('/tmp/u60-wifi-apply.lock', wait_sec ?? 45))
+		return false;
+	has_lock = true;
+	if (from_next_queue) {
+		from_next_queue = false;
+		let f8 = fs.fdopen(8, 'w') || fs.fdopen(8, 'r');
+		if (f8) f8.close();
+	}
+	return true;
+}
+
+if (from_next_queue && !ensure_apply_lock(45))
+	exit(0);
+
 function run_locked_self(subcmd) {
 	if (has_lock) return null;
-	let out = sh(`flock -w 45 /tmp/u60-wifi-apply.lock /usr/sbin/u60-wifi-mgr ${subcmd} --locked`);
+	if (!ensure_apply_lock(45))
+		return { ok: false, error: 'wifi_apply_busy' };
+	let out = sh(`/usr/sbin/u60-wifi-mgr --locked ${subcmd}`);
 	return safe_json(out, null) || { ok: false, raw: out };
 }
 
@@ -2303,14 +2463,8 @@ if (cmd == 'status') {
 		print(sprintf('%J\n', hit));
 		exit(0);
 	}
-	if (!has_status_lock) {
-		let fl = `${is_daemon ? ' --daemon' : ''}${is_fresh ? ' --fresh' : ''}${is_force_sta ? ' --force-sta' : ''}`;
-		let out = sh(`flock -w 5 /tmp/u60-wifi-status.lock /usr/sbin/u60-wifi-mgr status --status-locked${fl}`);
-		if (out) {
-			print(out + '\n');
-			exit(0);
-		}
-	}
+	if (!has_status_lock)
+		acquire_flock('/tmp/u60-wifi-status.lock', 5);
 	let st = get_live_status({ daemon: is_daemon, fresh: is_fresh, force_sta: is_force_sta });
 	st.applying = is_wifi_applying();
 	print(sprintf('%J\n', st));
@@ -2330,12 +2484,12 @@ if (cmd == 'status') {
 		print('{"ok":false,"error":"invalid band or channel"}\n');
 		exit(1);
 	}
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`set-channel ${band} ${ch}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
-	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
-		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+	ensure_cfg_lock(10);
+	snapshot_wifi_backup();
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	let sec = `radio_${band}`;
@@ -2349,13 +2503,14 @@ if (cmd == 'status') {
 			cur_ht = 'EHT80';
 			ctx.set('u60_wifi', sec, 'htmode', cur_ht);
 		}
-		ch = normalize_5g_channel(ch, cur_ht);
+		ch = normalize_5g_channel(ch, cur_ht, cc);
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	} else {
 		ch = normalize_6g_psc_channel(ch, cc);
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	}
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
 	if (ctx.get('u60_wifi', sec, 'enabled') != '1') {
@@ -2364,15 +2519,16 @@ if (cmd == 'status') {
 		print(sprintf('%J\n', { ok: true, preset_only: true, band, channel: ch }));
 		exit(0);
 	}
-	let out = is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'));
+	let out = is_bg ? schedule_apply_bg(true) : (ensure_apply_lock(45) ? apply_wifi_checked() : { ok: false, error: 'wifi_apply_busy' });
 	fs.writefile('/tmp/.u60-force-slow', '1\n');
 	print(sprintf('%J\n', out));
 } else if (cmd == 'repeater-toggle') {
 	let en = (args[1] == '1' || args[1] == 'true');
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`repeater-toggle ${en ? 1 : 0}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
+	ensure_cfg_lock(10);
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	if (!ctx.get('u60_wifi', 'repeater')) ctx.set('u60_wifi', 'repeater', 'repeater');
@@ -2414,8 +2570,9 @@ if (cmd == 'status') {
 		}
 	}
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
-	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (ensure_apply_lock(45) ? apply_wifi() : { ok: false, error: 'wifi_apply_busy' })));
 } else if (cmd == 'repeater-forget') {
 	let ssid = args[1] || '';
 	let saved = forget_net_profile(ssid);
@@ -2428,10 +2585,11 @@ if (cmd == 'status') {
 		print('{"ok":false,"error":"invalid JSON"}\n');
 		exit(1);
 	}
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`repeater-set ${sq_arg(raw)}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
+	ensure_cfg_lock(10);
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	if (!ctx.get('u60_wifi', 'repeater')) ctx.set('u60_wifi', 'repeater', 'repeater');
@@ -2505,6 +2663,7 @@ if (cmd == 'status') {
 
 	if (final_key != null) ctx.set('u60_wifi', 'repeater', 'key', final_key);
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
 
 	let cur_ssid = ctx.get('u60_wifi', 'repeater', 'ssid') || '';
@@ -2515,7 +2674,7 @@ if (cmd == 'status') {
 		save_net_profile({ ssid: cur_ssid, bssid: cur_bssid, encryption: cur_enc, key: cur_key });
 	}
 
-	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
+	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (ensure_apply_lock(45) ? apply_wifi() : { ok: false, error: 'wifi_apply_busy' })));
 } else if (cmd == 'prepare') {
 	let res = generate_runtime_configs();
 	sync_wan_firewall(res.repeater_active);
@@ -2538,23 +2697,25 @@ if (cmd == 'status') {
 } else if (cmd == 'set-idle') {
 	let mins = int(args[1] ?? 10, 10);
 	if (mins < 0) mins = 0;
+	ensure_cfg_lock(10);
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	if (!ctx.get('u60_wifi', 'global')) ctx.set('u60_wifi', 'global', 'global');
 	ctx.set('u60_wifi', 'global', 'idle_off_min', '' + mins);
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	invalidate_wifi_status_cache(false);
 	if (mins == 0 && fs.access(IDLE_SLEEP_FILE)) {
-		print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (has_lock ? apply_wifi() : run_locked_self('apply'))));
+		print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : (ensure_apply_lock(45) ? apply_wifi() : { ok: false, error: 'wifi_apply_busy' })));
 	} else {
 		fs.writefile('/tmp/.u60-force-slow', '1');
 		print(sprintf('%J\n', { ok: true, idle_off_min: mins, idle_sleeping: !!fs.access(IDLE_SLEEP_FILE) }));
 	}
 } else if (cmd == 'idle-sleep') {
-	if (!has_lock) {
-		print(sprintf('%J\n', run_locked_self('idle-sleep')));
-		exit(0);
+	if (!ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
 	let st = get_live_status({ daemon: true, fresh: true });
 	let w_cnt = 0;
@@ -2563,6 +2724,7 @@ if (cmd == 'status') {
 	}
 	let any_en = st.radios['2g'].enabled || st.radios['5g'].enabled || st.radios['6g'].enabled;
 	if (st.idle_off_min > 0 && w_cnt == 0 && any_en && !st.idle_sleeping) {
+		fs.writefile(APPLYING_FILE, '' + time());
 		fs.writefile(IDLE_SLEEP_FILE, '' + time());
 		fs.unlink(IDLE_SINCE_FILE);
 		invalidate_wifi_status_cache(true);
@@ -2576,6 +2738,7 @@ if (cmd == 'status') {
 			if (length(st.clients || []) == 0)
 				pause_ext_if_idle();
 		}
+		fs.unlink(APPLYING_FILE);
 		invalidate_wifi_status_cache(true);
 		fs.writefile('/tmp/.u60-force-slow', '1');
 		print('{"ok":true,"idle_sleeping":true}\n');
@@ -2583,9 +2746,9 @@ if (cmd == 'status') {
 		print('{"ok":true,"idle_sleeping":false,"skipped":true}\n');
 	}
 } else if (cmd == 'idle-wake') {
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self('idle-wake');
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
 	if (!fs.access(IDLE_SLEEP_FILE)) {
 		resume_ext_if_paused();
@@ -2598,9 +2761,23 @@ if (cmd == 'status') {
 	resume_ext_if_paused();
 	print(sprintf('%J\n', is_bg ? schedule_apply_bg(false) : apply_wifi()));
 } else if (cmd == 'apply') {
-	print(sprintf('%J\n', has_lock ? apply_wifi() : run_locked_self('apply')));
+	if (!ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
+	}
+	if (from_next_queue && trim(fs.readfile(APPLY_PENDING_FILE) || '') == 'checked') {
+		print(sprintf('%J\n', apply_wifi_checked()));
+	} else {
+		let st = null;
+		for (let pass = 0; pass < 4; pass++) {
+			fs.unlink(APPLY_PENDING_FILE);
+			st = apply_wifi();
+			if (!fs.access(APPLY_PENDING_FILE)) break;
+		}
+		print(sprintf('%J\n', st));
+	}
 } else if (cmd == 'apply-checked') {
-	print(sprintf('%J\n', has_lock ? apply_wifi_checked() : run_locked_self('apply-checked')));
+	print(sprintf('%J\n', ensure_apply_lock(45) ? apply_wifi_checked() : { ok: false, error: 'wifi_apply_busy' }));
 } else if (cmd == 'toggle') {
 	let band = args[1];
 	let val  = (args[2] == '1' || args[2] == 'true');
@@ -2608,12 +2785,12 @@ if (cmd == 'status') {
 		print('{"ok":false,"error":"invalid band"}\n');
 		exit(1);
 	}
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`toggle ${band} ${val ? 1 : 0}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
-	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
-		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+	ensure_cfg_lock(10);
+	snapshot_wifi_backup();
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	ctx.set('u60_wifi', `radio_${band}`, 'enabled', val ? '1' : '0');
@@ -2665,7 +2842,12 @@ if (cmd == 'status') {
 	let c2 = int(ctx.get('u60_wifi', 'radio_2g', 'channel') || 11, 10);
 	let n2 = normalize_2g_channel(c2, eff_cc);
 	if (n2 != c2) ctx.set('u60_wifi', 'radio_2g', 'channel', '' + n2);
+	let c5 = int(ctx.get('u60_wifi', 'radio_5g', 'channel') || 36, 10);
+	let h5 = ctx.get('u60_wifi', 'radio_5g', 'htmode') || 'EHT80';
+	let n5 = normalize_5g_channel(c5, h5, eff_cc);
+	if (n5 != c5) ctx.set('u60_wifi', 'radio_5g', 'channel', '' + n5);
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
 	print(sprintf('%J\n', is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'))));
@@ -2676,9 +2858,9 @@ if (cmd == 'status') {
 		print('{"ok":false,"error":"invalid JSON"}\n');
 		exit(1);
 	}
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`set ${sq_arg(raw)}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
 	// Validate SSIDs & WPA/SAE passphrases before backing up or mutating UCI
 	if (payload.radios && type(payload.radios) == 'object') {
@@ -2705,8 +2887,8 @@ if (cmd == 'status') {
 			}
 		}
 	}
-	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
-		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+	ensure_cfg_lock(10);
+	snapshot_wifi_backup();
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 
@@ -2744,9 +2926,10 @@ if (cmd == 'status') {
 			if (r.channel) ctx.set('u60_wifi', sec, 'channel', '' + int(r.channel, 10));
 			if (r.htmode) ctx.set('u60_wifi', sec, 'htmode', replace('' + r.htmode, /[^A-Za-z0-9_-]/g, ''));
 			if (b == '5g') {
+				let cur_cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 				let cur_ch = int(ctx.get('u60_wifi', sec, 'channel') || 36, 10);
 				let cur_ht = ctx.get('u60_wifi', sec, 'htmode') || 'EHT80';
-				let norm_ch = normalize_5g_channel(cur_ch, cur_ht);
+				let norm_ch = normalize_5g_channel(cur_ch, cur_ht, cur_cc);
 				if (norm_ch != cur_ch) ctx.set('u60_wifi', sec, 'channel', '' + norm_ch);
 			}
 			if (r.txpower) ctx.set('u60_wifi', sec, 'txpower', '' + clamp_txpower(r.txpower));
@@ -2787,6 +2970,10 @@ if (cmd == 'status') {
 	let cur_2g_ch = int(ctx.get('u60_wifi', 'radio_2g', 'channel') || 11, 10);
 	let norm_2g_ch = normalize_2g_channel(cur_2g_ch, final_cc);
 	if (norm_2g_ch != cur_2g_ch) ctx.set('u60_wifi', 'radio_2g', 'channel', '' + norm_2g_ch);
+	let cur_5g_ch = int(ctx.get('u60_wifi', 'radio_5g', 'channel') || 36, 10);
+	let cur_5g_ht = ctx.get('u60_wifi', 'radio_5g', 'htmode') || 'EHT80';
+	let norm_5g_ch = normalize_5g_channel(cur_5g_ch, cur_5g_ht, final_cc);
+	if (norm_5g_ch != cur_5g_ch) ctx.set('u60_wifi', 'radio_5g', 'channel', '' + norm_5g_ch);
 	let cur_6g_ch = int(ctx.get('u60_wifi', 'radio_6g', 'channel') || 37, 10);
 	let norm_6g_ch = normalize_6g_psc_channel(cur_6g_ch, final_cc);
 	if (norm_6g_ch != cur_6g_ch) ctx.set('u60_wifi', 'radio_6g', 'channel', '' + norm_6g_ch);
@@ -2802,18 +2989,19 @@ if (cmd == 'status') {
 		}
 	}
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
 
 	print(sprintf('%J\n', is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'))));
 } else if (cmd == 'mlo-toggle') {
 	let en = (args[1] == '1' || args[1] == 'true');
-	if (!is_bg && !has_lock) {
-		let r = run_locked_self(`mlo-toggle ${en ? 1 : 0}`);
-		if (r) { print(sprintf('%J\n', r)); exit(r.ok ? 0 : 1); }
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
 	}
-	if (!is_wifi_applying() || !fs.access('/tmp/u60_wifi.bak'))
-		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+	ensure_cfg_lock(10);
+	snapshot_wifi_backup();
 	let ctx = uci.cursor();
 	ctx.load('u60_wifi');
 	if (!ctx.get('u60_wifi', 'global')) ctx.set('u60_wifi', 'global', 'global');
@@ -2855,6 +3043,7 @@ if (cmd == 'status') {
 		}
 	}
 	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
 	sh_rc('sync');
 	write_wifi_qr(load_cfg());
 	print(sprintf('%J\n', is_bg ? schedule_apply_bg(true) : (has_lock ? apply_wifi_checked() : run_locked_self('apply-checked'))));

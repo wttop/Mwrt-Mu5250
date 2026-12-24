@@ -301,6 +301,36 @@
  	.flags = RETAIN_FF_ENABLE,
  };
  
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -45,6 +45,10 @@
+ static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
+ static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
+ static bool psci_cpuidle_use_syscore;
++/* U60_PSCI_MAX_CLUSTER_STATE */
++extern unsigned int u60_psci_max_cluster_clamp;
++unsigned int u60_psci_max_cluster_clamp;
++EXPORT_SYMBOL_GPL(u60_psci_max_cluster_clamp);
+ 
+ void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
+ 			   u32 state)
+@@ -83,8 +87,15 @@
+ 		pm_runtime_put_sync_suspend(pd_dev);
+ 
+ 	ds = this_cpu_ptr(&psci_domain_state);
+-	if (ds->state)
++	if (ds->state) {
++		unsigned int clamp_lvl = READ_ONCE(u60_psci_max_cluster_clamp);
++
+ 		state = ds->state;
++		if (clamp_lvl == 1 && state == 0x4100b344U)
++			state = 0x41001344U;
++		else if (clamp_lvl >= 2 && (state == 0x4100b344U || state == 0x41001344U))
++			state = 0x41000044U;
++	}
+ 
+ 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
+ 	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
 --- a/drivers/gpu/drm/tiny/Kconfig
 +++ b/drivers/gpu/drm/tiny/Kconfig
 @@ -215,3 +215,12 @@
@@ -323,6 +353,27 @@
  obj-$(CONFIG_TINYDRM_REPAPER)		+= repaper.o
  obj-$(CONFIG_TINYDRM_SHARP_MEMORY)	+= sharp-memory.o
 +obj-$(CONFIG_DRM_QCOM_QPIC_ST77926) += qcom_qpic_display.o
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
+ 
+@@ -165,6 +166,10 @@
+ 	if (err)
+ 		return IRQ_HANDLED;
+ 
++	/* U60_PWRKEY_PM_WAKEUP: immediately abort in-progress s2idle freeze & hold 2s wake lock */
++	if (device_may_wakeup(pwrkey->dev))
++		pm_wakeup_dev_event(pwrkey->dev, 2000, true);
++
+ 	sts &= pwrkey->data->status_bit;
+ 
+ 	if (pwrkey->sw_debounce_time_us && !sts)
 --- a/drivers/input/touchscreen/Makefile
 +++ b/drivers/input/touchscreen/Makefile
 @@ -119,3 +119,4 @@
@@ -332,22 +383,107 @@
 +obj-y += sitronix_mu5250_ts.o
 --- a/drivers/interconnect/qcom/sdx75.c
 +++ b/drivers/interconnect/qcom/sdx75.c
-@@ -790,6 +790,7 @@
-
+@@ -740,8 +740,10 @@
+ 	.nodes = { &qxm_crypto },
+ };
+ 
++/* U60_SDX75_BCM_ENABLE_MASK: match Stock 5.15 qnoc-sdxpinn one-hot BCM masks */
+ static struct qcom_icc_bcm bcm_cn0 = {
+ 	.name = "CN0",
++	.enable_mask = 0x1,
+ 	.keepalive = true,
+ 	.num_nodes = 39,
+ 	.nodes = { &qhm_pcie_rscc, &qnm_gemnoc_cnoc,
+@@ -790,6 +792,7 @@
+ 
  static struct qcom_icc_bcm bcm_sh1 = {
  	.name = "SH1",
-+	.keepalive = true,
++	.enable_mask = 0x1,
  	.num_nodes = 10,
  	.nodes = { &alm_sys_tcu, &chm_apps,
  		   &qnm_gemnoc_cfg, &qnm_mdsp,
-@@ -807,6 +808,7 @@
-
+@@ -807,6 +810,7 @@
+ 
  static struct qcom_icc_bcm bcm_sn1 = {
  	.name = "SN1",
-+	.keepalive = true,
++	.enable_mask = 0x1,
  	.num_nodes = 21,
  	.nodes = { &xm_pcie3_0, &xm_pcie3_1,
  		   &xm_pcie3_2, &qhm_audio,
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -2258,6 +2258,10 @@
+ {
+ 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
+ 
++	/* U60_QCOM_SMMU500_SAFE_SHUTDOWN */
++	if (of_device_is_compatible(smmu->dev->of_node, "qcom,smmu-500"))
++		return;
++
+ 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
+ 		dev_notice(&pdev->dev, "disabling translation\n");
+ 
+@@ -2307,11 +2311,32 @@
+ 	return 0;
+ }
+ 
++/* U60_SMMU_NOIRQ_RESUME: runtime-gated (default 0 to match Stock 5.15 arm_smmu_pm_ops) */
++unsigned int u60_smmu_noirq_enable;
++EXPORT_SYMBOL_GPL(u60_smmu_noirq_enable);
++
++static int __maybe_unused arm_smmu_pm_resume_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++
++	if (READ_ONCE(u60_smmu_noirq_enable) &&
++	    smmu && smmu->num_clks == 0 && !pm_runtime_suspended(dev)) {
++		arm_smmu_device_reset(smmu);
++		smmu->noirq_restored = true;
++	}
++	return 0;
++}
++
+ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
+ {
+ 	int ret;
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 
++	if (smmu && smmu->noirq_restored) {
++		smmu->noirq_restored = false;
++		return 0;
++	}
++
+ 	ret = clk_bulk_prepare(smmu->num_clks, smmu->clks);
+ 	if (ret)
+ 		return ret;
+@@ -2331,6 +2356,9 @@
+ 	int ret = 0;
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 
++	if (smmu)
++		smmu->noirq_restored = false;
++
+ 	if (pm_runtime_suspended(dev))
+ 		goto clk_unprepare;
+ 
+@@ -2345,6 +2373,7 @@
+ 
+ static const struct dev_pm_ops arm_smmu_pm_ops = {
+ 	SET_SYSTEM_SLEEP_PM_OPS(arm_smmu_pm_suspend, arm_smmu_pm_resume)
++	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, arm_smmu_pm_resume_noirq)
+ 	SET_RUNTIME_PM_OPS(arm_smmu_runtime_suspend,
+ 			   arm_smmu_runtime_resume, NULL)
+ };
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -335,6 +335,7 @@
+ 	int				num_clks;
+ 	unsigned int			*irqs;
+ 	struct clk_bulk_data		*clks;
++	bool				noirq_restored;
+ 
+ 	spinlock_t			global_sync_lock;
+ 
 --- a/drivers/iommu/dma-iommu.c
 +++ b/drivers/iommu/dma-iommu.c
 @@ -547,6 +547,9 @@
@@ -360,6 +496,72 @@
  	return 0;
  }
  
+--- a/drivers/irqchip/qcom-pdc.c
++++ b/drivers/irqchip/qcom-pdc.c
+@@ -124,6 +124,10 @@
+ struct pdc_desc {
+ 	void __iomem			*base;
+ 	void __iomem			*prev_base;
++	/* U60_SDX75_PDC_V30_AND_SPI_CFG */
++	void __iomem			*spi_cfg_base;
++	resource_size_t			spi_cfg_size;
++	bool				sdx75_quirk;
+ 	u32				version;
+ 	u32				num_spis;
+ 
+@@ -406,6 +410,26 @@
+ 	pdc_type |= (old_pdc_type & ~pdc->cfg_fields->irq_type);
+ 	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+ 
++	if (pdc->spi_cfg_base && d->parent_data && d->parent_data->hwirq >= 32) {
++		u32 spi = (u32)(d->parent_data->hwirq - 32);
++		u32 reg_off = (spi >> 5) * sizeof(u32);
++		u32 bit = BIT(spi & 31);
++
++		if (reg_off + sizeof(u32) <= pdc->spi_cfg_size) {
++			unsigned long flags;
++			u32 val;
++
++			raw_spin_lock_irqsave(&pdc->lock, flags);
++			val = readl_relaxed(pdc->spi_cfg_base + reg_off);
++			if (type & IRQ_TYPE_LEVEL_MASK)
++				val |= bit;
++			else
++				val &= ~bit;
++			writel_relaxed(val, pdc->spi_cfg_base + reg_off);
++			raw_spin_unlock_irqrestore(&pdc->lock, flags);
++		}
++	}
++
+ 	ret = irq_chip_set_type_parent(d, type);
+ 	if (ret)
+ 		return ret;
+@@ -682,7 +706,24 @@
+ 
+ 	pdc->version = pdc_reg_read(PDC_VERSION_REG, 0);
+ 
+-	if (pdc->version >= PDC_VERSION_3_2) {
++	if (of_device_is_compatible(node, "qcom,sdx75-pdc")) {
++		struct resource spi_res;
++		u32 init_en0 = pdc_reg_read(0x10, 0);
++		u32 init_cfg1 = pdc_reg_read(0x110, 1);
++
++		pdc->sdx75_quirk = true;
++		pdc->cfg_fields = &pdc_cfg_v3_0;
++		pdc->regs = &pdc_v3_0;
++		pdc->enable_intr = pdc_enable_intr_bank;
++		if (!of_address_to_resource(node, 1, &spi_res)) {
++			pdc->spi_cfg_base = devm_ioremap(dev, spi_res.start,
++							 resource_size(&spi_res));
++			if (pdc->spi_cfg_base)
++				pdc->spi_cfg_size = resource_size(&spi_res);
++		}
++		pr_info("u60-pdc: sdx75 version=0x%08x init_en0=0x%08x init_cfg1=0x%08x spi_cfg=%d\n",
++			pdc->version, init_en0, init_cfg1, pdc->spi_cfg_base ? 1 : 0);
++	} else if (pdc->version >= PDC_VERSION_3_2) {
+ 		pdc->cfg_fields = &pdc_cfg_v3_2;
+ 		pdc->regs = &pdc_v3_2;
+ 		pdc->enable_intr = pdc_enable_intr_cfg;
 --- a/drivers/leds/Makefile
 +++ b/drivers/leds/Makefile
 @@ -127,3 +127,4 @@
@@ -367,6 +569,173 @@
  # Simatic LED drivers
  obj-y					+= simatic/
 +obj-y += aw9523b_bl.o
+--- a/drivers/mmc/host/sdhci-msm.c
++++ b/drivers/mmc/host/sdhci-msm.c
+@@ -312,6 +312,26 @@
+ 	u32 ddr_config;
+ 	bool vqmmc_enabled;
+ 	bool non_cqe_ice_init_done;
++	/* U60_SDHCI_MSM_CX_COLLAPSE_RESTORE (matches Stock 5.15 qcom,restore-after-cx-collapse) */
++	bool cx_regs_saved;
++	u32 saved_vendor_spec;
++	u32 saved_pwrctl_mask;
++	u32 saved_pwrctl_ctl;
++	u32 saved_vendor_spec_func2;
++	u32 saved_vendor_spec3;
++	u32 saved_vendor_caps0;
++	u32 saved_testbus_config;
++	u32 saved_dll_config;
++	u32 saved_dll_config_2;
++	u32 saved_dll_config_3;
++	u32 saved_ddr_config;
++	u32 saved_dll_usr_ctl;
++	u32 saved_clk_ctrl;
++	u32 saved_auto_cmd_host_ctrl2;
++	u32 saved_signal_enable;
++	u32 saved_int_enable;
++	u32 saved_host_pwr_ctrl;
++	u32 saved_caps_1;
+ };
+ 
+ static const struct sdhci_msm_offset *sdhci_priv_msm_offset(struct sdhci_host *host)
+@@ -2556,6 +2576,7 @@
+ 	{.compatible = "qcom,sdm670-sdhci", .data = &sdm845_sdhci_var},
+ 	{.compatible = "qcom,sdm845-sdhci", .data = &sdm845_sdhci_var},
+ 	{.compatible = "qcom,sc7180-sdhci", .data = &sdm845_sdhci_var},
++	{.compatible = "qcom,sdx75-sdhci", .data = &sdm845_sdhci_var},
+ 	{},
+ };
+ 
+@@ -2929,6 +2950,94 @@
+ 		clk_disable_unprepare(msm_host->bus_clk);
+ }
+ 
++static void sdhci_msm_cx_registers_save(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
++	const struct sdhci_msm_offset *off = msm_host->offset;
++
++	if (!msm_host->mci_removed || !host->ioaddr ||
++	    !host->mmc || !host->mmc->card)
++		return;
++
++	msm_host->saved_vendor_spec = readl_relaxed(host->ioaddr + off->core_vendor_spec);
++	msm_host->saved_pwrctl_mask = readl_relaxed(host->ioaddr + off->core_pwrctl_mask);
++	msm_host->saved_vendor_spec_func2 = readl_relaxed(host->ioaddr + off->core_vendor_spec_func2);
++	msm_host->saved_vendor_spec3 = readl_relaxed(host->ioaddr + off->core_vendor_spec3);
++	msm_host->saved_clk_ctrl = sdhci_readl(host, SDHCI_CLOCK_CONTROL);
++	msm_host->saved_auto_cmd_host_ctrl2 = sdhci_readl(host, SDHCI_AUTO_CMD_STATUS);
++	msm_host->saved_pwrctl_ctl = readl_relaxed(host->ioaddr + off->core_pwrctl_ctl);
++	msm_host->saved_signal_enable = sdhci_readl(host, SDHCI_SIGNAL_ENABLE);
++	msm_host->saved_int_enable = sdhci_readl(host, SDHCI_INT_ENABLE);
++	msm_host->saved_host_pwr_ctrl = sdhci_readl(host, SDHCI_HOST_CONTROL);
++	msm_host->saved_vendor_caps0 = readl_relaxed(host->ioaddr + off->core_vendor_spec_capabilities0);
++	msm_host->saved_caps_1 = sdhci_readl(host, SDHCI_CAPABILITIES_1);
++	msm_host->saved_testbus_config = readl_relaxed(host->ioaddr + off->core_testbus_config);
++	msm_host->saved_dll_config = readl_relaxed(host->ioaddr + off->core_dll_config);
++	msm_host->saved_dll_config_2 = readl_relaxed(host->ioaddr + off->core_dll_config_2);
++	msm_host->saved_dll_config_3 = readl_relaxed(host->ioaddr + off->core_dll_config_3);
++	msm_host->saved_ddr_config = readl_relaxed(host->ioaddr + off->core_ddr_config);
++	msm_host->saved_dll_usr_ctl = readl_relaxed(host->ioaddr + off->core_dll_usr_ctl);
++	msm_host->cx_regs_saved = true;
++}
++
++static void sdhci_msm_cx_registers_restore(struct sdhci_host *host)
++{
++	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
++	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
++	const struct sdhci_msm_offset *off = msm_host->offset;
++	u32 status;
++	int retries;
++
++	if (!msm_host->cx_regs_saved)
++		return;
++	/* Only restore when VDD_CX collapse actually wiped SDCC PWRCTL_MASK to 0 */
++	if (readl_relaxed(host->ioaddr + off->core_pwrctl_mask) != 0)
++		return;
++
++	/* Mask PWRCTL IRQ while restoring SDHCI_POWER_CONTROL / HOST_CONTROL2 */
++	writel_relaxed(0, host->ioaddr + off->core_pwrctl_mask);
++	writel_relaxed(msm_host->saved_vendor_spec, host->ioaddr + off->core_vendor_spec);
++	writel_relaxed(msm_host->saved_vendor_spec_func2, host->ioaddr + off->core_vendor_spec_func2);
++	writel_relaxed(msm_host->saved_vendor_spec3, host->ioaddr + off->core_vendor_spec3);
++
++	sdhci_writel(host, msm_host->saved_clk_ctrl, SDHCI_CLOCK_CONTROL);
++	sdhci_writel(host, msm_host->saved_auto_cmd_host_ctrl2, SDHCI_AUTO_CMD_STATUS);
++	sdhci_writel(host, msm_host->saved_signal_enable, SDHCI_SIGNAL_ENABLE);
++	sdhci_writel(host, msm_host->saved_int_enable, SDHCI_INT_ENABLE);
++	sdhci_writel(host, msm_host->saved_host_pwr_ctrl, SDHCI_HOST_CONTROL);
++
++	writel_relaxed(msm_host->saved_vendor_caps0, host->ioaddr + off->core_vendor_spec_capabilities0);
++	sdhci_writel(host, msm_host->saved_caps_1, SDHCI_CAPABILITIES_1);
++	writel_relaxed(msm_host->saved_testbus_config, host->ioaddr + off->core_testbus_config);
++
++	msm_host->cx_regs_saved = false;
++	status = readl_relaxed(host->ioaddr + off->core_pwrctl_status) & 0xf;
++	if (status) {
++		for (retries = 10; retries > 0; retries--) {
++			writel_relaxed(status, host->ioaddr + off->core_pwrctl_clear);
++			mb();
++			udelay(10);
++			if (!(readl_relaxed(host->ioaddr + off->core_pwrctl_status) & status))
++				break;
++		}
++	}
++
++	writel_relaxed(msm_host->saved_pwrctl_ctl, host->ioaddr + off->core_pwrctl_ctl);
++	writel_relaxed(msm_host->saved_pwrctl_mask ?: INT_MASK,
++		       host->ioaddr + off->core_pwrctl_mask);
++	mb();
++
++	if (sdhci_msm_is_tuning_needed(host)) {
++		writel_relaxed(msm_host->saved_dll_config_2, host->ioaddr + off->core_dll_config_2);
++		writel_relaxed(msm_host->saved_dll_config_3, host->ioaddr + off->core_dll_config_3);
++		writel_relaxed(msm_host->saved_ddr_config, host->ioaddr + off->core_ddr_config);
++		writel_relaxed(msm_host->saved_dll_usr_ctl, host->ioaddr + off->core_dll_usr_ctl);
++		writel_relaxed(msm_host->saved_dll_config & 0x9fffffffU,
++			       host->ioaddr + off->core_dll_config);
++	}
++}
++
+ static int sdhci_msm_runtime_suspend(struct device *dev)
+ {
+ 	struct sdhci_host *host = dev_get_drvdata(dev);
+@@ -2940,6 +3049,8 @@
+ 	host->runtime_suspended = true;
+ 	spin_unlock_irqrestore(&host->lock, flags);
+ 
++	sdhci_msm_cx_registers_save(host);
++
+ 	/* Drop the performance vote */
+ 	dev_pm_opp_set_rate(dev, 0);
+ 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+@@ -2956,10 +3067,16 @@
+ 	unsigned long flags;
+ 	int ret;
+ 
++	if (msm_host->clk_rate)
++		dev_pm_opp_set_rate(dev, msm_host->clk_rate);
++
+ 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(msm_host->bulk_clks),
+ 				       msm_host->bulk_clks);
+ 	if (ret)
+ 		return ret;
++
++	sdhci_msm_cx_registers_restore(host);
++
+ 	/*
+ 	 * Whenever core-clock is gated dynamically, it's needed to
+ 	 * restore the SDR DLL settings when the clock is ungated.
+@@ -2970,8 +3087,6 @@
+ 			return ret;
+ 	}
+ 
+-	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+-
+ 	ret = sdhci_msm_ice_resume(msm_host);
+ 	if (ret)
+ 		return ret;
 --- a/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c
 +++ b/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c
 @@ -285,6 +285,9 @@
@@ -3606,6 +3975,26 @@
  			} else {
  				*htt_ring_id = HTT_RXDMA_HOST_BUF_RING;
  				*htt_ring_type = HTT_SW_TO_HW_RING;
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.c
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
+@@ -594,7 +594,7 @@
+ 	 * already present
+ 	 */
+ 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id != hw_link_id)
++	if (temp_peer && temp_peer != peer)
+ 		ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
+ 
+ 	ret = ath12k_dp_link_peer_rhash_add(dp, peer);
+@@ -653,7 +653,7 @@
+ 
+ 	/* To handle roaming and split phy scenario */
+ 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id == hw_link_id)
++	if (temp_peer == peer)
+ 		ath12k_dp_link_peer_rhash_delete(dp, peer);
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
 --- a/drivers/net/wireless/ath/ath12k/dp_rx.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
 @@ -132,6 +132,14 @@
@@ -3644,7 +4033,26 @@
  	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
  		ath12k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
  }
-@@ -1691,6 +1706,11 @@
+@@ -1190,6 +1205,18 @@
+ 		rx_info->rx_status->flag |= RX_FLAG_8023;
+ 		break;
+ 	case DP_RX_DECAP_TYPE_8023:
++		/* U60_ATH12K_8023_EAPOL_UNDECAP */
++		if (msdu->len >= sizeof(struct ethhdr) + sizeof(struct ath12k_dp_rx_rfc1042_hdr)) {
++			const struct ath12k_dp_rx_rfc1042_hdr *llc =
++				(const void *)(msdu->data + sizeof(struct ethhdr));
++
++			if (llc->snap_type == cpu_to_be16(ETH_P_PAE)) {
++				ATH12K_SKB_RXCB(msdu)->is_eapol = true;
++				ath12k_dp_rx_h_undecap_eth(dp_pdev, msdu, enctype, rx_info,
++							   decap_type);
++				break;
++			}
++		}
+ 		/*
+ 		 * Note that ethernet decap format indicates that the decapped
+ 		 * packet is either Ethernet 2 (DIX)  or 802.3 (uses SNAP/LLC).
+@@ -1691,6 +1718,11 @@
  		return ret;
  	}
  
@@ -4115,8 +4523,30 @@
  	mutex_unlock(&ah->hw_mutex);
  }
  EXPORT_SYMBOL(ath12k_mac_op_stop);
-@@ -10207,10 +10360,11 @@
+@@ -10205,12 +10358,33 @@
+ 	return 0;
+ }
  
++/* U60_WCN7850_STA_NWIFI_TX */
++static bool ath12k_u60_wcn7850_no_eth_svc(struct ath12k_vif *ahvif)
++{
++	struct ath12k_hw *ah = ahvif ? ahvif->ah : NULL;
++	struct ath12k *iter_ar;
++	int i;
++
++	if (!ah)
++		return false;
++
++	for_each_ar(ah, iter_ar, i) {
++		if (iter_ar->ab && iter_ar->ab->hw_rev == ATH12K_HW_WCN7850_HW20 &&
++		    iter_ar->wmi && iter_ar->wmi->wmi_ab &&
++		    !test_bit(WMI_TLV_SERVICE_ETH_OFFLOAD, iter_ar->wmi->wmi_ab->svc_map))
++			return true;
++	}
++
++	return false;
++}
++
  static void ath12k_mac_update_vif_offload(struct ath12k_link_vif *arvif)
  {
 +	/* U60_SAFE_UPDATE_VIF_OFFLOAD */
@@ -4128,10 +4558,16 @@
  	u32 param_id, param_value;
  	int ret;
  
-@@ -10222,6 +10376,18 @@
+@@ -10221,6 +10395,23 @@
+ 					IEEE80211_OFFLOAD_DECAP_ENABLED |
  					IEEE80211_OFFLOAD_ENCAP_MCAST |
  					IEEE80211_OFFLOAD_ENCAP_4ADDR);
- 
++	else if (vif->type != NL80211_IFTYPE_AP &&
++		 ath12k_u60_wcn7850_no_eth_svc(ahvif))
++		vif->offload_flags &= ~(IEEE80211_OFFLOAD_ENCAP_ENABLED |
++					IEEE80211_OFFLOAD_ENCAP_MCAST |
++					IEEE80211_OFFLOAD_ENCAP_4ADDR);
++
 +	if (!ar || !arvif->is_created) {
 +		if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
 +			ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
@@ -4143,11 +4579,10 @@
 +		return;
 +	}
 +	ab = ar->ab;
-+
+ 
  	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
  		ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
- 	else if (test_bit(ATH12K_FLAG_RAW_MODE, &ab->dev_flags))
-@@ -10256,6 +10422,9 @@
+@@ -10256,6 +10447,9 @@
  			    arvif->vdev_id, ret);
  		vif->offload_flags &= ~IEEE80211_OFFLOAD_DECAP_ENABLED;
  	}
@@ -4157,7 +4592,40 @@
  }
  
  void ath12k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
-@@ -10956,6 +11125,9 @@
+@@ -10268,7 +10462,10 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* U60_MAC_OP_UPDATE_VIF_OFFLOAD_UNBOUND */
+ 	if (vif->valid_links) {
++		bool updated = false;
++
+ 		links = vif->valid_links;
+ 		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+@@ -10276,9 +10473,11 @@
+ 				continue;
+ 
+ 			ath12k_mac_update_vif_offload(arvif);
++			updated = true;
+ 		}
+ 
+-		return;
++		if (updated)
++			return;
+ 	}
+ 
+ 	ath12k_mac_update_vif_offload(&ahvif->deflink);
+@@ -10899,6 +11098,8 @@
+ 	vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD;
+ 
+ 	ath12k_mac_determine_vdev_type(vif, ahvif);
++	/* U60_MAC_ADD_IFACE_OFFLOAD_SYNC */
++	ath12k_mac_update_vif_offload(arvif);
+ 
+ 	for_each_ar(ah, ar, i) {
+ 		if (!ath12k_wmi_supports_6ghz_cc_ext(ar))
+@@ -10956,6 +11157,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4167,7 +4635,7 @@
  	reinit_completion(&ar->vdev_delete_done);
  
  	ret = ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
-@@ -11146,9 +11318,15 @@
+@@ -11146,9 +11350,15 @@
  	case IEEE80211_AMPDU_RX_START:
  		ret = ath12k_dp_rx_ampdu_start(ar, params, link_id);
  		break;
@@ -4184,7 +4652,7 @@
  	case IEEE80211_AMPDU_TX_START:
  	case IEEE80211_AMPDU_TX_STOP_CONT:
  	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-@@ -11510,6 +11688,9 @@
+@@ -11510,6 +11720,9 @@
  		ath12k_warn(ab, "failed to set txbf conf for vdev %d: %d\n",
  			    arvif->vdev_id, ret);
  
@@ -4194,7 +4662,7 @@
  	return 0;
  }
  
-@@ -14633,7 +14814,7 @@
+@@ -14633,7 +14846,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -4203,7 +4671,7 @@
  		}
  
  		goto out;
-@@ -14924,7 +15105,9 @@
+@@ -14924,7 +15137,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -4310,13 +4778,14 @@
  	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
  
  	set_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+-
+-	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
 +	if (ab_pci->pci_ops && ab_pci->pci_ops->wakeup &&
 +	    ab_pci->mhi_ctrl && ab_pci->mhi_ctrl->mhi_dev &&
 +	    !test_bit(ATH12K_PCI_FLAG_MHI_PINNED, &ab_pci->flags) &&
 +	    !mhi_device_get_sync(ab_pci->mhi_ctrl->mhi_dev))
 +		set_bit(ATH12K_PCI_FLAG_MHI_PINNED, &ab_pci->flags);
- 
--	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
++
 +	/* U60_WDI3_PREVENT_PCIE_L1 */
 +	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags) &&
 +	    ab->hw_rev != ATH12K_HW_WCN7850_HW20)
@@ -4933,9 +5402,159 @@
  	if (!(pp->cfg0_base & GENMASK_ULL(63, 32))) {
  		pp->msi_data = pp->cfg0_base;
  		return 0;
+@@ -1228,12 +1233,34 @@
+ 	int ret = 0;
+ 	u32 val;
+ 
+-	if (!dw_pcie_link_up(pci))
++	if (pci->pp.u60_ep_off || !dw_pcie_link_up(pci))
+ 		goto stop_link;
+ 
+ 	if (!pci_host_common_d3cold_possible(pci->pp.bridge, &pme_capable))
+ 		return 0;
+ 
++	/* U60_DW_PCIE_SKIP_UNBOUND_L2: unbound/removed endpoint has no FW to send PME_TO_Ack */
++	{
++		struct pci_dev *rp = pci_get_slot(pci->pp.bridge->bus, 0);
++		bool any_bound = false;
++
++		if (rp) {
++			if (rp->subordinate) {
++				struct pci_dev *ep;
++
++				list_for_each_entry(ep, &rp->subordinate->devices, bus_list) {
++					if (ep->driver) {
++						any_bound = true;
++						break;
++					}
++				}
++			}
++			pci_dev_put(rp);
++		}
++		if (!any_bound)
++			goto stop_link;
++	}
++
+ 	if (pci->pp.ops->pme_turn_off) {
+ 		pci->pp.ops->pme_turn_off(&pci->pp);
+ 	} else {
+@@ -1311,6 +1338,14 @@
+ 
+ 	dw_pcie_setup_rc(&pci->pp);
+ 
++	/* U60_DW_PCIE_EP_OFF_RESUME: keep endpoint powered off & skip 630ms link wait in idle-sleep */
++	if (pci->pp.u60_ep_off) {
++		if (pci->pp.ops->post_init)
++			pci->pp.ops->post_init(&pci->pp);
++		pci->suspended = false;
++		return 0;
++	}
++
+ 	ret = dw_pcie_start_link(pci);
+ 	if (ret)
+ 		goto err_deinit;
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -472,6 +472,7 @@
+ 	bool			native_ecam;
+ 	bool                    skip_l23_ready;
+ 	bool			skip_pwrctrl_off;
++	bool			u60_ep_off;
+ };
+ 
+ struct dw_pcie_ep_ops {
+@@ -1015,3 +1016,6 @@
+ #endif
+ 
+ #endif /* _PCIE_DESIGNWARE_H */
++
++bool qcom_pcie_u60_get_ep_off(void);
++int qcom_pcie_u60_set_ep_off(bool off);
 --- a/drivers/pci/controller/dwc/pcie-qcom.c
 +++ b/drivers/pci/controller/dwc/pcie-qcom.c
-@@ -2426,14 +2426,12 @@
+@@ -311,6 +311,9 @@
+ };
+ 
+ #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
++
++static struct qcom_pcie *g_u60_pcie;
++static DEFINE_MUTEX(g_u60_pcie_lock);
+ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
+ 				  struct pci_dev *pdev);
+ 
+@@ -1442,7 +1445,8 @@
+ 			goto err_disable_phy;
+ 	}
+ 
+-	if (!pp->skip_pwrctrl_off) {
++	/* U60_PCIE_EP_OFF_CTRL */
++	if (!pp->skip_pwrctrl_off && !pp->u60_ep_off) {
+ 		ret = pci_pwrctrl_power_on_devices(pci->dev);
+ 		if (ret)
+ 			goto err_pwrctrl_destroy;
+@@ -1460,7 +1464,8 @@
+ 
+ 	qcom_pcie_configure_ports(pcie);
+ 
+-	qcom_pcie_perst_deassert(pcie);
++	if (!pp->u60_ep_off)
++		qcom_pcie_perst_deassert(pcie);
+ 
+ 	if (pcie->cfg->ops->config_sid) {
+ 		ret = pcie->cfg->ops->config_sid(pcie);
+@@ -1473,9 +1478,10 @@
+ 	return 0;
+ 
+ err_assert_reset:
+-	qcom_pcie_perst_assert(pcie);
++	if (!pp->u60_ep_off)
++		qcom_pcie_perst_assert(pcie);
+ err_pwrctrl_power_off:
+-	if (!pp->skip_pwrctrl_off)
++	if (!pp->skip_pwrctrl_off && !pp->u60_ep_off)
+ 		pci_pwrctrl_power_off_devices(pci->dev);
+ err_pwrctrl_destroy:
+ 	if (ret != -EPROBE_DEFER && !pci->suspended)
+@@ -1493,14 +1499,12 @@
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+ 
+-	qcom_pcie_perst_assert(pcie);
++	/* U60_PCIE_EP_OFF_DEINIT */
++	if (!pp->u60_ep_off) {
++		qcom_pcie_perst_assert(pcie);
+ 
+-	if (!pci->pp.skip_pwrctrl_off) {
+-		/*
+-		 * No need to destroy pwrctrl devices as this function only
+-		 * gets called during system suspend as of now.
+-		 */
+-		pci_pwrctrl_power_off_devices(pci->dev);
++		if (!pci->pp.skip_pwrctrl_off)
++			pci_pwrctrl_power_off_devices(pci->dev);
+ 	}
+ 
+ 	qcom_pcie_phy_power_off(pcie);
+@@ -1917,7 +1921,8 @@
+ 
+ 	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
+ 
+-	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
++	/* U60_PCIE_EP_OFF_MASK_LINK_DOWN */
++	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status) && !READ_ONCE(pp->u60_ep_off)) {
+ 		dev_dbg(dev, "Received Link down event\n");
+ 		for_each_pci_bridge(port, pp->bridge->bus) {
+ 			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
+@@ -2363,6 +2368,8 @@
+ 	if (pcie->mhi)
+ 		qcom_pcie_init_debugfs(pcie);
+ 
++	WRITE_ONCE(g_u60_pcie, pcie);
++
+ 	return 0;
+ 
+ err_host_deinit:
+@@ -2426,14 +2433,12 @@
  		 * very late during S2RAM and a non-active CPU-PCIe
  		 * interconnect path may lead to NoC error.
  		 */
@@ -4954,7 +5573,7 @@
  		}
  	}
  	return ret;
-@@ -2477,22 +2475,7 @@
+@@ -2477,25 +2482,20 @@
  		if (ret && ret != -ENODEV && ret != -EIO)
  			goto disable_icc_mem;
  	} else {
@@ -4977,8 +5596,117 @@
 +		/* U60_SDX75_PCIE_S2IDLE_ICC_RESUME */
  	}
  
- 	qcom_pcie_icc_opp_update(pcie);
-@@ -2528,6 +2511,7 @@
+-	qcom_pcie_icc_opp_update(pcie);
++	if (READ_ONCE(pcie->pci->pp.u60_ep_off)) {
++		if (pcie->global_irq)
++			writel_relaxed(PARF_INT_MSI_DEV_0_7, pcie->parf + PARF_INT_ALL_MASK);
++		if (pcie->icc_mem)
++			icc_set_bw(pcie->icc_mem, 0, 0);
++	} else {
++		if (pcie->global_irq)
++			writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
++				       pcie->parf + PARF_INT_ALL_MASK);
++		qcom_pcie_icc_opp_update(pcie);
++	}
+ 
+ 	return 0;
+ disable_icc_mem:
+@@ -2506,6 +2506,94 @@
+ 	return ret;
+ }
+ 
++bool qcom_pcie_u60_get_ep_off(void)
++{
++	struct qcom_pcie *pcie = READ_ONCE(g_u60_pcie);
++
++	return pcie && pcie->pci && READ_ONCE(pcie->pci->pp.u60_ep_off);
++}
++EXPORT_SYMBOL_GPL(qcom_pcie_u60_get_ep_off);
++
++int qcom_pcie_u60_set_ep_off(bool off)
++{
++	struct qcom_pcie *pcie = READ_ONCE(g_u60_pcie);
++	struct dw_pcie *pci;
++	struct dw_pcie_rp *pp;
++	int ret = 0;
++
++	if (!pcie || !pcie->pci)
++		return -ENODEV;
++
++	pci = pcie->pci;
++	pp = &pci->pp;
++
++	pci_lock_rescan_remove();
++	mutex_lock(&g_u60_pcie_lock);
++
++	if (pp->u60_ep_off == off)
++		goto out_unlock;
++
++	if (pci->suspended) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++
++	if (off) {
++		struct pci_dev *rp = pci_get_slot(pp->bridge->bus, 0);
++
++		if (rp) {
++			if (rp->subordinate && !list_empty(&rp->subordinate->devices))
++				ret = -EBUSY;
++			pci_dev_put(rp);
++		}
++		if (ret)
++			goto out_unlock;
++
++		WRITE_ONCE(pp->u60_ep_off, true);
++		if (pcie->global_irq) {
++			writel_relaxed(PARF_INT_MSI_DEV_0_7, pcie->parf + PARF_INT_ALL_MASK);
++			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++		}
++		dw_pcie_stop_link(pci);
++		qcom_pcie_perst_assert(pcie);
++		if (pcie->global_irq)
++			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++		if (!pp->skip_pwrctrl_off)
++			pci_pwrctrl_power_off_devices(pci->dev);
++		if (pcie->icc_mem)
++			icc_set_bw(pcie->icc_mem, 0, 0);
++		dev_info(pci->dev, "u60_pcie: powered off WCN7850 endpoint & zeroed ICC for idle-sleep\n");
++	} else {
++		if (pcie->icc_mem)
++			icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(1));
++		if (!pp->skip_pwrctrl_off) {
++			ret = pci_pwrctrl_power_on_devices(pci->dev);
++			if (ret)
++				goto out_unlock;
++		}
++		qcom_pcie_perst_deassert(pcie);
++		ret = dw_pcie_start_link(pci);
++		if (!ret)
++			ret = dw_pcie_wait_for_link(pci);
++		if (!ret && pp->ops && pp->ops->post_init)
++			pp->ops->post_init(pp);
++		if (pcie->global_irq) {
++			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
++			writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
++				       pcie->parf + PARF_INT_ALL_MASK);
++		}
++		WRITE_ONCE(pp->u60_ep_off, false);
++		qcom_pcie_icc_opp_update(pcie);
++		dev_info(pci->dev, "u60_pcie: powered on WCN7850 endpoint from idle-sleep (ret=%d)\n", ret);
++	}
++
++out_unlock:
++	mutex_unlock(&g_u60_pcie_lock);
++	pci_unlock_rescan_remove();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_pcie_u60_set_ep_off);
++
+ static const struct of_device_id qcom_pcie_match[] = {
+ 	{ .compatible = "qcom,hawi-pcie", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
+@@ -2528,6 +2616,7 @@
  	{ .compatible = "qcom,pcie-sc8280xp", .data = &cfg_sc8280xp },
  	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
  	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
@@ -5206,6 +5934,103 @@
  		.compatible = "qcom,sm8150-qmp-gen3x1-pcie-phy",
  		.data = &sm8250_qmp_gen3x1_pciephy_cfg,
  	}, {
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -51,6 +51,8 @@
+ 	unsigned int	corner;
+ 	unsigned int	active_corner;
+ 	unsigned int	enable_corner;
++	unsigned int	ret_corner;
++	bool		has_ret;
+ 	u32		level[RPMH_ARC_MAX_LEVELS];
+ 	size_t		level_count;
+ 	bool		enabled;
+@@ -425,6 +427,11 @@
+ };
+ 
+ /* SDX75 RPMH powerdomains */
++/* U60_SDX75_MXC_AO_AND_RETENTION */
++static unsigned int u60_rpmhpd_ret_mask = 0x7; /* bit0=cx, bit1=mx, bit2=mxc */
++unsigned int qcom_rpmhpd_u60_get_ret_mask(void);
++int qcom_rpmhpd_u60_set_ret_mask(unsigned int mask);
++
+ static struct rpmhpd *sdx75_rpmhpds[] = {
+ 	[RPMHPD_CX] = &cx,
+ 	[RPMHPD_CX_AO] = &cx_ao,
+@@ -432,6 +439,7 @@
+ 	[RPMHPD_MX] = &mx,
+ 	[RPMHPD_MX_AO] = &mx_ao,
+ 	[RPMHPD_MXC] = &mxc,
++	[RPMHPD_MXC_AO] = &mxc_ao,
+ };
+ 
+ static const struct rpmhpd_desc sdx75_desc = {
+@@ -997,6 +1005,16 @@
+ 			return ret;
+ 
+ 		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
++		if (sleep_corner == 0) {
++			unsigned int rmask = READ_ONCE(u60_rpmhpd_ret_mask);
++
++			if ((rmask & 1) && (pd == &cx || peer == &cx) && cx.has_ret)
++				sleep_corner = cx.ret_corner;
++			else if ((rmask & 2) && (pd == &mx || peer == &mx) && mx.has_ret)
++				sleep_corner = mx.ret_corner;
++			else if ((rmask & 4) && (pd == &mxc || peer == &mxc) && mxc.has_ret)
++				sleep_corner = mxc.ret_corner;
++		}
+ 
+ 		return rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner,
+ 					  false);
+@@ -1097,8 +1115,11 @@
+ 		 * failures when the PD is enabled without first having an
+ 		 * explicit OPP level set.
+ 		 */
+-		if (buf[i] == RPMH_REGULATOR_LEVEL_RETENTION)
++		if (buf[i] == RPMH_REGULATOR_LEVEL_RETENTION) {
++			rpmhpd->ret_corner = i;
++			rpmhpd->has_ret = true;
+ 			continue;
++		}
+ 
+ 		rpmhpd->level[i] = buf[i];
+ 
+@@ -1220,6 +1241,35 @@
+ 	mutex_unlock(&rpmhpd_lock);
+ }
+ 
++unsigned int qcom_rpmhpd_u60_get_ret_mask(void)
++{
++	return READ_ONCE(u60_rpmhpd_ret_mask);
++}
++EXPORT_SYMBOL_GPL(qcom_rpmhpd_u60_get_ret_mask);
++
++int qcom_rpmhpd_u60_set_ret_mask(unsigned int mask)
++{
++	struct rpmhpd *targets[] = { &cx, &mx, &mxc };
++	int i, ret = 0;
++
++	mutex_lock(&rpmhpd_lock);
++	WRITE_ONCE(u60_rpmhpd_ret_mask, mask & 7);
++	for (i = 0; i < ARRAY_SIZE(targets); i++) {
++		struct rpmhpd *pd = targets[i];
++		unsigned int corner;
++
++		if (!pd->dev || !pd->state_synced)
++			continue;
++		corner = pd->enabled ? max(pd->corner, pd->enable_corner) : 0;
++		ret = rpmhpd_aggregate_corner(pd, corner);
++		if (ret)
++			break;
++	}
++	mutex_unlock(&rpmhpd_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_rpmhpd_u60_set_ret_mask);
++
+ static struct platform_driver rpmhpd_driver = {
+ 	.driver = {
+ 		.name = "qcom-rpmhpd",
 --- a/drivers/power/reset/nvmem-reboot-mode.c
 +++ b/drivers/power/reset/nvmem-reboot-mode.c
 @@ -61,8 +61,16 @@
@@ -5484,15 +6309,37 @@
  static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
  {
  	if (enable) {
-@@ -128,6 +161,42 @@
+@@ -128,6 +161,68 @@
  	}
  }
  
++/* U60_DWC3_UNPLUGGED_ICC_ZERO */
++static void dwc3_qcom_u60_sync_icc_bw(struct dwc3_qcom *qcom, bool cable_active)
++{
++	enum usb_device_speed max_speed;
++
++	if (!qcom || !qcom->icc_path_ddr || !qcom->icc_path_apps)
++		return;
++
++	if (!cable_active) {
++		icc_set_bw(qcom->icc_path_ddr, 0, 0);
++		icc_set_bw(qcom->icc_path_apps, 0, kBps_to_icc(1));
++		return;
++	}
++
++	max_speed = usb_get_maximum_speed(qcom->dwc.dev);
++	if (max_speed >= USB_SPEED_SUPER || max_speed == USB_SPEED_UNKNOWN)
++		icc_set_bw(qcom->icc_path_ddr, USB_MEMORY_AVG_SS_BW, USB_MEMORY_PEAK_SS_BW);
++	else
++		icc_set_bw(qcom->icc_path_ddr, USB_MEMORY_AVG_HS_BW, USB_MEMORY_PEAK_HS_BW);
++	icc_set_bw(qcom->icc_path_apps, APPS_USB_AVG_BW, APPS_USB_PEAK_BW);
++}
++
 +/* U60_DWC3_QCOM_VBUS_HOOK_V3 */
 +static void dwc3_qcom_u60_sync_vbus(void)
 +{
 +	struct dwc3_qcom *qcom = READ_ONCE(g_u60_dwc3_qcom);
-+	bool want;
++	bool want, active;
 +
 +	if (!qcom || !qcom->dev || READ_ONCE(qcom->pm_suspended))
 +		return;
@@ -5501,8 +6348,12 @@
 +		return;
 +
 +	want = dwc3_qcom_u60_want_vbus(qcom, qcom->current_role);
-+	if (!READ_ONCE(qcom->is_suspended) && !READ_ONCE(qcom->pm_suspended))
++	active = want || qcom->current_role == USB_ROLE_HOST ||
++		 READ_ONCE(g_u60_ucsi_usb_role) == USB_ROLE_HOST;
++	if (!READ_ONCE(qcom->is_suspended) && !READ_ONCE(qcom->pm_suspended)) {
 +		dwc3_qcom_vbus_override_enable(qcom, want);
++		dwc3_qcom_u60_sync_icc_bw(qcom, active);
++	}
 +
 +	pm_runtime_mark_last_busy(qcom->dev);
 +	pm_runtime_put_sync(qcom->dev);
@@ -5527,7 +6378,7 @@
  static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
  {
  	int ret;
-@@ -343,10 +412,13 @@
+@@ -343,10 +438,13 @@
  	if (qcom->is_suspended)
  		return 0;
  
@@ -5545,7 +6396,7 @@
  	}
  	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
  
-@@ -384,6 +456,10 @@
+@@ -384,6 +482,10 @@
  	if (ret < 0)
  		return ret;
  
@@ -5556,7 +6407,7 @@
  	ret = dwc3_qcom_interconnect_enable(qcom);
  	if (ret)
  		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
-@@ -570,10 +646,9 @@
+@@ -570,10 +672,13 @@
  		return;
  	}
  
@@ -5565,12 +6416,16 @@
 -	else if (qcom->current_role != USB_ROLE_DEVICE)
 -		dwc3_qcom_vbus_override_enable(qcom, true);
 +	/* U60_DWC3_QCOM_ROLE_VBUS_V2 */
-+	dwc3_qcom_vbus_override_enable(qcom,
-+				       dwc3_qcom_u60_want_vbus(qcom, next_role));
++	{
++		bool want = dwc3_qcom_u60_want_vbus(qcom, next_role);
++
++		dwc3_qcom_vbus_override_enable(qcom, want);
++		dwc3_qcom_u60_sync_icc_bw(qcom, next_role == USB_ROLE_HOST || want);
++	}
  
  	pm_runtime_mark_last_busy(qcom->dev);
  	pm_runtime_put_sync(qcom->dev);
-@@ -589,16 +664,11 @@
+@@ -589,16 +694,11 @@
  {
  	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
  
@@ -5589,7 +6444,7 @@
  	pm_runtime_mark_last_busy(qcom->dev);
  }
  
-@@ -691,11 +761,14 @@
+@@ -691,11 +791,14 @@
  		qcom->current_role = USB_ROLE_DEVICE;
  		dwc3_qcom_vbus_override_enable(qcom, true);
  	} else {
@@ -5606,7 +6461,7 @@
  	}
  
  	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
-@@ -719,6 +792,8 @@
+@@ -719,6 +822,8 @@
  	device_init_wakeup(&pdev->dev, wakeup_source);
  
  	qcom->is_suspended = false;
@@ -5615,7 +6470,7 @@
  
  	return 0;
  
-@@ -735,6 +810,9 @@
+@@ -735,6 +840,9 @@
  	struct dwc3 *dwc = platform_get_drvdata(pdev);
  	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
  
@@ -5625,7 +6480,7 @@
  	if (pm_runtime_resume_and_get(qcom->dev) < 0)
  		return;
  
-@@ -752,6 +830,12 @@
+@@ -752,6 +860,12 @@
  	bool wakeup = device_may_wakeup(dev);
  	int ret;
  
@@ -6046,36 +6901,3 @@
  			return -EINVAL;
  
  		if (WARN_ON(!c->n_limits))
---- a/drivers/net/wireless/ath/ath12k/dp_peer.c
-+++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
-@@ -594,7 +594,7 @@
- 	 * already present
- 	 */
- 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
--	if (temp_peer && temp_peer->hw_link_id != hw_link_id)
-+	if (temp_peer && temp_peer != peer)
- 		ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
- 
- 	ret = ath12k_dp_link_peer_rhash_add(dp, peer);
-@@ -653,7 +653,7 @@
- 
- 	/* To handle roaming and split phy scenario */
- 	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
--	if (temp_peer && temp_peer->hw_link_id == hw_link_id)
-+	if (temp_peer == peer)
- 		ath12k_dp_link_peer_rhash_delete(dp, peer);
- 
- 	spin_unlock_bh(&dp->dp_lock);
---- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
-+++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
-@@ -2257,6 +2257,10 @@
- static void arm_smmu_device_shutdown(struct platform_device *pdev)
- {
- 	struct arm_smmu_device *smmu = platform_get_drvdata(pdev);
-+
-+	/* U60_QCOM_SMMU500_SAFE_SHUTDOWN */
-+	if (of_device_is_compatible(smmu->dev->of_node, "qcom,smmu-500"))
-+		return;
- 
- 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
- 		dev_notice(&pdev->dev, "disabling translation\n");

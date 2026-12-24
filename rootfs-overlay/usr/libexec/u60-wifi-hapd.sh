@@ -1,5 +1,5 @@
 #!/bin/sh
-# Unified Single-Process Multi-Interface Wi-Fi 7 (2.4G / 5G / 6G 320MHz EHT) hostapd launcher
+# Unified Single-Process Multi-Interface Wi-Fi 7 (2.4G / 5G / 6G 320MHz EHT + MLO) hostapd launcher
 # Passing wlan0.conf + wlan2.conf to ONE hostapd instance enables IEEE 802.11ax/be Co-Located RNR
 # (Reduced Neighbor Report, Element 201) so 2.4G/5G beacons advertise 6 GHz AP out-of-band!
 set -u
@@ -103,7 +103,7 @@ if [ "$MLO_MODE" = "1" ]; then
 	if [ -d /sys/class/net/wlan0 ]; then
 		ip link set dev wlan0 down 2>/dev/null || :
 		ip link set dev wlan0 nomaster 2>/dev/null || :
-		ip link set dev wlan0 address "5e:7d:ae:20:ab:fe" 2>/dev/null || :
+		ip link set dev wlan0 address "02:52:50:00:00:fe" 2>/dev/null || :
 	fi
 	if [ -d /sys/class/net/wlan2 ]; then
 		ip link set dev wlan2 down 2>/dev/null || :
@@ -176,10 +176,84 @@ if [ -f /var/run/hostapd-u60/wpa_supplicant-wlan0.conf ]; then
 else
 	sleep 2
 fi
-# Prefer Qualcomm's official WCN7851 / qcacld-3.0 vendor hostapd (properly handles 160MHz DFS CAC,
-# firmware probe-response offload, EHT RSNXE & iOS WPA3-SAE/PMF handshake without getting stuck in UNINITIALIZED).
-# Safety net: if dual-band startup fails (e.g. wlan2.conf rejected by regdb/channel), immediately fall back
-# to wlan0.conf alone so 2.4 GHz management Wi-Fi never goes completely dark!
+
+apply_post_up_txpower_bg() {
+	(
+		HCLI="/usr/sbin/hostapd_cli"
+		if [ -x /proc/1/root/usr/sbin/hostapd_cli ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+			HCLI="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli"
+		fi
+		if [ "$MLO_MODE" = "1" ]; then
+			(
+				_txp=30
+				if command -v jsonfilter >/dev/null 2>&1; then
+					_m0="$(jsonfilter -i /var/run/hostapd-u60/wlan2-link0.meta -e '@.txpower' 2>/dev/null || :)"
+					_m1="$(jsonfilter -i /var/run/hostapd-u60/wlan2-link1.meta -e '@.txpower' 2>/dev/null || :)"
+					_max=0
+					case "$_m0" in ''|*[!0-9]*) ;; *) [ "$_m0" -ge 8 ] && [ "$_m0" -le 30 ] && [ "$_m0" -gt "$_max" ] && _max="$_m0" ;; esac
+					case "$_m1" in ''|*[!0-9]*) ;; *) [ "$_m1" -ge 8 ] && [ "$_m1" -le 30 ] && [ "$_m1" -gt "$_max" ] && _max="$_m1" ;; esac
+					[ "$_max" -gt 0 ] && _txp="$_max"
+				fi
+				_mbm=$((_txp * 100))
+				_t=0
+				while [ "$_t" -lt 75 ]; do
+					if [ -e /var/run/hostapd/wlan2_link0 ] || [ -e /var/run/hostapd/wlan2_link1 ]; then
+						# shellcheck disable=SC2086
+						_st0="$($HCLI -p /var/run/hostapd -i wlan2_link0 status 2>/dev/null || :)"
+						# shellcheck disable=SC2086
+						_st1="$($HCLI -p /var/run/hostapd -i wlan2_link1 status 2>/dev/null || :)"
+						case "$_st0 $_st1" in
+							*"state=ENABLED"*)
+								sleep 1
+								ip link set dev wlan2 master br-lan 2>/dev/null || :
+								iw dev wlan2 set txpower fixed "$_mbm" 2>/dev/null || \
+									iw dev wlan2 set txpower limit "$_mbm" 2>/dev/null || :
+								rm -f /tmp/u60-wifi-status.json 2>/dev/null || :
+								exit 0
+								;;
+						esac
+					fi
+					_t=$((_t + 1))
+					sleep 1
+				done
+			) </dev/null >/dev/null 2>&1 &
+		else
+			for _ifn in wlan0 wlan2; do
+				[ -f "/var/run/hostapd-u60/${_ifn}.conf" ] || continue
+				(
+					_txp=30
+					if [ -s "/var/run/hostapd-u60/${_ifn}.meta" ] && command -v jsonfilter >/dev/null 2>&1; then
+						_mt="$(jsonfilter -i "/var/run/hostapd-u60/${_ifn}.meta" -e '@.txpower' 2>/dev/null || :)"
+						case "$_mt" in ''|*[!0-9]*) ;; *) [ "$_mt" -ge 8 ] && [ "$_mt" -le 30 ] && _txp="$_mt" ;; esac
+					fi
+					_mbm=$((_txp * 100))
+					_t=0
+					while [ "$_t" -lt 75 ]; do
+						if [ -e "/var/run/hostapd/${_ifn}" ]; then
+							# shellcheck disable=SC2086
+							_st="$($HCLI -p /var/run/hostapd -i "$_ifn" status 2>/dev/null || :)"
+							case "$_st" in
+								*"state=ENABLED"*)
+									sleep 1
+									ip link set dev "$_ifn" master br-lan 2>/dev/null || :
+									iw dev "$_ifn" set txpower fixed "$_mbm" 2>/dev/null || \
+										iw dev "$_ifn" set txpower limit "$_mbm" 2>/dev/null || :
+									rm -f /tmp/u60-wifi-status.json 2>/dev/null || :
+									exit 0
+									;;
+							esac
+						fi
+						_t=$((_t + 1))
+						sleep 1
+					done
+				) </dev/null >/dev/null 2>&1 &
+			done
+		fi
+	) </dev/null >/dev/null 2>&1 &
+}
+
+apply_post_up_txpower_bg
+
 run_hapd() {
 	if [ ! -d /sys/module/wlan ] && [ -x /sbin/fw4 ]; then
 		(

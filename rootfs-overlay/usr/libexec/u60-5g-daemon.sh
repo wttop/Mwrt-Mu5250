@@ -203,7 +203,7 @@ ip link set dev rmnet_ipa0 up || {
 }
 
 if [ ! -d /sys/class/net/rmnet_data0 ]; then
-	log "Creating rmnet_data0 (mux_id=1, flags=0x80000071, ul_agg=8KB/20pkts) + initializing IPAv5.5 pipes"
+	log "Creating rmnet_data0 (mux_id=1, flags=0x80000071, ul_agg=8KB/20pkts) + initializing IPAv6.0 pipes"
 	/usr/sbin/u60-ipa-ctl init rmnet_ipa0 1 rmnet_data0 || log "u60-ipa-ctl init warning"
 	if [ ! -d /sys/class/net/rmnet_data0 ]; then
 		ip link add link rmnet_ipa0 name rmnet_data0 type rmnet mux_id 1 \
@@ -563,7 +563,7 @@ for _wctrl in /sys/kernel/debug/ipa_wdi3_ctrl /proc/1/root/sys/kernel/debug/ipa_
 		break
 	fi
 done
-# Apply sdxpinn dual-stage RPS (8/6), IPAv5.5 hardware offloads (rx-gro-hw, GSO, csum), fq_codel ECN & GRO batching
+# Apply sdxpinn dual-stage RPS (8/6), IPAv6.0 hardware offloads (rx-gro-hw, GSO, csum), fq_codel ECN & GRO batching
 [ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime >/dev/null 2>&1 || :
 
 if [ -n "${IPV4_ADDR:-}" ]; then

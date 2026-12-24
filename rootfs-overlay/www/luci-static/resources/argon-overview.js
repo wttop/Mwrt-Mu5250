@@ -405,6 +405,7 @@ const provider = {
 		const ratRaw = String(m.rat || '').toUpperCase();
 		const hasCa = !!(m.ca_bands && String(m.ca_bands).indexOf('+') >= 0) || (Array.isArray(m.carriers) && m.carriers.length > 1);
 		if (st.airplane_mode) ratShort = '飞行模式';
+		else if (ratRaw.indexOf('5GA') >= 0 || ratRaw.indexOf('5G-A') >= 0) ratShort = '5GA';
 		else if (ratRaw.indexOf('NR') >= 0 || ratRaw.indexOf('5G') >= 0) ratShort = hasCa ? '5G+' : '5G';
 		else if (ratRaw.indexOf('LTE') >= 0 || ratRaw.indexOf('4G') >= 0) ratShort = hasCa ? '4G+' : '4G';
 		else if (!m.registered) ratShort = '搜网中';

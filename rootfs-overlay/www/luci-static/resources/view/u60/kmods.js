@@ -16,7 +16,7 @@ var MODULE_DESC_ZH = {
 	'usbserial': 'USB 转串口核心框架驱动',
 	'usb_wwan': 'USB 蜂窝通信模组串口传输层驱动',
 	'option': 'USB 蜂窝调制解调器与调试串口驱动',
-	'ipa': 'Qualcomm SDX75 IPAv5.5 主线硬件包加速与 DDR-NAT 卸载驱动',
+	'ipa': 'Qualcomm SDX75 IPAv6.0 主线硬件包加速与 DDR-NAT 卸载驱动',
 	'ath12k': 'Qualcomm FastConnect 7800 (WCN7850) 主线 Wi-Fi 7 核心驱动',
 	'ath12k_wifi7': 'Qualcomm WCN7850 802.11be 架构与 WDI3 硬件直通管道驱动',
 	'rmnet': 'Qualcomm QMAPv5 多路复用 5G 蜂窝数据网卡 (rmnet_data) 主线驱动',
@@ -38,7 +38,7 @@ var MODULE_DESC_ZH = {
 	'cnss_plat_ipc_qmi_svc': 'Qualcomm CNSS 平台 IPC QMI 固件服务模块',
 	'wlan_firmware_service': 'Qualcomm 无线射频校准 BDF 与固件分发服务模块',
 	'btpower': 'Qualcomm WCN7850 蓝牙与 RPMh 休眠电源轨管理驱动',
-	'ipam': 'Qualcomm SDX75 IPAv5.5 硬件包加速转发核心驱动',
+	'ipam': 'Qualcomm SDX75 IPAv6.0 硬件包加速转发核心驱动',
 	'gsim': 'Qualcomm GSI 通用软件接口 DMA 环形队列驱动',
 	'ipa_clientsm': 'Qualcomm IPA 客户端硬件管道状态机驱动',
 	'ipanetm': 'Qualcomm IPA 网络设备接口管理模块',
@@ -365,7 +365,7 @@ return view.extend({
 		var wcfg = String(ipa.wdi3_config || '');
 		var isMainline = !!ipa.kernel_native || (kver && kver.indexOf('5.15') < 0) || wcfg.indexOf('DDRNAT') >= 0 || wcfg.indexOf('TCX') >= 0;
 		var bCls = !sup ? 'ukm-b-gray' : (act ? 'ukm-b-green' : (en ? 'ukm-b-amber' : 'ukm-b-gray'));
-		var bTxt = !sup ? '当前内核未包含 IPA 驱动' : (act ? 'IPAv5.5 + WDI3 硬件卸载运行中' : (en ? '已启用 · 待就绪' : '已停用（Linux 软件转发）'));
+		var bTxt = !sup ? '当前内核未包含 IPA 驱动' : (act ? 'IPAv6.0 + WDI3 硬件卸载运行中' : (en ? '已启用 · 待就绪' : '已停用（Linux 软件转发）'));
 
 		var engineVal = isMainline
 			? (act ? '内核原生卸载 · DDR-NAT + WDI3_V2' : '软件转发（硬件加速已停用）')
@@ -485,12 +485,12 @@ return view.extend({
 				E('div', {}, [
 					E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
 						E('div', { 'class': 'ukm-sec-title' }, [
-							'Qualcomm SDX75 IPAv5.5 + WCN7850 WDI3 硬件转发加速'
+							'Qualcomm SDX75 IPAv6.0 + WCN7850 WDI3 硬件转发加速'
 						]),
 						badgeEl
 					]),
 					E('div', { 'style': 'font-size:12.5px;opacity:0.75;margin-top:5px;' }, [
-'IPv4 DDR-NAT 与 IPv6 路由流量由主线内核原生 IPAv5.5 硬件协处理器、Wi-Fi 7 WDI3 环形队列与 nf_flowtable 零拷贝硬件卸载。'
+'IPv4 DDR-NAT 与 IPv6 路由流量由主线内核原生 IPAv6.0 硬件协处理器、Wi-Fi 7 WDI3 环形队列与 nf_flowtable 零拷贝硬件卸载。'
 					])
 				]),
 				sup ? E('button', {
@@ -499,7 +499,7 @@ return view.extend({
 						var btn = ev.currentTarget;
 						var want = en ? 'disable' : 'enable';
 						btn.disabled = true;
-						btn.textContent = en ? '正在切回软件转发...' : '正在启用 IPAv5.5 + WDI3 硬件加速...';
+						btn.textContent = en ? '正在切回软件转发...' : '正在启用 IPAv6.0 + WDI3 硬件加速...';
 						fs.exec('/usr/bin/u60-ctl', [ 'ipa-accel', want ]).then(function(res) {
 							var j = null;
 							try { j = JSON.parse((res && res.stdout) || ''); } catch (e) {}
@@ -507,7 +507,7 @@ return view.extend({
 								throw new Error((j && j.error) || (res && res.stderr) || '切换失败');
 							}
 							toastMsg(want === 'enable'
-								? '已启用 Qualcomm IPAv5.5 + WDI3 硬件转发加速'
+								? '已启用 Qualcomm IPAv6.0 + WDI3 硬件转发加速'
 								: '已停用 IPA 硬件加速并切换至软件网桥转发');
 							return self.refreshAll();
 						}).catch(function(err) {
@@ -1097,7 +1097,7 @@ return view.extend({
 					]),
 					E('li', {}, [
 						E('b', {}, [ '核心硬件驱动内建保护：' ]),
-						'ipa（IPAv5.5 + DDR-NAT 硬件加速）、ath12k（Wi-Fi 7 + WDI3）、rmnet（5G 数据通道）、mu5250_audio_bridge（16kHz VoNR 语音）及 mu5250_power（双快充与 18W 反向供电）均已内建编译至主线内核镜像中，禁止同名外部模块覆盖。'
+						'ipa（IPAv6.0 + DDR-NAT 硬件加速）、ath12k（Wi-Fi 7 + WDI3）、rmnet（5G 数据通道）、mu5250_audio_bridge（16kHz VoNR 语音）及 mu5250_power（双快充与 18W 反向供电）均已内建编译至主线内核镜像中，禁止同名外部模块覆盖。'
 					])
 				] : [
 					E('li', {}, [

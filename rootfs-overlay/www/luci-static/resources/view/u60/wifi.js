@@ -107,6 +107,37 @@ function formatBandLiveText(r, applying, idleSleeping) {
 
 return view.extend({
 	dirtyToggleUntil: 0,
+	lastSavedCfgTs: 0,
+	lastShownRollbackTs: 0,
+
+	syncFormInputsFromWifi: function(wf) {
+		if (!wf || !wf.radios) return;
+		var self = this;
+		var ccSel = document.getElementById('u60-wf-country');
+		if (ccSel && wf.country_code) ccSel.value = wf.country_code;
+		var idleSel = document.getElementById('u60-wf-idle-min');
+		if (idleSel && wf.idle_off_min != null) idleSel.value = String(Number(wf.idle_off_min));
+		[ '2g', '5g', '6g' ].forEach(function(b) {
+			var r = wf.radios[b] || {};
+			var cb = document.getElementById('u60-wf-en-' + b);
+			if (cb) {
+				cb.checked = !!r.enabled;
+				self.syncPillStyle(b, !!r.enabled);
+			}
+			var sEl = document.getElementById('u60-wf-ssid-' + b);
+			if (sEl && r.ssid != null) sEl.value = r.ssid;
+			var kEl = document.getElementById('u60-wf-key-' + b);
+			if (kEl && r.key != null) kEl.value = r.key;
+			var eEl = document.getElementById('u60-wf-enc-' + b);
+			if (eEl && r.encryption) eEl.value = r.encryption;
+			var cEl = document.getElementById('u60-wf-ch-' + b);
+			if (cEl && r.channel != null) cEl.value = String(r.channel);
+			var bEl = document.getElementById('u60-wf-bw-' + b);
+			if (bEl && r.htmode) bEl.value = r.htmode;
+			var tEl = document.getElementById('u60-wf-txp-' + b);
+			if (tEl && r.txpower != null) tEl.value = String(r.txpower);
+		});
+	},
 
 	load: function() {
 		return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'status' ]).then(function(res) {
@@ -171,10 +202,23 @@ return view.extend({
 	refreshLiveUi: function(wf) {
 		if (!wf || !wf.radios) return;
 		var self = this;
+		var rbTs = Number(wf.rolled_back_ts || 0);
+		if (rbTs > 0 && rbTs > this.lastShownRollbackTs) {
+			if (this.lastShownRollbackTs > 0 || this.lastSavedCfgTs > 0) {
+				ui.addNotification(null, E('p', wf.warning || '无线参数未能启动热点，已自动回退到上一份可用配置'), 'warning');
+				this.syncFormInputsFromWifi(wf);
+			}
+			this.lastShownRollbackTs = rbTs;
+			this.dirtyToggleUntil = 0;
+			this.lastSavedCfgTs = Number(wf._cfg_ts || 0);
+		}
+		var wfCfgTs = Number(wf._cfg_ts || 0);
+		var isStaleSnap = (this.lastSavedCfgTs > 0 && wfCfgTs > 0 && wfCfgTs < this.lastSavedCfgTs) ||
+			(Date.now() <= this.dirtyToggleUntil);
 		var applying = !!wf.applying;
 		var idleSleeping = !!wf.idle_sleeping;
 		this.idleSleeping = idleSleeping;
-		var canSyncChecks = (Date.now() > this.dirtyToggleUntil);
+		var canSyncChecks = !isStaleSnap;
 
 		var idleMin = (wf.idle_off_min != null) ? Number(wf.idle_off_min) : 10;
 		var idleCard = document.getElementById('u60-wf-idle-card');
@@ -193,7 +237,7 @@ return view.extend({
 			wakeBtn.style.display = idleSleeping ? '' : 'none';
 			if (!idleSleeping) wakeBtn.disabled = false;
 		}
-		if (idleSel && document.activeElement !== idleSel && wf.idle_off_min != null) {
+		if (idleSel && canSyncChecks && document.activeElement !== idleSel && wf.idle_off_min != null) {
 			idleSel.value = String(idleMin);
 		}
 
@@ -227,12 +271,12 @@ return view.extend({
 		var primaryRadio = r5.enabled ? r5 : (r6.enabled ? r6 : r2);
 		var qrBox = document.getElementById('u60-wf-qr-box');
 		var qrSsid = document.getElementById('u60-wf-qr-ssid');
-		if (qrBox && primaryRadio && primaryRadio.ssid) {
+		if (canSyncChecks && qrBox && primaryRadio && primaryRadio.ssid) {
 			try {
 				qrBox.innerHTML = uqr.renderSVG(makeQrPayload(primaryRadio), { pixelSize: 4, whiteColor: '#ffffff', blackColor: '#0f172a' });
 			} catch (e) {}
 		}
-		if (qrSsid) qrSsid.textContent = 'SSID: ' + ((primaryRadio && primaryRadio.ssid) || '');
+		if (canSyncChecks && qrSsid) qrSsid.textContent = 'SSID: ' + ((primaryRadio && primaryRadio.ssid) || '');
 
 		var cliSec = document.getElementById('u60-wf-clients-sec');
 		if (cliSec) dom.content(cliSec, this.buildClientsTable(wf.clients || []));
@@ -303,7 +347,8 @@ return view.extend({
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 								if (j && j.ok) {
-									self.dirtyToggleUntil = 0;
+									self.lastSavedCfgTs = Number(j._cfg_ts || self.lastSavedCfgTs || 0);
+									self.dirtyToggleUntil = Date.now() + 6000;
 									self.refreshLiveUi(j);
 									toastInfo(bLabel + ' 频段已设为' + (en ? '开启' : '关闭') + '，正在后台同步射频…');
 								} else {
@@ -338,7 +383,27 @@ return view.extend({
 				]),
 				E('div', {}, [
 					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '工作信道' ]),
-					E('select', { 'id': 'u60-wf-ch-' + bandKey, 'class': 'cbi-input-select', 'style': 'width:100%;' },
+					E('select', {
+						'id': 'u60-wf-ch-' + bandKey,
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': function(ev) {
+							if (bandKey === '5g') {
+								var chNum = Number(ev.target.value);
+								var ccSel = document.getElementById('u60-wf-country');
+								if (ccSel && ccSel.value === 'CN' && chNum >= 100 && chNum <= 144) {
+									ev.target.value = '36';
+									toastInfo('中国大陆 (CN) 法规未开放 5 GHz 100–144 信道，已自动切至 36 信道。');
+									chNum = 36;
+								}
+								var bwSel = document.getElementById('u60-wf-bw-5g');
+								if (bwSel && chNum >= 149 && (bwSel.value === 'EHT160' || bwSel.value === 'HE160')) {
+									bwSel.value = 'EHT80';
+									toastInfo('149 及以上高频信道不支持 160 MHz 连续频宽，已自动切为 80 MHz (EHT80)。');
+								}
+							}
+						}
+					},
 						chOptions.map(function(ch) {
 							var val = Array.isArray(ch) ? ch[0] : ch;
 							var lbl = Array.isArray(ch) ? ch[1] : ('信道 ' + ch);
@@ -444,7 +509,20 @@ return view.extend({
 				]),
 				E('div', { 'style': 'max-width:460px;margin-top:4px;' }, [
 					E('label', { 'id': 'u60-wf-cc-lbl', 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:700;' }, [ '无线电法规国家/地区代码 (Country Code · 当前生效: ' + (wf.live_reg_country || wf.country_code || 'US') + ')' ]),
-					E('select', { 'id': 'u60-wf-country', 'class': 'cbi-input-select', 'style': 'width:100%;' },
+					E('select', {
+						'id': 'u60-wf-country',
+						'class': 'cbi-input-select',
+						'style': 'width:100%;',
+						'change': function(ev) {
+							if (ev.target.value === 'CN') {
+								var ch5Sel = document.getElementById('u60-wf-ch-5g');
+								if (ch5Sel && Number(ch5Sel.value) >= 100 && Number(ch5Sel.value) <= 144) {
+									ch5Sel.value = '36';
+									toastInfo('中国大陆 (CN) 法规未开放 5 GHz 100–144 信道，已自动切至 36 信道。');
+								}
+							}
+						}
+					},
 						COUNTRIES.map(function(c) {
 							return E('option', { 'value': c[0], 'selected': (wf.country_code || 'US') === c[0] ? '' : null }, [ c[1] ]);
 						})
@@ -670,8 +748,11 @@ return view.extend({
 							try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 							if (j.rolled_back) {
 								ui.addNotification(null, E('p', j.warning || '参数不兼容，已自动回退恢复热点'), 'warning');
+								self.syncFormInputsFromWifi(j);
 							} else if (j.ok) {
-								self.dirtyToggleUntil = 0;
+								self.lastSavedCfgTs = Number(j._cfg_ts || self.lastSavedCfgTs || 0);
+								self.dirtyToggleUntil = Date.now() + 6000;
+								self.syncFormInputsFromWifi(j);
 								self.refreshLiveUi(j);
 								toastInfo('Wi-Fi 7 设置已保存，正在后台应用射频配置…');
 							} else {

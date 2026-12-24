@@ -21,6 +21,7 @@
 #include <linux/gpio/driver.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
@@ -28,6 +29,8 @@
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
@@ -63,13 +66,52 @@ static int u60_reboot_bootloader;
 static int u60_reset_low_streak;
 static struct timer_list u60_wdt_timer;
 static struct kobject *u60_kobj;
+extern bool qcom_pcie_u60_get_ep_off(void);
+extern int qcom_pcie_u60_set_ep_off(bool off);
+extern unsigned int qcom_rpmhpd_u60_get_ret_mask(void);
+extern int qcom_rpmhpd_u60_set_ret_mask(unsigned int mask);
+extern unsigned int u60_psci_max_cluster_clamp;
+extern unsigned int u60_smmu_noirq_enable;
+
+/* Persistent 256-byte no-map DRAM s2idle flight recorder @ 0x9d2fff00 */
+struct u60_s2idle_crumb {
+	u32 magic;
+	u32 enter_cnt;
+	u32 exit_cnt;
+	u32 floor_mask;
+	u32 rail_ret_mask;
+	u32 cluster_clamp;
+	u32 pcie_ep_off;
+	u32 uptime_sec;
+};
+static struct u60_s2idle_crumb *u60_crumb_va;
+static u32 u60_prev_crumb[8];
+static bool u60_prev_crumb_valid;
+
+/* U60_CX_MX_AO_VOTES */
 static DEFINE_MUTEX(u60_floor_lock);
 static struct clk *u60_floor_xo_ao;
 static struct clk *u60_floor_xo;
-static struct icc_path *u60_floor_icc;
+static struct icc_path *u60_floor_mc_icc;
+static struct icc_path *u60_floor_sh_icc;
+static struct icc_path *u60_floor_aw_icc;
+static struct device *u60_floor_cx_ao_dev;
+static struct device *u60_floor_mx_ao_dev;
+static struct device *u60_floor_mxc_ao_dev;
+static struct device *u60_floor_mx_dev;
+static struct device *u60_floor_mxc_dev;
 static bool u60_floor_xo_on;
-static bool u60_floor_icc_on;
-static unsigned int u60_floor_mask;
+static bool u60_floor_mc_on;
+static bool u60_floor_sh_on;
+static bool u60_floor_mx_on;
+static bool u60_floor_mxc_on;
+static bool u60_ao_cx_on;
+static bool u60_ao_mx_on;
+static bool u60_ao_mxc_on;
+static bool u60_ao_aw_on;
+static unsigned int u60_ao_mask = 0xb; /* bit0=cx_ao, bit1=mx_ao, bit2=mxc_ao, bit3=aw_icc */
+static unsigned int u60_floor_mask = 0; /* verified full AOSD + CXSD + DDR 0xd4 + llcc-off zero-floor deep sleep */
+static unsigned int u60_wdt_in_s2idle;
 
 /*
  * Populated at head.S primary_entry BEFORE start_kernel() / MMU enable:
@@ -265,26 +307,109 @@ static int u60_apply_sleep_floor_locked(unsigned int mask)
 		u60_floor_xo_on = false;
 	}
 
-	if ((mask & 2) && !u60_floor_icc_on && u60_floor_icc) {
-		ret = icc_set_bw(u60_floor_icc, 0, kBps_to_icc(1));
+	if ((mask & 2) && !u60_floor_mc_on && u60_floor_mc_icc) {
+		ret = icc_set_bw(u60_floor_mc_icc, kBps_to_icc(1), kBps_to_icc(1));
 		if (!ret)
-			u60_floor_icc_on = true;
-	} else if (!(mask & 2) && u60_floor_icc_on && u60_floor_icc) {
-		icc_set_bw(u60_floor_icc, 0, 0);
-		u60_floor_icc_on = false;
+			u60_floor_mc_on = true;
+	} else if (!(mask & 2) && u60_floor_mc_on && u60_floor_mc_icc) {
+		icc_set_bw(u60_floor_mc_icc, 0, 0);
+		u60_floor_mc_on = false;
 	}
 
-	u60_floor_mask = mask & 3;
+	if ((mask & 4) && !u60_floor_mx_on && u60_floor_mx_dev) {
+		ret = pm_runtime_resume_and_get(u60_floor_mx_dev);
+		if (!ret)
+			u60_floor_mx_on = true;
+	} else if (!(mask & 4) && u60_floor_mx_on && u60_floor_mx_dev) {
+		pm_runtime_put_sync(u60_floor_mx_dev);
+		u60_floor_mx_on = false;
+	}
+
+	if ((mask & 8) && !u60_floor_mxc_on && u60_floor_mxc_dev) {
+		ret = pm_runtime_resume_and_get(u60_floor_mxc_dev);
+		if (!ret)
+			u60_floor_mxc_on = true;
+	} else if (!(mask & 8) && u60_floor_mxc_on && u60_floor_mxc_dev) {
+		pm_runtime_put_sync(u60_floor_mxc_dev);
+		u60_floor_mxc_on = false;
+	}
+
+	if ((mask & 16) && !u60_floor_sh_on && u60_floor_sh_icc) {
+		ret = icc_set_bw(u60_floor_sh_icc, kBps_to_icc(1), kBps_to_icc(1));
+		if (!ret)
+			u60_floor_sh_on = true;
+	} else if (!(mask & 16) && u60_floor_sh_on && u60_floor_sh_icc) {
+		icc_set_bw(u60_floor_sh_icc, 0, 0);
+		u60_floor_sh_on = false;
+	}
+
+	u60_floor_mask = mask & 31;
+	return ret;
+}
+
+static int u60_apply_ao_mask_locked(unsigned int mask)
+{
+	int ret = 0;
+
+	if ((mask & 1) && !u60_ao_cx_on && u60_floor_cx_ao_dev) {
+		ret = pm_runtime_resume_and_get(u60_floor_cx_ao_dev);
+		if (!ret)
+			u60_ao_cx_on = true;
+	} else if (!(mask & 1) && u60_ao_cx_on && u60_floor_cx_ao_dev) {
+		pm_runtime_put_sync(u60_floor_cx_ao_dev);
+		u60_ao_cx_on = false;
+	}
+
+	if ((mask & 2) && !u60_ao_mx_on && u60_floor_mx_ao_dev) {
+		ret = pm_runtime_resume_and_get(u60_floor_mx_ao_dev);
+		if (!ret)
+			u60_ao_mx_on = true;
+	} else if (!(mask & 2) && u60_ao_mx_on && u60_floor_mx_ao_dev) {
+		pm_runtime_put_sync(u60_floor_mx_ao_dev);
+		u60_ao_mx_on = false;
+	}
+
+	if ((mask & 4) && !u60_ao_mxc_on && u60_floor_mxc_ao_dev) {
+		ret = pm_runtime_resume_and_get(u60_floor_mxc_ao_dev);
+		if (!ret)
+			u60_ao_mxc_on = true;
+	} else if (!(mask & 4) && u60_ao_mxc_on && u60_floor_mxc_ao_dev) {
+		pm_runtime_put_sync(u60_floor_mxc_ao_dev);
+		u60_ao_mxc_on = false;
+	}
+
+	if ((mask & 8) && !u60_ao_aw_on && u60_floor_aw_icc) {
+		ret = icc_set_bw(u60_floor_aw_icc, kBps_to_icc(1), kBps_to_icc(1));
+		if (!ret)
+			u60_ao_aw_on = true;
+	} else if (!(mask & 8) && u60_ao_aw_on && u60_floor_aw_icc) {
+		icc_set_bw(u60_floor_aw_icc, 0, 0);
+		u60_ao_aw_on = false;
+	}
+
+	u60_ao_mask = mask & 15;
 	return ret;
 }
 
 static ssize_t sleep_floor_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%u (xo_ao=%d xo=%d icc=%d)\n",
+	return sysfs_emit(buf,
+			  "%u (xo_ao=%d cx_ao=%d mx_ao=%d mxc_ao=%d aw=%d xo=%d mc=%d sh=%d mx=%d mxc=%d ret_mask=0x%x ao_mask=0x%x clamp=%u smmu_noirq=%u)\n",
 			  READ_ONCE(u60_floor_mask),
 			  u60_floor_xo_ao ? 1 : 0,
+			  READ_ONCE(u60_ao_cx_on),
+			  READ_ONCE(u60_ao_mx_on),
+			  READ_ONCE(u60_ao_mxc_on),
+			  READ_ONCE(u60_ao_aw_on),
 			  READ_ONCE(u60_floor_xo_on),
-			  READ_ONCE(u60_floor_icc_on));
+			  READ_ONCE(u60_floor_mc_on),
+			  READ_ONCE(u60_floor_sh_on),
+			  READ_ONCE(u60_floor_mx_on),
+			  READ_ONCE(u60_floor_mxc_on),
+			  qcom_rpmhpd_u60_get_ret_mask(),
+			  READ_ONCE(u60_ao_mask),
+			  READ_ONCE(u60_psci_max_cluster_clamp),
+			  READ_ONCE(u60_smmu_noirq_enable));
 }
 
 static ssize_t sleep_floor_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -293,7 +418,7 @@ static ssize_t sleep_floor_store(struct kobject *kobj, struct kobj_attribute *at
 	unsigned int val;
 	int ret;
 
-	if (kstrtouint(buf, 0, &val) || val > 3)
+	if (kstrtouint(buf, 0, &val) || val > 31)
 		return -EINVAL;
 
 	mutex_lock(&u60_floor_lock);
@@ -304,6 +429,152 @@ static ssize_t sleep_floor_store(struct kobject *kobj, struct kobj_attribute *at
 
 static struct kobj_attribute sleep_floor_attr =
 	__ATTR(sleep_floor, 0644, sleep_floor_show, sleep_floor_store);
+
+static ssize_t rail_ret_mask_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", qcom_rpmhpd_u60_get_ret_mask());
+}
+
+static ssize_t rail_ret_mask_store(struct kobject *kobj, struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	if (kstrtouint(buf, 0, &val) || val > 7)
+		return -EINVAL;
+
+	ret = qcom_rpmhpd_u60_set_ret_mask(val);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute rail_ret_mask_attr =
+	__ATTR(rail_ret_mask, 0644, rail_ret_mask_show, rail_ret_mask_store);
+
+static ssize_t ao_mask_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(u60_ao_mask));
+}
+
+static ssize_t ao_mask_store(struct kobject *kobj, struct kobj_attribute *attr,
+			     const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	if (kstrtouint(buf, 0, &val) || val > 15)
+		return -EINVAL;
+
+	mutex_lock(&u60_floor_lock);
+	ret = u60_apply_ao_mask_locked(val);
+	mutex_unlock(&u60_floor_lock);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute ao_mask_attr =
+	__ATTR(ao_mask, 0644, ao_mask_show, ao_mask_store);
+
+static ssize_t max_cluster_state_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(u60_psci_max_cluster_clamp));
+}
+
+static ssize_t max_cluster_state_store(struct kobject *kobj, struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val) || val > 2)
+		return -EINVAL;
+
+	WRITE_ONCE(u60_psci_max_cluster_clamp, val);
+	return count;
+}
+
+static struct kobj_attribute max_cluster_state_attr =
+	__ATTR(max_cluster_state, 0644, max_cluster_state_show, max_cluster_state_store);
+
+static ssize_t last_s2idle_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 cur_magic = 0, cur_in = 0, cur_out = 0;
+
+	if (u60_crumb_va) {
+		cur_magic = READ_ONCE(u60_crumb_va->magic);
+		cur_in = READ_ONCE(u60_crumb_va->enter_cnt);
+		cur_out = READ_ONCE(u60_crumb_va->exit_cnt);
+	}
+	return sysfs_emit(buf,
+			  "prev_valid=%d prev_magic=0x%08x prev_in=%u prev_out=%u prev_floor=0x%x prev_ret=0x%x prev_clamp=%u prev_ep_off=%u prev_up=%us | cur_magic=0x%08x cur_in=%u cur_out=%u\n",
+			  u60_prev_crumb_valid ? 1 : 0,
+			  u60_prev_crumb[0], u60_prev_crumb[1], u60_prev_crumb[2],
+			  u60_prev_crumb[3], u60_prev_crumb[4], u60_prev_crumb[5],
+			  u60_prev_crumb[6], u60_prev_crumb[7],
+			  cur_magic, cur_in, cur_out);
+}
+
+static struct kobj_attribute last_s2idle_attr =
+	__ATTR(last_s2idle, 0444, last_s2idle_show, NULL);
+
+static ssize_t wdt_in_s2idle_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(u60_wdt_in_s2idle));
+}
+
+static ssize_t wdt_in_s2idle_store(struct kobject *kobj, struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	WRITE_ONCE(u60_wdt_in_s2idle, val);
+	return count;
+}
+
+static struct kobj_attribute wdt_in_s2idle_attr =
+	__ATTR(wdt_in_s2idle, 0644, wdt_in_s2idle_show, wdt_in_s2idle_store);
+
+static ssize_t pcie_ep_off_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", qcom_pcie_u60_get_ep_off() ? 1 : 0);
+}
+
+static ssize_t pcie_ep_off_store(struct kobject *kobj, struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	if (kstrtouint(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	ret = qcom_pcie_u60_set_ep_off(val != 0);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute pcie_ep_off_attr =
+	__ATTR(pcie_ep_off, 0644, pcie_ep_off_show, pcie_ep_off_store);
+
+static ssize_t smmu_noirq_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(u60_smmu_noirq_enable));
+}
+
+static ssize_t smmu_noirq_store(struct kobject *kobj, struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val) || val > 1)
+		return -EINVAL;
+
+	WRITE_ONCE(u60_smmu_noirq_enable, val);
+	return count;
+}
+
+static struct kobj_attribute smmu_noirq_attr =
+	__ATTR(smmu_noirq, 0644, smmu_noirq_show, smmu_noirq_store);
 
 static int __init u60_gunyah_failsafe_early(void)
 {
@@ -325,7 +596,23 @@ early_initcall(u60_gunyah_failsafe_early);
 
 static int u60_s2idle_prepare_late(void)
 {
+	if (u60_crumb_va) {
+		u32 cnt = READ_ONCE(u60_crumb_va->enter_cnt) + 1;
+
+		WRITE_ONCE(u60_crumb_va->floor_mask, READ_ONCE(u60_floor_mask));
+		WRITE_ONCE(u60_crumb_va->rail_ret_mask, qcom_rpmhpd_u60_get_ret_mask());
+		WRITE_ONCE(u60_crumb_va->cluster_clamp, READ_ONCE(u60_psci_max_cluster_clamp));
+		WRITE_ONCE(u60_crumb_va->pcie_ep_off, qcom_pcie_u60_get_ep_off() ? 1 : 0);
+		WRITE_ONCE(u60_crumb_va->uptime_sec, (u32)((jiffies - u60_boot_jiffies) / HZ));
+		WRITE_ONCE(u60_crumb_va->enter_cnt, cnt);
+		WRITE_ONCE(u60_crumb_va->magic, 0x5332494eU); /* "S2IN" */
+		dsb(sy);
+	}
 	if (READ_ONCE(u60_confirmed)) {
+		if (READ_ONCE(u60_wdt_in_s2idle)) {
+			gh_wdt_arm_60s();
+			return 0;
+		}
 		long ctrl_rc = 0, st_rc = 0;
 		unsigned long st_state = 0;
 
@@ -338,6 +625,13 @@ static int u60_s2idle_prepare_late(void)
 
 static void u60_s2idle_restore_early(void)
 {
+	if (u60_crumb_va) {
+		u32 cnt = READ_ONCE(u60_crumb_va->exit_cnt) + 1;
+
+		WRITE_ONCE(u60_crumb_va->exit_cnt, cnt);
+		WRITE_ONCE(u60_crumb_va->magic, 0x53324f54U); /* "S2OT" */
+		dsb(sy);
+	}
 	if (READ_ONCE(u60_confirmed)) {
 		/* Re-arm 60s EL2 hardware WDT BEFORE dpm_resume_noirq/early/resume run! */
 		gh_wdt_arm_60s();
@@ -429,6 +723,20 @@ static struct notifier_block u60_wdt_reboot_nb = {
 
 static int __init u60_gunyah_failsafe_sysfs(void)
 {
+	u60_crumb_va = memremap(0x9d2fff00ULL, 256, MEMREMAP_WC);
+	if (u60_crumb_va) {
+		u32 m = READ_ONCE(u60_crumb_va->magic);
+
+		if (m == 0x5332494eU || m == 0x53324f54U) {
+			memcpy(u60_prev_crumb, u60_crumb_va, sizeof(u60_prev_crumb));
+			u60_prev_crumb_valid = true;
+			pr_info("u60-failsafe: prev s2idle crumb magic=0x%08x in=%u out=%u floor=0x%x ret=0x%x clamp=%u ep_off=%u up=%us\n",
+				u60_prev_crumb[0], u60_prev_crumb[1], u60_prev_crumb[2],
+				u60_prev_crumb[3], u60_prev_crumb[4], u60_prev_crumb[5],
+				u60_prev_crumb[6], u60_prev_crumb[7]);
+		}
+		memset(u60_crumb_va, 0, sizeof(*u60_crumb_va));
+	}
 	u60_kobj = kobject_create_and_add("u60_failsafe", kernel_kobj);
 	if (u60_kobj) {
 		if (sysfs_create_file(u60_kobj, &confirm_attr.attr))
@@ -437,8 +745,22 @@ static int __init u60_gunyah_failsafe_sysfs(void)
 			pr_warn("u60-failsafe: failed to create sysfs prekernel_status file\n");
 		if (sysfs_create_file(u60_kobj, &sleep_floor_attr.attr))
 			pr_warn("u60-failsafe: failed to create sysfs sleep_floor file\n");
+		if (sysfs_create_file(u60_kobj, &rail_ret_mask_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs rail_ret_mask file\n");
+		if (sysfs_create_file(u60_kobj, &ao_mask_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs ao_mask file\n");
+		if (sysfs_create_file(u60_kobj, &max_cluster_state_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs max_cluster_state file\n");
+		if (sysfs_create_file(u60_kobj, &last_s2idle_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs last_s2idle file\n");
 		if (sysfs_create_file(u60_kobj, &fast_shutdown_attr.attr))
 			pr_warn("u60-failsafe: failed to create sysfs fast_shutdown file\n");
+		if (sysfs_create_file(u60_kobj, &wdt_in_s2idle_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs wdt_in_s2idle file\n");
+		if (sysfs_create_file(u60_kobj, &pcie_ep_off_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs pcie_ep_off file\n");
+		if (sysfs_create_file(u60_kobj, &smmu_noirq_attr.attr))
+			pr_warn("u60-failsafe: failed to create sysfs smmu_noirq file\n");
 	}
 	s2idle_set_ops(&u60_s2idle_ops);
 	register_syscore(&u60_syscore);
@@ -544,10 +866,33 @@ static int __init u60_boot_reset_key_rescue_init(void)
 }
 late_initcall_sync(u60_boot_reset_key_rescue_init);
 
+static struct device *u60_attach_ao_pd(struct device *dev, const char *name, bool power_on)
+{
+	struct device *pd_dev;
+	int ret;
+
+	pd_dev = dev_pm_domain_attach_by_name(dev, name);
+	if (IS_ERR_OR_NULL(pd_dev))
+		return pd_dev;
+
+	/* Prevent genpd_suspend_noirq from dropping CX_AO / MX_AO WAKE_TCS votes during s2idle! */
+	dev_pm_syscore_device(pd_dev, true);
+	if (power_on) {
+		ret = pm_runtime_resume_and_get(pd_dev);
+		if (ret < 0) {
+			dev_pm_syscore_device(pd_dev, false);
+			dev_pm_domain_detach(pd_dev, false);
+			return ERR_PTR(ret);
+		}
+	}
+	return pd_dev;
+}
+
 static int u60_sleep_floor_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct icc_path *icc;
+	struct device *cx_ao_dev, *mx_ao_dev, *mxc_ao_dev, *mx_dev, *mxc_dev;
+	struct icc_path *mc_icc, *sh_icc, *aw_icc;
 	struct clk *xo_ao;
 	struct clk *xo;
 	int ret;
@@ -560,21 +905,65 @@ static int u60_sleep_floor_probe(struct platform_device *pdev)
 	if (IS_ERR(xo))
 		return dev_err_probe(dev, PTR_ERR(xo), "failed to get xo floor\n");
 
-	icc = devm_of_icc_get(dev, "llc-ret");
-	if (IS_ERR(icc))
-		return dev_err_probe(dev, PTR_ERR(icc), "failed to get llc-ret icc\n");
+	mc_icc = devm_of_icc_get(dev, "mc-ret");
+	if (IS_ERR(mc_icc))
+		return dev_err_probe(dev, PTR_ERR(mc_icc), "failed to get mc-ret icc\n");
+
+	sh_icc = devm_of_icc_get(dev, "sh-ret");
+	if (IS_ERR(sh_icc))
+		sh_icc = NULL;
+
+	aw_icc = devm_of_icc_get(dev, "active-wake");
+	if (IS_ERR(aw_icc))
+		aw_icc = NULL;
+
+	cx_ao_dev = u60_attach_ao_pd(dev, "cx_ao", false);
+	if (IS_ERR(cx_ao_dev))
+		return dev_err_probe(dev, PTR_ERR(cx_ao_dev), "failed to attach cx_ao\n");
+
+	mx_ao_dev = u60_attach_ao_pd(dev, "mx_ao", false);
+	if (IS_ERR(mx_ao_dev)) {
+		if (cx_ao_dev) {
+			dev_pm_syscore_device(cx_ao_dev, false);
+			dev_pm_domain_detach(cx_ao_dev, false);
+		}
+		return dev_err_probe(dev, PTR_ERR(mx_ao_dev), "failed to attach mx_ao\n");
+	}
+
+	mxc_ao_dev = u60_attach_ao_pd(dev, "mxc_ao", false);
+	if (IS_ERR(mxc_ao_dev))
+		mxc_ao_dev = NULL;
+
+	mx_dev = u60_attach_ao_pd(dev, "mx", false);
+	if (IS_ERR(mx_dev))
+		mx_dev = NULL;
+
+	mxc_dev = u60_attach_ao_pd(dev, "mxc", false);
+	if (IS_ERR(mxc_dev))
+		mxc_dev = NULL;
+
+	qcom_rpmhpd_u60_set_ret_mask(0x3);
 
 	mutex_lock(&u60_floor_lock);
 	u60_floor_xo_ao = xo_ao;
 	u60_floor_xo = xo;
-	u60_floor_icc = icc;
-	ret = u60_apply_sleep_floor_locked(u60_floor_mask);
+	u60_floor_mc_icc = mc_icc;
+	u60_floor_sh_icc = sh_icc;
+	u60_floor_aw_icc = aw_icc;
+	u60_floor_cx_ao_dev = cx_ao_dev;
+	u60_floor_mx_ao_dev = mx_ao_dev;
+	u60_floor_mxc_ao_dev = mxc_ao_dev;
+	u60_floor_mx_dev = mx_dev;
+	u60_floor_mxc_dev = mxc_dev;
+	ret = u60_apply_ao_mask_locked(u60_ao_mask);
+	if (!ret)
+		ret = u60_apply_sleep_floor_locked(u60_floor_mask);
 	mutex_unlock(&u60_floor_lock);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to apply initial sleep floor\n");
 
-	dev_info(dev, "RPMH CXO_A active/wake vote armed (sleep_floor=0x%x)\n",
-		 u60_floor_mask);
+	dev_info(dev, "RPMH CXO_A + AO(0x%x) armed (sleep_floor=0x%x ret_mask=0x%x)\n",
+		 u60_ao_mask, u60_floor_mask, qcom_rpmhpd_u60_get_ret_mask());
 	return 0;
 }
 

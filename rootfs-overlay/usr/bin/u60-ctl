@@ -1766,14 +1766,14 @@ if (cmd == 'signaling') {
 		                     !fs.stat('/data/openwrt-custom/state/airplane-mode.enabled');
 		apply = mobile_enabled ? 'pending' : 'deferred';
 		if (mobile_enabled &&
-		    spawn_detached(`flock -w 30 /tmp/u60-apn-apply.lock sh -c '
+		    spawn_detached(`( exec 8>/tmp/u60-apn-apply.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 30 ] || exit 1; sleep 1; done
 				[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] &&
 				[ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] &&
 				/etc/init.d/u60-5g restart >/dev/null 2>&1
 				sleep 2
 				echo 1 > /tmp/.u60-force-slow
 				/usr/sbin/u60-modemd --once >/dev/null 2>&1
-			'`, '/tmp/u60-apn.log') != 0) {
+			)`, '/tmp/u60-apn.log') != 0) {
 			lock.close();
 			print('{"ok":false,"saved":true,"error":"reconnect_failed"}\n');
 			exit(1);
@@ -1849,7 +1849,7 @@ if (cmd == 'signaling') {
 			write_lock_state(ls);
 			let tgt_lte = (lte_b > 0) ? ('' + lte_b) : csv_ensure_band(rest_lte, lte_b);
 			/* Lock LTE band + 4g_only + QMI 0x00D8 PCI+EARFCN lock + LPM->ONLINE + immediate PDU re-dial */
-			spawn_detached(`/usr/sbin/u60-nas-ctl set-bands '${tgt_lte}' '${rest_sa}' '${rest_nsa}'; /usr/sbin/u60-nas-ctl set-mode 4g_only; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 2; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+			spawn_detached(`/usr/sbin/u60-nas-ctl set-bands '${tgt_lte}' '${rest_sa}' '${rest_nsa}'; /usr/sbin/u60-nas-ctl set-mode 4g_only; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ); sleep 1; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ); sleep 2; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
 		}
 	} else {
 		if (was_lte_locked) sh(`${QMI_DIAG} unlock-lte`);
@@ -1882,7 +1882,7 @@ if (cmd == 'signaling') {
 				if (orig_m == '4g_only' || orig_m == '5g_nsa') orig_m = '5g_4g';
 				let cur_rat = '' + (cur_m.rat || '');
 				let in_nsa_or_lte = (cur_rat != '' && (index(cur_rat, 'NSA') >= 0 || index(cur_rat, '4G') >= 0 || index(cur_rat, 'LTE') >= 0)) ? 1 : 0;
-				let helper = `flock -w 20 /tmp/u60-cell-lock.flock sh -c '${pre_cmds}` +
+				let helper = `( exec 8>/tmp/u60-cell-lock.flock; _lki=0; while ! flock -n 8 2>/dev/null; do _lki=$((_lki+1)); [ $_lki -lt 20 ] || exit 1; sleep 1; done; sh -c '${pre_cmds}` +
 					`need_kick=${in_nsa_or_lte}; ` +
 					`if [ "$need_kick" = "0" ]; then ` +
 					`  sleep 2; /usr/sbin/u60-modemd --once >/dev/null 2>&1; ` +
@@ -1911,13 +1911,13 @@ if (cmd == 'signaling') {
 					`    /etc/init.d/u60-5g start >/dev/null 2>&1 || :; sleep 2; ` +
 					`  fi; ` +
 					`fi; ` +
-					`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
+					`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1' )`;
 				spawn_detached(helper, '/tmp/u60-cell-lock.log');
 			} else {
 				let ens_sa = (nr_b > 0 && csv_ensure_band(rest_sa, nr_b) != 'keep') ? csv_ensure_band(rest_sa, nr_b) : rest_sa;
 				let ens_nsa = (nr_b > 0 && csv_ensure_band(rest_nsa, nr_b) != 'keep') ? csv_ensure_band(rest_nsa, nr_b) : rest_nsa;
 				let nr_mode = (ls.orig_mode && ls.orig_mode != '4g_only') ? replace('' + ls.orig_mode, /[^a-z0-9_]/g, '') : '5g_4g';
-				spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; /usr/sbin/u60-nas-ctl set-bands '${rest_lte}' '${ens_sa}' '${ens_nsa}'; /usr/sbin/u60-nas-ctl set-mode '${nr_mode}'; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+				spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; /usr/sbin/u60-nas-ctl set-bands '${rest_lte}' '${ens_sa}' '${ens_nsa}'; /usr/sbin/u60-nas-ctl set-mode '${nr_mode}'; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ); sleep 1; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ); sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
 			}
 		}
 	}
@@ -1963,7 +1963,7 @@ if (cmd == 'signaling') {
 			if (need_bands) post_cmds += `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; `;
 			if (need_mode)  post_cmds += `/usr/sbin/u60-nas-ctl set-mode '${rest_mode}'; `;
 			let allow_sa = (rest_mode != '4g_only' && rest_mode != '5g_nsa') ? 1 : 0;
-			let u_helper = `flock -w 20 /tmp/u60-cell-lock.flock sh -c '${post_cmds}sleep 2; /usr/sbin/u60-modemd --once >/dev/null 2>&1; ` +
+			let u_helper = `( exec 8>/tmp/u60-cell-lock.flock; _lki=0; while ! flock -n 8 2>/dev/null; do _lki=$((_lki+1)); [ $_lki -lt 20 ] || exit 1; sleep 1; done; sh -c '${post_cmds}sleep 2; /usr/sbin/u60-modemd --once >/dev/null 2>&1; ` +
 				`if [ "${allow_sa}" = "1" ]; then ` +
 				`  r="$(jsonfilter -i /tmp/u60-state.json -e "@.modem.rat" 2>/dev/null || :)"; ` +
 				`  case "$r" in "5G NSA"|*4G*|*LTE*|""|"无网") ` +
@@ -1988,11 +1988,11 @@ if (cmd == 'signaling') {
 				`    fi ;; ` +
 				`  esac; ` +
 				`fi; ` +
-				`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
+				`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1' )`;
 			spawn_detached(u_helper, '/tmp/u60-cell-lock.log');
 		} else {
 			let restore_nas = length(rest_lte) > 0 || length(rest_sa) > 0 ? `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; /usr/sbin/u60-nas-ctl set-mode '${rest_mode}'` : `/usr/sbin/u60-nas-ctl reset-all`;
-			spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; ${restore_nas}; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+			spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; ${restore_nas}; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ); sleep 1; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ); sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
 		}
 		trigger_slow_refresh();
 	}
@@ -2032,7 +2032,7 @@ if (cmd == 'signaling') {
 	let all_ok = (ok1 && ok2 && okb);
 	if (all_ok) {
 		if (was_lte_locked) {
-			spawn_detached(`flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+			spawn_detached(`( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ); sleep 1; ( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ); sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
 		} else {
 			spawn_detached(`sleep 2; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
 		}
@@ -2092,8 +2092,17 @@ if (cmd == 'signaling') {
 	}
 	let clean = replace(at_cmd, /[\r\n]/g, '');
 	let sq_clean = replace(clean, /'/g, "'\\''");
-	let out = sh(`flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at '${sq_clean}'`);
-	print((out && length(out) > 2) ? out + '\n' : sprintf('%J\n', { ok: false, cmd: clean, error: '基带 AT 端口无响应' }));
+	let at_lck = fs.open('/tmp/u60-at.lock', 'a+') || fs.open('/tmp/u60-at.lock', 'w');
+	let got_at = false;
+	if (at_lck) {
+		for (let _w = 0; _w < 60; _w++) {
+			if (at_lck.lock('xn')) { got_at = true; break; }
+			sleep(50);
+		}
+	}
+	let out = got_at ? sh(`/usr/sbin/u60-nas-ctl at '${sq_clean}'`) : '';
+	if (at_lck) at_lck.close();
+	print((out && length(out) > 2) ? out + '\n' : sprintf('%J\n', { ok: false, cmd: clean, error: got_at ? '基带 AT 端口无响应' : 'AT 通道繁忙' }));
 } else if (cmd == 'sms-list') {
 	let ro = (ARGV[1] == '--readonly' || ARGV[1] == '--no-offload');
 	print(sprintf('%J\n', collect_sms_list(ro)));

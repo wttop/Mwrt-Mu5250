@@ -372,7 +372,7 @@ function buildPortDescriptor(rawPort, u60State) {
 		if (modem.band) bandParts.push(String(modem.band));
 		if (modem.bandwidth_mhz) bandParts.push(modem.bandwidth_mhz + ' MHz');
 		const extra = [
-			'接口类型', '5G 蜂窝数据上行 (IPAv5.5)',
+			'接口类型', '5G 蜂窝数据上行 (IPAv6.0)',
 			'运营商 / 制式', carrier ? (op + ' · ' + rat) : '未驻网'
 		];
 		if (modem.band)

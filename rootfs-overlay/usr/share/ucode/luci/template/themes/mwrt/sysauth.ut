@@ -213,9 +213,12 @@
 				try {
 					if (localStorage.getItem('u60_luci_remember_pref') === '1')
 						cb.checked = true;
-					cb.addEventListener('change', function() {
+					var syncPref = function() {
 						try { localStorage.setItem('u60_luci_remember_pref', cb.checked ? '1' : '0'); } catch (e) {}
-					});
+					};
+					cb.addEventListener('change', syncPref);
+					var fm = cb.closest ? cb.closest('form') : cb.form;
+					if (fm) fm.addEventListener('submit', syncPref);
 				} catch (e) {}
 			}
 

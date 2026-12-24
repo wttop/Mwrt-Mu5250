@@ -119,7 +119,7 @@ return baseclass.extend({
 			[ '承载优先级与协商速率', qciTxt + ' · ' + ambrTxt ],
 			[ '广域网数据通路 (IPA)', (w.ipv4 || '--') + (w.ipv6 ? ' / ' + w.ipv6 : '') + ' · 累计 ↓ ' + fmtBytes(w.rx_bytes) + ' / ↑ ' + fmtBytes(w.tx_bytes) ],
 			[ 'Wi-Fi 7 无线网络', (wifiBadges.length ? wifiBadges.join(' + ') : '未启用') + ' · 国家码 ' + (wf.country_code || 'US') + ' · 接入终端 ' + ((wf.clients || []).length) + ' 台' ],
-			[ 'IPA 硬件直通加速', ((st.system && st.system.ipa_accel && st.system.ipa_accel.active) ? 'IPAv5.5 + WCN7850 WDI3 零拷贝卸载运行中' : '标准转发模式') + ' · 管理域名 mwrt.me' ],
+			[ 'IPA 硬件直通加速', ((st.system && st.system.ipa_accel && st.system.ipa_accel.active) ? 'IPAv6.0 + WCN7850 WDI3 零拷贝卸载运行中' : '标准转发模式') + ' · 管理域名 mwrt.me' ],
 			[ '电源 · 功耗 · 温度', (p.battery_pct != null ? p.battery_pct + '%' : '--') +
 				' (' + pModeStr + ' · ' + (p.voltage_mv || 0) + ' mV / ' + (p.power_w || 0) + ' W' +
 				(p.soh_pct != null ? ' · 健康度 ' + p.soh_pct + '%' : '') +

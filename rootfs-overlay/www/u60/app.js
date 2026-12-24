@@ -56,6 +56,10 @@
   let voiceDataTs = 0;
   let stateVoiceTs = 0;
   let vmReadOptimisticUntil = 0;
+  let vmDeleteOptimisticUntil = 0;
+  let wifiOptimistic = null;
+  let wifiOptimisticUntil = 0;
+  let lastShownWifiRollbackTs = 0;
   let initialVoiceFetched = false;
   let voiceAudioStartingPromise = null;
   let voiceAudioSessionId = 0;
@@ -1476,7 +1480,7 @@
           <div class="mini-stat">
             <div class="mini-lbl" id="hm-oc-lbl">IPA 硬件卸载</div>
             <div class="mini-val" style="font-size:14px;color:${(state && state.system && state.system.ipa_accel && state.system.ipa_accel.active) ? 'var(--c-ok)' : 'var(--sub)'};" id="hm-oc-val">${(state && state.system && state.system.ipa_accel && state.system.ipa_accel.active) ? '运行中' : '待机'}</div>
-            <div class="muted" id="hm-oc-sub">IPAv5.5 + WDI3 直通</div>
+            <div class="muted" id="hm-oc-sub">IPAv6.0 + WDI3 直通</div>
           </div>
           <div class="mini-stat">
             <div class="mini-lbl">功耗 / 温度</div>
@@ -1562,7 +1566,7 @@
       ocValEl.textContent = ipaLive.active ? '运行中' : '待机';
       ocValEl.style.color = ipaLive.active ? 'var(--c-ok)' : 'var(--sub)';
     }
-    setTxt('hm-oc-sub', ipaLive.active ? 'IPAv5.5 + WDI3 直通' : '软件转发');
+    setTxt('hm-oc-sub', ipaLive.active ? 'IPAv6.0 + WDI3 直通' : '软件转发');
     setTxt('hm-pwr-val', fmtPowerW(p.power_w));
     setTxt('hm-pwr-mdm', '基带 ' + (p.temp_mdm_c ?? '--') + '°C');
     setTxt('hm-pwr-bat', '电池 ' + (p.temp_bat_c ?? '--') + '°C');
@@ -3079,6 +3083,8 @@
         try {
           const res = await api('wifi_toggle', { band: b, enabled: en });
           if (res && res.ok) {
+            wifiOptimistic = res;
+            wifiOptimisticUntil = Date.now() + 8000;
             if (state) state.wifi = res;
             toast((b === '2g' ? '2.4G' : b.toUpperCase()) + ' 已设为' + (en ? '开启' : '关闭') + '，后台正在同步射频');
           } else {
@@ -3096,7 +3102,20 @@
 
     const ch5 = document.getElementById('wf-ch-5g');
     const bw5 = document.getElementById('wf-bw-5g');
+    const ccMain = document.getElementById('wf-country');
+    if (ccMain) {
+      ccMain.onchange = () => {
+        if (ccMain.value === 'CN' && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
+          ch5.value = '36';
+          toast('中国大陆 (CN) 法规未开放 5G 100–144 信道，已切至 36 信道');
+        }
+      };
+    }
     ch5.onchange = () => {
+      if (ccMain && ccMain.value === 'CN' && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
+        ch5.value = '36';
+        toast('中国大陆 (CN) 法规未开放 5G 100–144 信道，已切至 36 信道');
+      }
       if (Number(ch5.value) >= 149 && bw5.value === 'EHT160') {
         bw5.value = 'EHT80';
         toast('149 及以上高频信道不支持 160MHz，已自动切为 EHT80');
@@ -3117,6 +3136,8 @@
         try {
           const res = await api('wifi_mlo_toggle', { enabled: en });
           if (res && res.ok) {
+            wifiOptimistic = res;
+            wifiOptimisticUntil = Date.now() + 8000;
             if (state) state.wifi = res;
             toast(en ? 'Wi‑Fi 7 MLO 双频聚合已开启，正在同步射频' : '已切换为独立双频模式');
           } else {
@@ -3190,6 +3211,8 @@
       try {
         const res = await api('wifi_set', payload);
         if (res && res.ok) {
+          wifiOptimistic = res;
+          wifiOptimisticUntil = Date.now() + 8000;
           if (state) state.wifi = res;
           toast(res.rolled_back ? (res.warning || '已自动回滚') : 'Wi-Fi 7 设置已保存，后台正在应用射频', !!res.rolled_back);
           if (curTab === 'wifi') renderWifi();
@@ -3908,27 +3931,76 @@
       };
       const vmClear = document.getElementById('vc-vm-clear');
       if (vmClear) vmClear.onclick = async () => {
-        vmReadOptimisticUntil = Date.now() + 5000;
-        const r = await api('voice_vm_delete', { id: 'all' });
-        if (r && r.ok) applyFreshVoiceData(r);
+        vmClear.disabled = true;
+        document.querySelectorAll('.vm-audio-el').forEach(a => {
+          if (!a.paused) { try { a.pause(); } catch (e) {} }
+        });
+        const prevVd = voiceData ? JSON.parse(JSON.stringify(voiceData)) : null;
+        const prevSv = (state && state.voice) ? JSON.parse(JSON.stringify(state.voice)) : null;
+        const nowTs = Date.now();
+        vmReadOptimisticUntil = nowTs + 5000;
+        vmDeleteOptimisticUntil = nowTs + 5000;
+        voiceDataTs = nowTs;
+        voiceData = Object.assign({}, getMergedVoice(), { voicemails: [], vm_unread: 0, vm_total: 0 });
+        if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: [], vm_unread: 0, vm_total: 0 });
         lastVmUnread = 0;
         updateHubBadgesLive();
-        toast('已清空全部语音留言');
-        await pollStatus(false);
         if (curTab === 'hub' && hubSub === 'voice') renderHub();
+        const r = await api('voice_vm_delete', { id: 'all' }).catch(() => null);
+        if (r && r.ok !== false) {
+          applyFreshVoiceData(r);
+          lastVmUnread = Number(r.vm_unread || 0);
+          updateHubBadgesLive();
+          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          toast('已清空全部语音留言');
+          pollStatus(false);
+        } else {
+          vmDeleteOptimisticUntil = 0;
+          if (prevVd) voiceData = prevVd;
+          if (state && prevSv) state.voice = prevSv;
+          updateHubBadgesLive();
+          if (curTab === 'hub' && hubSub === 'voice') renderHub();
+          toast((r && r.error) || '清空语音留言失败', true);
+        }
       };
       document.querySelectorAll('.vc-vm-del-btn').forEach(btn => {
         btn.onclick = async () => {
-          vmReadOptimisticUntil = Date.now() + 5000;
-          const r = await api('voice_vm_delete', { id: btn.dataset.vmid });
-          if (r && r.ok) {
+          const delId = btn.dataset.vmid;
+          if (!delId) return;
+          btn.disabled = true;
+          const cardEl = btn.closest('.vm-card-el');
+          const audEl = cardEl && cardEl.querySelector('.vm-audio-el');
+          if (audEl && !audEl.paused) { try { audEl.pause(); } catch (e) {} }
+          const prevVd = voiceData ? JSON.parse(JSON.stringify(voiceData)) : null;
+          const prevSv = (state && state.voice) ? JSON.parse(JSON.stringify(state.voice)) : null;
+          const curMerged = getMergedVoice();
+          const nextVms = (Array.isArray(curMerged.voicemails) ? curMerged.voicemails : []).filter(it => it && it.id !== delId);
+          const nextUnr = nextVms.filter(it => (it.unread != null) ? !!it.unread : !it.read).length;
+          const nowTs = Date.now();
+          vmReadOptimisticUntil = nowTs + 5000;
+          vmDeleteOptimisticUntil = nowTs + 5000;
+          voiceDataTs = nowTs;
+          voiceData = Object.assign({}, curMerged, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
+          if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
+          lastVmUnread = nextUnr;
+          updateHubBadgesLive();
+          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          const r = await api('voice_vm_delete', { id: delId }).catch(() => null);
+          if (r && r.ok !== false) {
             applyFreshVoiceData(r);
             lastVmUnread = Number(r.vm_unread || 0);
+            updateHubBadgesLive();
+            if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+            toast('已删除该条留言');
+            pollStatus(false);
+          } else {
+            vmDeleteOptimisticUntil = 0;
+            if (prevVd) voiceData = prevVd;
+            if (state && prevSv) state.voice = prevSv;
+            updateHubBadgesLive();
+            if (curTab === 'hub' && hubSub === 'voice') renderHub();
+            toast((r && r.error) || '删除留言失败', true);
           }
-          updateHubBadgesLive();
-          toast('已删除该条留言');
-          await pollStatus(false);
-          if (curTab === 'hub' && hubSub === 'voice') renderHub();
         };
       });
       document.querySelectorAll('.vm-audio-el').forEach(aud => {
@@ -4705,8 +4777,8 @@
 
       <section class="card">
         <div class="row-between" style="margin-bottom:8px;">
-          <h3 class="sec-title" style="margin:0;">Qualcomm SDX75 IPAv5.5 + WCN7850 WDI3 硬件加速</h3>
-          <span class="badge ${!ipa.supported ? 'b-gray' : (ipa.active ? 'b-green' : (ipa.enabled ? 'b-amber' : 'b-gray'))}" id="ipa-acc-badge">${!ipa.supported ? '当前内核不支持' : (ipa.active ? 'IPAv5.5 + WDI3 运行中' : (ipa.enabled ? '待就绪' : '软件转发'))}</span>
+          <h3 class="sec-title" style="margin:0;">Qualcomm SDX75 IPAv6.0 + WCN7850 WDI3 硬件加速</h3>
+          <span class="badge ${!ipa.supported ? 'b-gray' : (ipa.active ? 'b-green' : (ipa.enabled ? 'b-amber' : 'b-gray'))}" id="ipa-acc-badge">${!ipa.supported ? '当前内核不支持' : (ipa.active ? 'IPAv6.0 + WDI3 运行中' : (ipa.enabled ? '待就绪' : '软件转发'))}</span>
         </div>
         <div class="seg-bar" style="margin-bottom:8px;">
           <button class="seg-btn ${ipa.enabled !== false ? 'active' : ''} ipa-acc-btn" data-ipa="1" ${!ipa.supported ? 'disabled' : ''}>IPA 硬件加速</button>
@@ -4716,7 +4788,7 @@
           ${!ipa.supported
             ? '当前运行内核未启用 IPA 硬件卸载接口，系统自动运行于标准 Linux 软件转发模式。'
             : (ipa.active
-                ? 'IPv4 DDR-NAT 与 IPv6 路由流量由 SDX75 IPAv5.5 内核原生协处理器与 WCN7850 WDI3 环形队列零拷贝硬件卸载。'
+                ? 'IPv4 DDR-NAT 与 IPv6 路由流量由 SDX75 IPAv6.0 内核原生协处理器与 WCN7850 WDI3 环形队列零拷贝硬件卸载。'
                 : '已切换至 Linux 内核纯软件网桥转发模式。')}
         </div>
         ${ipa.supported ? `
@@ -4972,7 +5044,7 @@
         const curIpa = ((state && state.system && state.system.ipa_accel) || {});
         if (!curIpa.supported) return;
         document.querySelectorAll('.ipa-acc-btn').forEach(b => { b.disabled = true; });
-        toast(want ? '正在启用 IPAv5.5 + WDI3 硬件加速并重载无线管道...' : '正在切换至软件转发模式...');
+        toast(want ? '正在启用 IPAv6.0 + WDI3 硬件加速并重载无线管道...' : '正在切换至软件转发模式...');
         try {
           const r = await api('ipa_accel_set', { enabled: want });
           if (r && r.ok !== false) {
@@ -4980,7 +5052,7 @@
               if (!state.system) state.system = {};
               state.system.ipa_accel = r;
             }
-            toast(want ? '已启用 Qualcomm IPAv5.5 硬件转发加速' : '已切换至纯软件网桥转发');
+            toast(want ? '已启用 Qualcomm IPAv6.0 硬件转发加速' : '已切换至纯软件网桥转发');
             renderSys();
             setTimeout(() => pollStatus(false), 1800);
           } else {
@@ -5117,6 +5189,52 @@
       }
       if (now < screenOptimisticUntil && screenOptimistic != null && st.system) {
         st.system.screen = Object.assign({}, st.system.screen || {}, screenOptimistic);
+      }
+      if (st.wifi && st.wifi.rolled_back_ts) {
+        const rbTs = Number(st.wifi.rolled_back_ts || 0);
+        if (rbTs > lastShownWifiRollbackTs) {
+          if (lastShownWifiRollbackTs > 0 || wifiOptimisticUntil > 0) {
+            toast(st.wifi.warning || '无线参数未能启动热点，已自动回退到上一份可用配置', true);
+          }
+          lastShownWifiRollbackTs = rbTs;
+          wifiOptimistic = null;
+          wifiOptimisticUntil = 0;
+        }
+      }
+      if (now < wifiOptimisticUntil && wifiOptimistic && wifiOptimistic.radios && st.wifi) {
+        const stCfgTs = Number(st.wifi._cfg_ts || 0);
+        const optCfgTs = Number(wifiOptimistic._cfg_ts || 0);
+        if (!stCfgTs || !optCfgTs || stCfgTs < optCfgTs) {
+          const mergedRadios = Object.assign({}, st.wifi.radios || {});
+          ['2g', '5g', '6g'].forEach(b => {
+            const orad = wifiOptimistic.radios[b];
+            if (!orad) return;
+            mergedRadios[b] = Object.assign({}, mergedRadios[b] || {}, {
+              enabled: orad.enabled,
+              ssid: orad.ssid,
+              key: orad.key,
+              encryption: orad.encryption,
+              channel: orad.channel,
+              htmode: orad.htmode,
+              txpower: orad.txpower,
+              hidden: orad.hidden
+            });
+          });
+          st.wifi = Object.assign({}, st.wifi, {
+            country_code: wifiOptimistic.country_code,
+            prefer_pair: wifiOptimistic.prefer_pair,
+            mlo_enabled: wifiOptimistic.mlo_enabled,
+            idle_off_min: wifiOptimistic.idle_off_min,
+            radios: mergedRadios
+          });
+        }
+      }
+      if (now < vmDeleteOptimisticUntil && voiceData && st.voice) {
+        st.voice = Object.assign({}, st.voice, {
+          voicemails: voiceData.voicemails,
+          vm_unread: voiceData.vm_unread,
+          vm_total: voiceData.vm_total
+        });
       }
       if (st.voice) stateVoiceTs = now;
 

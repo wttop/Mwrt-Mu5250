@@ -763,7 +763,6 @@
 		vdd-l10-supply = <&vreg_bob_3p3>;
 		vdd-l11-l13-supply = <&vreg_bob_3p3>;
 		vdd-l12-supply = <&vreg_s2b_1p224>;
-		vdd-l14-supply = <&vreg_s3b_0p752>;
 		vdd-l15-supply = <&vreg_s2b_1p224>;
 		vdd-l19-supply = <&vreg_s7b_0p936>;
 		vdd-l20-l21-supply = <&vreg_s7b_0p936>;
@@ -772,40 +771,29 @@
 			regulator-name = "vreg_s2b_1p224";
 			regulator-min-microvolt = <1224000>;
 			regulator-max-microvolt = <1350000>;
-			regulator-boot-on;
-			regulator-always-on;
 		};
 
-		vreg_s3b_0p752: smps3 {
-			regulator-name = "vreg_s3b_0p752";
-			regulator-min-microvolt = <684000>;
-			regulator-max-microvolt = <904000>;
-			regulator-boot-on;
-			regulator-always-on;
-		};
+		/* NOTE: pmx75_s3 is SDX75 VDD_MXC (mxc.lvl ARC Memory Controller / DDR PHY
+		 * rail) and MUST NOT be registered as a VRM regulator (matching Stock
+		 * live_fdt.dts:560-630), or DRV2 VRM votes fight AOP DDR/MXC LPM collapse!
+		 */
 
 		vreg_s4b_1p824: smps4 {
 			regulator-name = "vreg_s4b_1p824";
 			regulator-min-microvolt = <1824000>;
 			regulator-max-microvolt = <1904000>;
-			regulator-boot-on;
-			regulator-always-on;
 		};
 
 		vreg_s7b_0p936: smps7 {
 			regulator-name = "vreg_s7b_0p936";
-			regulator-min-microvolt = <352000>;
+			regulator-min-microvolt = <936000>;
 			regulator-max-microvolt = <1060000>;
-			regulator-boot-on;
-			regulator-always-on;
 		};
 
 		vreg_s8b_0p824: smps8 {
 			regulator-name = "vreg_s8b_0p824";
-			regulator-min-microvolt = <500000>;
+			regulator-min-microvolt = <824000>;
 			regulator-max-microvolt = <1100000>;
-			regulator-boot-on;
-			regulator-always-on;
 		};
 
 		vreg_l1b_1p2: ldo1 {
@@ -814,7 +802,6 @@
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
-			regulator-boot-on;
 		};
 
 		vreg_l2b_1p128: ldo2 {
@@ -837,7 +824,6 @@
 			regulator-max-microvolt = <912000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
-			regulator-boot-on;
 		};
 
 		vreg_l5b_1p776: ldo5 {
@@ -846,7 +832,6 @@
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
-			regulator-boot-on;
 		};
 
 		vreg_l6b_1p8: ldo6 {
@@ -885,7 +870,6 @@
 			regulator-max-microvolt = <3088000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
-			regulator-boot-on;
 		};
 
 		vreg_l11b_1p8: ldo11 {
@@ -906,13 +890,6 @@
 			regulator-name = "vreg_l13b_1p8";
 			regulator-min-microvolt = <1704000>;
 			regulator-max-microvolt = <2928000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		vreg_l14b_0p624: ldo14 {
-			regulator-name = "vreg_l14b_0p624";
-			regulator-min-microvolt = <300000>;
-			regulator-max-microvolt = <800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -965,7 +942,7 @@
 
 		vreg_s1k_0p916: smps1 {
 			regulator-name = "vreg_s1k_0p916";
-			regulator-min-microvolt = <800000>;
+			regulator-min-microvolt = <916000>;
 			regulator-max-microvolt = <1000000>;
 		};
 	};
@@ -1538,14 +1515,30 @@
 	 * CPUs are running and always programs WAKE_TCS xo.lvl = 0x3 for PDC wakeup.
 	 * Optional runtime floor votes (xo / llc-ret) are exposed via sleep_floor sysfs.
 	 */
+	soc-sleep-stats@c3f0000 {
+		compatible = "qcom,rpmh-stats";
+		reg = <0x0 0x0c3f0000 0x0 0x400>;
+		qcom,qmp = <&aoss_qmp>;
+	};
+
 	u60-sleep-floor {
 		compatible = "qcom,sdx75-u60-sleep-floor";
 		clocks = <&rpmhcc RPMH_CXO_CLK_A>,
 			 <&rpmhcc RPMH_CXO_CLK>;
 		clock-names = "xo_ao", "xo";
-		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ALWAYS
-				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
-		interconnect-names = "llc-ret";
+		power-domains = <&rpmhpd RPMHPD_CX_AO>,
+				<&rpmhpd RPMHPD_MX_AO>,
+				<&rpmhpd RPMHPD_MXC_AO>,
+				<&rpmhpd RPMHPD_MX>,
+				<&rpmhpd RPMHPD_MXC>;
+		power-domain-names = "cx_ao", "mx_ao", "mxc_ao", "mx", "mxc";
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ALWAYS
+				 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "mc-ret", "sh-ret", "active-wake";
 	};
 };
 

@@ -1958,14 +1958,57 @@ return view.extend({
 							E('button', {
 								'class': 'uv-btn uv-btn-danger',
 								'style': 'height:32px;font-size:12px;',
-								'click': function() {
+								'click': function(ev) {
+									var btn = ev && ev.currentTarget;
+									if (btn) btn.disabled = true;
+									var audEl = cardEl && cardEl.querySelector('audio');
+									if (audEl && !audEl.paused) {
+										try { audEl.pause(); } catch (e) {}
+									}
+									var prevVoice = self.lastVoice ? JSON.parse(JSON.stringify(self.lastVoice)) : null;
+									if (self.lastVoice && Array.isArray(self.lastVoice.voicemails)) {
+										var nextVms = self.lastVoice.voicemails.filter(function(it) {
+											return it && it.id !== m.id;
+										});
+										var nextUnr = nextVms.filter(function(it) {
+											return (it.unread != null) ? !!it.unread : !it.read;
+										}).length;
+										self.lastVoice.voicemails = nextVms;
+										self.lastVoice.vm_total = nextVms.length;
+										self.lastVoice.vm_unread = nextUnr;
+										self.vmOptimisticUntil = Date.now() + 3500;
+										self.lastVmSig = null;
+										self.lastVmIdsSig = null;
+										self.updateLiveUi(self.lastVoice);
+									}
 									return fs.exec('/usr/bin/u60-ctl', [ 'voice-vm-delete', m.id ]).then(function(res) {
 										var j = {};
 										try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-										self.lastVmSig = '';
-										self.lastVmIdsSig = '';
+										if (!j || j.ok === false) {
+											self.vmOptimisticUntil = 0;
+											if (prevVoice) {
+												self.lastVmSig = null;
+												self.lastVmIdsSig = null;
+												self.updateLiveUi(prevVoice);
+											}
+											ui.addNotification(null, E('p', '删除失败：' + ((j && j.error) || '语音服务未响应')), 'warning');
+											return;
+										}
+										self.vmOptimisticUntil = Date.now() + 2000;
+										self.lastVmSig = null;
+										self.lastVmIdsSig = null;
 										self.updateLiveUi(j);
 										toastInfo('已删除该条语音留言');
+									}).catch(function(err) {
+										self.vmOptimisticUntil = 0;
+										if (prevVoice) {
+											self.lastVmSig = null;
+											self.lastVmIdsSig = null;
+											self.updateLiveUi(prevVoice);
+										}
+										ui.addNotification(null, E('p', '删除请求异常：' + (err && err.message ? err.message : err)), 'warning');
+									}).finally(function() {
+										if (btn) btn.disabled = false;
 									});
 								}
 							}, [ '删除' ])
@@ -2305,6 +2348,16 @@ return view.extend({
 					? ('未读 ' + unr + ' / 共 ' + v.voicemails.length + ' 条')
 					: ('共 ' + v.voicemails.length + ' 条留言');
 			}
+			var vmReadAllBtn = document.getElementById('u60-vm-readall-btn');
+			if (vmReadAllBtn) {
+				vmReadAllBtn.disabled = (unr <= 0);
+				vmReadAllBtn.style.opacity = (unr <= 0) ? '0.5' : '';
+			}
+			var vmClearBtn = document.getElementById('u60-vm-clear-btn');
+			if (vmClearBtn) {
+				vmClearBtn.disabled = (v.voicemails.length === 0);
+				vmClearBtn.style.opacity = (v.voicemails.length === 0) ? '0.5' : '';
+			}
 			var vmSig = v.voicemails.map(function(m) { return m.id + ':' + (m.read ? '1' : '0'); }).join('|');
 			var vmIdsSig = v.voicemails.map(function(m) { return m.id; }).join('|');
 			if (vmSig !== this.lastVmSig) {
@@ -2352,9 +2405,15 @@ return view.extend({
 
 	refreshVoice: function() {
 		var self = this;
+		var reqStarted = Date.now();
 		return fs.exec('/usr/bin/u60-ctl', [ 'voice-status' ]).then(function(res) {
 			var v = {};
 			try { v = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (self.vmOptimisticUntil && (Date.now() < self.vmOptimisticUntil || reqStarted < self.vmOptimisticUntil) && self.lastVoice) {
+				v.voicemails = self.lastVoice.voicemails;
+				v.vm_unread = self.lastVoice.vm_unread;
+				v.vm_total = self.lastVoice.vm_total;
+			}
 			self.updateLiveUi(v);
 		});
 	},
@@ -2817,27 +2876,80 @@ return view.extend({
 						'共 ' + ((v.voicemails && v.voicemails.length) || 0) + ' 条留言'
 					]),
 					E('button', {
+						'id': 'u60-vm-readall-btn',
 						'class': 'uv-btn',
+						'disabled': unrInit <= 0 ? '' : null,
+						'style': unrInit <= 0 ? 'opacity:0.5;' : '',
 						'click': function() {
+							if (self.lastVoice && Array.isArray(self.lastVoice.voicemails)) {
+								self.lastVoice.voicemails.forEach(function(it) {
+									if (it) { it.read = true; if ('unread' in it) it.unread = false; }
+								});
+								self.lastVoice.vm_unread = 0;
+								self.vmOptimisticUntil = Date.now() + 3500;
+								self.lastVmSig = null;
+								self.updateLiveUi(self.lastVoice);
+							}
 							return fs.exec('/usr/bin/u60-ctl', [ 'voice-vm-read', 'all' ]).then(function(res) {
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-								self.lastVmSig = '';
-								self.updateLiveUi(j);
+								if (j && j.ok !== false) {
+									self.vmOptimisticUntil = Date.now() + 2000;
+									self.lastVmSig = null;
+									self.updateLiveUi(j);
+								}
 								toastInfo('已将所有留言标为已读');
 							});
 						}
 					}, [ '全部标为已读' ]),
 					E('button', {
+						'id': 'u60-vm-clear-btn',
 						'class': 'uv-btn uv-btn-danger',
-						'click': function() {
+						'disabled': (!v.voicemails || !v.voicemails.length) ? '' : null,
+						'style': (!v.voicemails || !v.voicemails.length) ? 'opacity:0.5;' : '',
+						'click': function(ev) {
+							var btn = ev && ev.currentTarget;
+							if (!self.lastVoice || !Array.isArray(self.lastVoice.voicemails) || self.lastVoice.voicemails.length === 0) {
+								toastInfo('当前没有可清空的语音留言');
+								return Promise.resolve();
+							}
+							if (btn) btn.disabled = true;
+							var vbox = document.getElementById('u60-vc-vm-box');
+							if (vbox) {
+								vbox.querySelectorAll('audio').forEach(function(a) {
+									if (!a.paused) { try { a.pause(); } catch (e) {} }
+								});
+							}
+							var prevVoice = JSON.parse(JSON.stringify(self.lastVoice));
+							self.lastVoice.voicemails = [];
+							self.lastVoice.vm_total = 0;
+							self.lastVoice.vm_unread = 0;
+							self.vmOptimisticUntil = Date.now() + 3500;
+							self.lastVmSig = null;
+							self.lastVmIdsSig = null;
+							self.updateLiveUi(self.lastVoice);
 							return fs.exec('/usr/bin/u60-ctl', [ 'voice-vm-delete', 'all' ]).then(function(res) {
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-								self.lastVmSig = '';
-								self.lastVmIdsSig = '';
+								if (!j || j.ok === false) {
+									self.vmOptimisticUntil = 0;
+									self.lastVmSig = null;
+									self.lastVmIdsSig = null;
+									self.updateLiveUi(prevVoice);
+									ui.addNotification(null, E('p', '清空失败：' + ((j && j.error) || '语音服务未响应')), 'warning');
+									return;
+								}
+								self.vmOptimisticUntil = Date.now() + 2000;
+								self.lastVmSig = null;
+								self.lastVmIdsSig = null;
 								self.updateLiveUi(j);
 								toastInfo('已清空全部语音留言');
+							}).catch(function(err) {
+								self.vmOptimisticUntil = 0;
+								self.lastVmSig = null;
+								self.lastVmIdsSig = null;
+								self.updateLiveUi(prevVoice);
+								ui.addNotification(null, E('p', '清空请求异常：' + (err && err.message ? err.message : err)), 'warning');
 							});
 						}
 					}, [ '清空留言' ])
@@ -2967,10 +3079,15 @@ return view.extend({
 					E('button', {
 						'class': 'uv-btn uv-btn-danger',
 						'click': function() {
+							if (self.lastVoice) {
+								self.lastVoice.history = [];
+								self.lastHistSig = null;
+								self.updateLiveUi(self.lastVoice);
+							}
 							return fs.exec('/usr/bin/u60-ctl', [ 'voice-clear-history' ]).then(function(res) {
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
-								self.lastHistSig = '';
+								self.lastHistSig = null;
 								self.updateLiveUi(j);
 								toastInfo('通话记录已清空');
 							});

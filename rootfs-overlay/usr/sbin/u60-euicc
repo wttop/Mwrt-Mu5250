@@ -49,4 +49,11 @@ export LPAC_HTTP=curl
 export LPAC_HTTP_TRUST_STORE="$ca"
 unset LPAC_CUSTOM_ISD_R_AID LPAC_APDU_DEBUG LPAC_HTTP_DEBUG
 
-flock -w 15 /tmp/u60-euicc.lock "$binary" "$@"
+exec 9>/tmp/u60-euicc.lock
+_lk_i=0
+while ! flock -n 9 2>/dev/null; do
+    _lk_i=$((_lk_i + 1))
+    [ "$_lk_i" -lt 15 ] || exit 1
+    sleep 1
+done
+"$binary" "$@"

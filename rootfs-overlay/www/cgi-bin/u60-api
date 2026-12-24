@@ -169,7 +169,7 @@ if (action == 'login') {
 		remember_register(actual_user, sid, csrf_tok);
 		cookie_age = ` Max-Age=${REMEMBER_MAX_AGE};`;
 	}
-	let cookie = `Set-Cookie: sysauth_u60=${sid}; Path=/;${cookie_age} HttpOnly; SameSite=Strict\r\n`;
+	let cookie = `Set-Cookie: sysauth_u60=${sid}; Path=/;${cookie_age} HttpOnly; SameSite=Lax\r\n`;
 	respond(200, { ok: true, token: sid, username: actual_user, remember }, cookie);
 }
 
@@ -204,7 +204,7 @@ if (action == 'logout') {
 		q.token,
 		cookies.sysauth_u60
 	]);
-	let cookie = `Set-Cookie: sysauth_u60=; Path=/; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict\r\n`;
+	let cookie = `Set-Cookie: sysauth_u60=; Path=/; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax\r\n`;
 	respond(200, { ok: true }, cookie);
 }
 
@@ -238,7 +238,7 @@ if (!authed) {
 		if (restored?.sid) {
 			authed = true;
 			authed_sid = restored.sid;
-			extra_auth_hdr = `Set-Cookie: sysauth_u60=${restored.sid}; Path=/; Max-Age=${REMEMBER_MAX_AGE}; HttpOnly; SameSite=Strict\r\n` +
+			extra_auth_hdr = `Set-Cookie: sysauth_u60=${restored.sid}; Path=/; Max-Age=${REMEMBER_MAX_AGE}; HttpOnly; SameSite=Lax\r\n` +
 			                 `X-U60-Refresh-Token: ${restored.sid}\r\n`;
 			break;
 		}

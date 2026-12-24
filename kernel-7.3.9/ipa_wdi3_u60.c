@@ -209,10 +209,13 @@ struct u60_wdi3_vdev_entry {
 
 struct u60_wdi3_peer_entry {
 	u8 mac[ETH_ALEN];
+	u8 mld_mac[ETH_ALEN];
 	u8 vdev_id;
+	s8 link_id;
 	u16 peer_id;
 	u16 ast_hash;
 	unsigned long last_active_jiffies;
+	bool has_mld_mac;
 	bool is_sta;
 	bool valid;
 };
@@ -4547,7 +4550,8 @@ void ipa_u60_wdi3_unregister_vdev(u8 vdev_id)
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_unregister_vdev);
 
 static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
-				      const u8 *sta_mac, bool add, bool is_sta)
+				      const u8 *sta_mac, const u8 *mld_mac,
+				      s8 link_id, bool add, bool is_sta)
 {
 	unsigned long flags;
 	int i, free_idx = -1;
@@ -4587,7 +4591,15 @@ static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
 	}
 	if (add && free_idx >= 0) {
 		ether_addr_copy(g_wdi3.peers[free_idx].mac, sta_mac);
+		if (mld_mac && is_valid_ether_addr(mld_mac)) {
+			ether_addr_copy(g_wdi3.peers[free_idx].mld_mac, mld_mac);
+			g_wdi3.peers[free_idx].has_mld_mac = true;
+		} else {
+			eth_zero_addr(g_wdi3.peers[free_idx].mld_mac);
+			g_wdi3.peers[free_idx].has_mld_mac = false;
+		}
 		g_wdi3.peers[free_idx].vdev_id = vdev_id;
+		g_wdi3.peers[free_idx].link_id = link_id;
 		g_wdi3.peers[free_idx].peer_id = peer_id;
 		g_wdi3.peers[free_idx].ast_hash = ast_hash;
 		g_wdi3.peers[free_idx].last_active_jiffies = jiffies;
@@ -4601,21 +4613,27 @@ static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
 void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
 			    const u8 *sta_mac, bool add)
 {
-	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, sta_mac, add, false);
+	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, sta_mac, NULL,
+				  -1, add, false);
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_sync_peer);
 
 void ipa_u60_wdi3_sync_sta_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
-				const u8 *bssid, bool add)
+				const u8 *bssid, const u8 *mld_mac,
+				s8 link_id, bool add)
 {
-	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, bssid, add, true);
+	u60_wdi3_sync_peer_common(vdev_id, peer_id, ast_hash, bssid, mld_mac,
+				  link_id, add, true);
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_sync_sta_peer);
 
 static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 						      u16 proto,
 						      u8 *out_vdev_id,
-						      bool *out_src_peer_auth)
+						      bool *out_src_peer_auth,
+						      int *out_link_id,
+						      u8 *out_mld_sa,
+						      bool *out_has_mld_sa)
 {
 	struct net_device *ap_fallback = NULL;
 	struct net_device *sta_assoc_ndev = NULL;
@@ -4624,9 +4642,11 @@ static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 
 	*out_vdev_id = 0;
 	*out_src_peer_auth = false;
+	*out_link_id = -1;
+	*out_has_mld_sa = false;
 
 	/* 1. Exact peer source MAC -> vdev_id match (check local AP clients first,
-	 *    then WISP STA upstream AP BSSID).
+	 *    then WISP STA upstream AP BSSID / MLD MAC).
 	 */
 	for (pass = 0; pass < 2; pass++) {
 		bool want_sta = (pass == 1);
@@ -4652,33 +4672,45 @@ static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 						   jiffies);
 					*out_vdev_id = vid;
 					*out_src_peer_auth = !want_sta;
+					*out_link_id = g_wdi3.peers[i].link_id;
+					if (want_sta && g_wdi3.peers[i].has_mld_mac) {
+						ether_addr_copy(out_mld_sa,
+								g_wdi3.peers[i].mld_mac);
+						*out_has_mld_sa = true;
+					}
 					return ndev;
 				}
 			}
 		}
 	}
 
-	/* 2. Pre-authorized 802.1X EAPOL from a newly associating AP client
-	 *    (WISP STA upstream BSSID is already registered at ASSOC in Step 1).
+	/* 2. Pre-authorized 802.1X EAPOL: check exact destination MAC on UP AP
+	 *    vdevs first, then UP STA vdevs (handles early EAPOL 1/4 arriving
+	 *    before mac80211 workqueue completes STA peer sync), before falling
+	 *    back to the first UP AP vdev for PAE group-addressed client frames.
 	 */
 	if (unlikely(proto == ETH_P_PAE || proto == ETH_P_PREAUTH)) {
-		for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
-			struct net_device *ndev;
+		for (pass = 0; pass < 2; pass++) {
+			bool want_sta = (pass == 1);
 
-			if (!READ_ONCE(g_wdi3.vdevs[j].valid) ||
-			    g_wdi3.vdevs[j].is_sta)
-				continue;
-			ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
-			if (!ndev || !(ndev->flags & IFF_UP))
-				continue;
-			if (ether_addr_equal(g_wdi3.vdevs[j].mac, eth->h_dest) ||
-			    ether_addr_equal(ndev->dev_addr, eth->h_dest)) {
-				*out_vdev_id = g_wdi3.vdevs[j].vdev_id;
-				return ndev;
-			}
-			if (!ap_fallback) {
-				ap_fallback = ndev;
-				ap_fallback_vid = g_wdi3.vdevs[j].vdev_id;
+			for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
+				struct net_device *ndev;
+
+				if (!READ_ONCE(g_wdi3.vdevs[j].valid) ||
+				    g_wdi3.vdevs[j].is_sta != want_sta)
+					continue;
+				ndev = READ_ONCE(g_wdi3.vdevs[j].ndev);
+				if (!ndev || !(ndev->flags & IFF_UP))
+					continue;
+				if (ether_addr_equal(g_wdi3.vdevs[j].mac, eth->h_dest) ||
+				    ether_addr_equal(ndev->dev_addr, eth->h_dest)) {
+					*out_vdev_id = g_wdi3.vdevs[j].vdev_id;
+					return ndev;
+				}
+				if (!want_sta && !ap_fallback) {
+					ap_fallback = ndev;
+					ap_fallback_vid = g_wdi3.vdevs[j].vdev_id;
+				}
 			}
 		}
 		if (ap_fallback) {
@@ -4790,10 +4822,13 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 {
 	const struct ethhdr *eth = data2;
 	struct ethhdr synth_eth;
+	u8 mld_sa[ETH_ALEN];
+	bool has_mld_sa = false;
 	bool l3_stripped = false;
 	bool src_peer_auth = false;
 	struct net_device *ndev;
 	struct sk_buff *skb;
+	int rx_link_id = -1;
 	u8 vdev_id = 0;
 	u16 proto;
 
@@ -4841,7 +4876,8 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	atomic_set(&g_wdi3.last_pkt_len, (int)(l3_stripped ? (length + ETH_HLEN) : length));
 
 	rcu_read_lock();
-	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &src_peer_auth);
+	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &src_peer_auth,
+					   &rx_link_id, mld_sa, &has_mld_sa);
 	if (unlikely(!ndev)) {
 		rcu_read_unlock();
 		atomic64_inc(&g_wdi3.exc_rx_drops);
@@ -4869,13 +4905,20 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	 *    NL80211_ATTR_CONTROL_PORT_OVER_NL80211, falling back to netif_receive_skb().
 	 */
 	if (unlikely(proto == ETH_P_PAE || proto == ETH_P_PREAUTH)) {
+		struct wireless_dev *wdev = ndev->ieee80211_ptr;
+		int cp_link_id = -1;
+
 		skb->protocol = eth_type_trans(skb, ndev);
 		skb->ip_summed = CHECKSUM_NONE;
 		if (!ether_addr_equal(eth_hdr(skb)->h_dest, ndev->dev_addr))
 			ether_addr_copy(eth_hdr(skb)->h_dest, ndev->dev_addr);
-		if (ndev->ieee80211_ptr &&
-		    READ_ONCE(ndev->ieee80211_ptr->conn_owner_nlportid) &&
-		    cfg80211_rx_control_port(ndev, skb, !src_peer_auth, -1)) {
+		if (has_mld_sa && !ether_addr_equal(eth_hdr(skb)->h_source, mld_sa))
+			ether_addr_copy(eth_hdr(skb)->h_source, mld_sa);
+		if (wdev && wdev->valid_links && rx_link_id >= 0 &&
+		    (wdev->valid_links & BIT(rx_link_id)))
+			cp_link_id = rx_link_id;
+		if (wdev && READ_ONCE(wdev->conn_owner_nlportid) &&
+		    cfg80211_rx_control_port(ndev, skb, !src_peer_auth, cp_link_id)) {
 			dev_kfree_skb_any(skb);
 			rcu_read_unlock();
 			return true;

@@ -115,16 +115,16 @@ restore_all() {
 
 	if [ "${NR_LOCKED:-0}" = "1" ] && [ "${NR_ARFCN:-0}" -gt 0 ]; then
 		$QMI_DIAG lock-nr "$NR_PCI" "$NR_ARFCN" "${NR_SCS:-30}" "${NR_BAND:-0}" >/dev/null 2>&1 || :
-		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' >/dev/null 2>&1 || :
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ) >/dev/null 2>&1 || :
 		sleep 1
-		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 || :
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ) >/dev/null 2>&1 || :
 		sleep 2
 		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart 9>&- >/dev/null 2>&1 || :
 	elif [ "${LTE_LOCKED:-0}" = "1" ] && [ "${LTE_EARFCN:-0}" -gt 0 ]; then
 		$QMI_DIAG lock-lte "$LTE_PCI" "$LTE_EARFCN" >/dev/null 2>&1 || :
-		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' >/dev/null 2>&1 || :
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' ) >/dev/null 2>&1 || :
 		sleep 1
-		flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 || :
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 3 ] || exit 1; sleep 1; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' ) >/dev/null 2>&1 || :
 		sleep 2
 		[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart 9>&- >/dev/null 2>&1 || :
 	fi

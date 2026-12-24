@@ -1,0 +1,165 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Full util-linux compatible flock implementation in ucode (supports -w/--wait/--timeout on BusyBox systems)
+
+import * as fs from 'fs';
+
+function sq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function mono_ms() {
+	let c = clock(true);
+	return (c[0] * 1000) + int(c[1] / 1000000);
+}
+
+let shared = false;
+let unlock = false;
+let nonblock = false;
+let wait_ms = -1;
+let conflict_rc = 1;
+let cmd_c = null;
+let pos = [];
+
+let n = length(ARGV);
+let i = 0;
+while (i < n) {
+	let a = ARGV[i];
+	if (a == '--') {
+		i++;
+		while (i < n) push(pos, ARGV[i++]);
+		break;
+	}
+	if (length(pos) == 0 && substr(a, 0, 1) == '-' && length(a) > 1) {
+		if (a == '-s' || a == '--shared') { shared = true; i++; continue; }
+		if (a == '-x' || a == '-e' || a == '--exclusive') { shared = false; i++; continue; }
+		if (a == '-u' || a == '--unlock') { unlock = true; i++; continue; }
+		if (a == '-n' || a == '--nb' || a == '--nonblock') { nonblock = true; i++; continue; }
+		if (a == '-o' || a == '--close') { i++; continue; }
+		if (a == '-w' || a == '--wait' || a == '--timeout') {
+			if (i + 1 >= n) exit(64);
+			let w = +(ARGV[++i]);
+			if (w != w || w < 0) exit(64);
+			wait_ms = int(w * 1000 + 0.5);
+			if (wait_ms == 0) nonblock = true;
+			i++;
+			continue;
+		}
+		if (substr(a, 0, 7) == '--wait=' || substr(a, 0, 10) == '--timeout=') {
+			let eq = index(a, '=');
+			let w = +(substr(a, eq + 1));
+			if (w != w || w < 0) exit(64);
+			wait_ms = int(w * 1000 + 0.5);
+			if (wait_ms == 0) nonblock = true;
+			i++;
+			continue;
+		}
+		if (a == '-E' || a == '--conflict-exit-code') {
+			if (i + 1 >= n) exit(64);
+			conflict_rc = int(ARGV[++i], 10);
+			i++;
+			continue;
+		}
+		if (a == '-h' || a == '--help') {
+			print('Usage: flock [-sxun] [-w SEC] [-E CODE] FD | { FILE [-c CMD | PROG ARGS...] }\n');
+			exit(0);
+		}
+		let j = 1, m = length(a), ok_short = true;
+		while (j < m) {
+			let ch = substr(a, j, 1);
+			if (ch == 's') shared = true;
+			else if (ch == 'x' || ch == 'e') shared = false;
+			else if (ch == 'u') unlock = true;
+			else if (ch == 'n') nonblock = true;
+			else if (ch == 'o') {}
+			else if (ch == 'w') {
+				let rest = substr(a, j + 1);
+				if (length(rest) == 0) {
+					if (i + 1 >= n) exit(64);
+					rest = ARGV[++i];
+				}
+				let w = +rest;
+				if (w != w || w < 0) exit(64);
+				wait_ms = int(w * 1000 + 0.5);
+				if (wait_ms == 0) nonblock = true;
+				break;
+			} else {
+				ok_short = false;
+				break;
+			}
+			j++;
+		}
+		if (!ok_short) exit(64);
+		i++;
+		continue;
+	}
+	if (length(pos) == 1 && (a == '-c' || a == '--command')) {
+		if (i + 1 >= n) exit(64);
+		cmd_c = ARGV[++i];
+		i++;
+		break;
+	}
+	push(pos, a);
+	i++;
+	if (length(pos) >= 2) {
+		while (i < n) push(pos, ARGV[i++]);
+		break;
+	}
+}
+
+if (length(pos) == 0)
+	exit(64);
+
+function do_lock(f) {
+	if (!f) exit(1);
+	if (unlock)
+		return !!f.lock('u');
+	if (nonblock)
+		return !!f.lock(shared ? 'sn' : 'xn');
+	if (wait_ms > 0) {
+		let op = shared ? 'sn' : 'xn';
+		let t0 = mono_ms();
+		while (true) {
+			if (f.lock(op))
+				return true;
+			if ((mono_ms() - t0) >= wait_ms)
+				return false;
+			sleep(50);
+		}
+	}
+	return !!f.lock(shared ? 's' : 'x');
+}
+
+if (length(pos) == 1 && cmd_c == null) {
+	if (!match(pos[0], /^[0-9]+$/))
+		exit(64);
+	let fd = int(pos[0], 10);
+	let f = fs.fdopen(fd, 'r+') || fs.fdopen(fd, 'w') || fs.fdopen(fd, 'r');
+	if (!f) exit(1);
+	if (!do_lock(f))
+		exit(conflict_rc);
+	exit(0);
+}
+
+let target = pos[0];
+let f = fs.open(target, 'a+') || fs.open(target, 'w') || fs.open(target, 'r');
+if (!f) exit(1);
+if (!do_lock(f))
+	exit(conflict_rc);
+
+let sh_cmd = '';
+if (cmd_c != null) {
+	sh_cmd = cmd_c;
+} else {
+	let parts = [];
+	for (let k = 1; k < length(pos); k++)
+		push(parts, sq(pos[k]));
+	sh_cmd = join(' ', parts);
+}
+
+let rc = system(sh_cmd);
+f.close();
+if (rc < 0) exit(127);
+if ((rc & 0x7f) != 0)
+	exit(128 + (rc & 0x7f));
+exit((rc >> 8) & 0xff);

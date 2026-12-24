@@ -3180,7 +3180,7 @@ function build_full_state(ui_active) {
 	let mono_s = int(t_ms / 1000);
 	let now_s = time();
 
-	// WAN interface stats & live bps (software RMNET + IPAv5.5 WDI3 hardware offload bytes)
+	// WAN interface stats & live bps (software RMNET + IPAv6.0 WDI3 hardware offload bytes)
 	let env5g = read_live_5g_env();
 	let wan_if = (env5g.iface == 'rmnet_eth0') ? 'rmnet_eth0' : 'rmnet_data0';
 	let ipa_st = poll_ipa_accel_state(wan_if, ui_active, mono_s);
@@ -3999,6 +3999,11 @@ if (ARGV[0] == '--once') {
 if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
 if (fs.access('/sys/power/autosleep')) fs.writefile('/sys/power/autosleep', 'off\n');
 g_autosleep_mode = 'awake';
+// Zero-floor chip-wide deep sleep (aosd/cxsd/ddr) enabled with RPMHPD_CX_AO + RPMHPD_MX_AO wake votes.
+if (fs.access('/sys/kernel/u60_failsafe/sleep_floor')) {
+	let sf_ovr = trim(read_first('/tmp/u60-sleep-floor-override', ''));
+	fs.writefile('/sys/kernel/u60_failsafe/sleep_floor', (sf_ovr != '' ? sf_ovr : '0') + '\n');
+}
 manage_usb_typec_and_lan();
 // Publish immediate initial /tmp/u60-state.json (<1s) with real UCI Wi-Fi SSID & battery before QMI/AT calls
 build_full_state(true);
@@ -4191,6 +4196,17 @@ while (true) {
 				if (!wl_clear || has_fast_wake(time())) break;
 				if (fs.access('/sys/kernel/u60_failsafe/confirm'))
 					fs.writefile('/sys/kernel/u60_failsafe/confirm', '240\n');
+				if (fs.access('/sys/kernel/u60_failsafe/sleep_floor')) {
+					let want_sf = trim(read_first('/tmp/u60-sleep-floor-override', ''));
+					if (want_sf == '') want_sf = '0';
+					let cur_sf = split(trim(read_first('/sys/kernel/u60_failsafe/sleep_floor', '')), /\s+/)[0] || '';
+					if (cur_sf != want_sf)
+						fs.writefile('/sys/kernel/u60_failsafe/sleep_floor', want_sf + '\n');
+				}
+				if (fs.access('/sys/class/rtc/rtc0/wakealarm')) {
+					fs.writefile('/sys/class/rtc/rtc0/wakealarm', '0\n');
+					fs.writefile('/sys/class/rtc/rtc0/wakealarm', '+1800\n');
+				}
 				let pre_up_s = int(split(read_first('/proc/uptime', '0'), /\s+/)[0] || 0);
 				let pre_rtc_s = read_rtc_s();
 				let sf = fs.open('/sys/power/state', 'w');
@@ -4206,10 +4222,30 @@ while (true) {
 				let slept_s = post_up_s - pre_up_s;
 				if (pre_rtc_s > 0 && post_rtc_s >= pre_rtc_s && (post_rtc_s - pre_rtc_s) > slept_s)
 					slept_s = post_rtc_s - pre_rtc_s;
-				for (let k = 0; k < 2 && !has_fast_wake(time()); k++)
-					sleep(100);
-				if (has_fast_wake(time()) || has_any_active_wakelock())
+				// U60_HUMAN_WAKE: power key / reset key / OTG IRQ woke us -> stay awake, never re-freeze
+				// u60-screen-ui before it has processed the key (kernel pwrkey holds no wakeup source).
+				let wirq = trim(fs.readfile('/sys/power/pm_wakeup_irq') || '');
+				if (match(wirq, /^\d+$/)) {
+					let wact = trim(fs.readfile(`/sys/kernel/irq/${wirq}/actions`) || '');
+					if (match(wact, /pwrkey|resin|rst-key|sy6998/)) {
+						if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
+						g_idle_ready_since = 0;
+						g_want_s2idle_now = false;
+						break;
+					}
+				}
+				if (has_fast_wake(time()) || has_any_active_wakelock()) {
+					if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
+					g_idle_ready_since = 0;
+					g_want_s2idle_now = false;
 					break;
+				}
+				for (let k = 0; k < 4 && !has_fast_wake(time()) && !has_any_active_wakelock(); k++)
+					sleep(100);
+				if (has_fast_wake(time()) || has_any_active_wakelock()) {
+					g_idle_ready_since = 0;
+					break;
+				}
 				if (slept_s < 3) {
 					short_bounces++;
 					if (short_bounces >= 2)

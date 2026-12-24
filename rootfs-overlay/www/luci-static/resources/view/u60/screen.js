@@ -699,7 +699,7 @@ return view.extend({
 			var cards = [
 				{ col: '#7c3aed', t: '语音留言 · 10086', s1: '新语音留言 · 时长 26 秒', s2: '未读留言 · 请前往网页后台收听', r: '3分钟前' },
 				{ col: d.bad,     t: '未接来电 · 021-50808888', s1: '5G VoNR 呼入未接听', s2: '点击查看记录 · 左滑可清除通知', r: '18分钟前' },
-				{ col: d.accent,  t: '系统状态', s1: 'IPAv5.5 + WDI3 硬件直通已就绪', s2: 'mwrt.me · 192.168.0.1', r: '刚刚' }
+				{ col: d.accent,  t: '系统状态', s1: 'IPAv6.0 + WDI3 硬件直通已就绪', s2: 'mwrt.me · 192.168.0.1', r: '刚刚' }
 			];
 			cards.forEach(function(it, ci) {
 				var ry = 184 + ci * 82;

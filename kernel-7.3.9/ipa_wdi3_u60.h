@@ -106,7 +106,8 @@ void ipa_u60_wdi3_unregister_vdev(u8 vdev_id);
 void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
 			    const u8 *sta_mac, bool add);
 void ipa_u60_wdi3_sync_sta_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
-				const u8 *bssid, bool add);
+				const u8 *bssid, const u8 *mld_mac,
+				s8 link_id, bool add);
 unsigned long ipa_u60_wdi3_get_peer_last_active(const u8 *sta_mac);
 bool ipa_u60_wdi3_pipes_active(void);
 bool ipa_u60_wdi3_ep1_owned(void);
@@ -159,7 +160,8 @@ static inline void ipa_u60_wdi3_unregister_vdev(u8 vdev_id) {}
 static inline void ipa_u60_wdi3_sync_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
 					  const u8 *sta_mac, bool add) {}
 static inline void ipa_u60_wdi3_sync_sta_peer(u8 vdev_id, u16 peer_id, u16 ast_hash,
-					      const u8 *bssid, bool add) {}
+					      const u8 *bssid, const u8 *mld_mac,
+					      s8 link_id, bool add) {}
 static inline unsigned long ipa_u60_wdi3_get_peer_last_active(const u8 *sta_mac)
 {
 	return 0;

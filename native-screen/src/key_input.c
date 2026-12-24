@@ -91,6 +91,8 @@ int key_input_poll(key_input_t *k, uint32_t now_ms)
         uint32_t ev_ms = (uint32_t)(ev.sec * 1000UL + ev.usec / 1000UL);
         static uint32_t press_ev_ms;
         if (ev.value == 1) {                 /* press */
+            if (!k->pressed)
+                result = KEY_EV_PRESS;
             k->pressed = 1;
             k->press_ms = now_ms;
             press_ev_ms = ev_ms;

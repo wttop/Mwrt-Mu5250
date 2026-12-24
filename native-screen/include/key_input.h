@@ -21,6 +21,7 @@ typedef struct {
 #define KEY_EV_NONE  0
 #define KEY_EV_SHORT 1   /* released before the long-press threshold */
 #define KEY_EV_LONG  2   /* held past the long-press threshold (emitted once) */
+#define KEY_EV_PRESS 3   /* key went down (lets a blanked screen wake on press, not release) */
 
 #define KEY_LONG_MS 1200
 

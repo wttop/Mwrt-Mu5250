@@ -25,7 +25,7 @@ tune_ini_file() {
 	_ipa_cfg="$(resolve_gipaconfig)"
 	# Single-pass POSIX awk update (preserves inode/mode via cat redirect, works with any BusyBox awk):
 	# - Unlock 6 GHz 320 MHz EHT (oem_6g_support_disable=0, BandCapability=7)
-	# - Enable Qualcomm WCN7851 WDI3 <-> IPAv5.5 HW offload (gIPAConfig=0x6d, matching Stock qcacld32.sh
+	# - Enable Qualcomm WCN7851 WDI3 <-> IPAv6.0 HW offload (gIPAConfig=0x6d, matching Stock qcacld32.sh
 	#   check_ipa_dynamic_ini AP-mode setting without 0x400 two_tx_pipes alt-ring rx_desc starvation)
 	#   when u60-ipacm is active, preserving Stock B31 hardware RX FST + FISA aggregation + SU-Beamformer,
 	#   or automatically fall back to gIPAConfig=0 + dp_rx_fisa_enable=0 when running pure software forwarding
@@ -315,13 +315,13 @@ tune_runtime() {
 	done
 
 	# 3. Pin WCN7851 PCIe MSI interrupts (shared gic_msm_pci_msi parent SPI: pci0_wlan_* + mhi)
-	#    to CPU0 (mask 1), keeping all Wi-Fi 7 PCIe MSIs cleanly isolated from CPU2 (5G IPAv5.5 GSI)
+	#    to CPU0 (mask 1), keeping all Wi-Fi 7 PCIe MSIs cleanly isolated from CPU2 (5G IPAv6.0 GSI)
 	#    and CPU1 (USB3 DWC3). Writing mask 4 to mhi previously clobbered the shared parent MSI
 	#    controller affinity and forced all WCN7851 interrupts onto CPU2!
 	for irq in $(awk -F: '/gic_msm_pci_msi|ath12k_pci|ath12k_wifi7_pci|DW-PCI-MSI/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
 		echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 	done
-	# Pin IPAv5.5 GSI 5G WAN DMA (IRQ gsi) + IPA control IRQ onto CPU2 (mask 4),
+	# Pin IPAv6.0 GSI 5G WAN DMA (IRQ gsi) + IPA control IRQ onto CPU2 (mask 4),
 	# completely isolating 5G WAN DMA from CPU0 (WCN7851 Wi-Fi 7 MSIs) and CPU1 (USB3 DWC3)
 	for irq in $(awk -F: '/[[:space:]](gsi|ipa)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
 		echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
@@ -358,10 +358,10 @@ tune_runtime() {
 		echo 2 > /sys/class/net/rmnet_data0/napi_defer_hard_irqs 2>/dev/null || :
 		echo 20000 > /sys/class/net/rmnet_data0/gro_flush_timeout 2>/dev/null || :
 	fi
-	# Activate IPAv5.5 hardware checksum, GSO, RSC/RSB rx-gro-hw, and Linux 5.15 QUIC UDP GRO forwarding
+	# Activate IPAv6.0 hardware checksum, GSO, RSC/RSB rx-gro-hw, and Linux 5.15 QUIC UDP GRO forwarding
 	[ -x /usr/sbin/u60-ipa-ctl ] && /usr/sbin/u60-ipa-ctl offload >/dev/null 2>&1 || :
 	# On Linux 7.3.9 mainline, dynamically bind all active bridge/WAN ports (wlan0, wlan2, usb0, rmnet_data0)
-	# into nftables flowtable inet fw4 ft with IPAv5.5-safe ct packets >= 16 direct raw-IP offload
+	# into nftables flowtable inet fw4 ft with IPAv6.0-safe ct packets >= 16 direct raw-IP offload
 	if [ "$IS_MAINLINE" = "1" ] && [ -x /usr/sbin/u60-ipa-accel ]; then
 		/usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 	fi
@@ -404,7 +404,7 @@ tune_runtime() {
 			# Mainline 7.3.9 L1-cache-hot zero-double-RPS pipeline:
 			# - CPU0: dedicated to ath12k WCN7850 PCIe DP MSIs & NAPI
 			# - CPU1: DWC3/xHCI IRQ + 50% wlan0/wlan2 uplink RPS
-			# - CPU2: IPAv5.5 GSI NAPI + inline L1-hot QMAPv5 deagg & 30KB GRO (rmnet_ipa0 rps_cpus=0)
+			# - CPU2: IPAv6.0 GSI NAPI + inline L1-hot QMAPv5 deagg & 30KB GRO (rmnet_ipa0 rps_cpus=0)
 			# - CPU3: 50% rmnet_data0 GRO-superpacket flowtable + 50% wlan0/wlan2 uplink RPS
 			rps_mask="a"
 			case "$dev" in

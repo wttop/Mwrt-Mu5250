@@ -4,7 +4,7 @@
  *
  * Subcommands:
  *   u60-ipa-ctl query [ifname]          - Read-only query of EPID, IPA pipe pairs, MRU, SG, features
- *   u60-ipa-ctl offload                 - Apply IPAv5.5 / Linux 5.15 GRO/GSO/checksum offloads
+ *   u60-ipa-ctl offload                 - Apply IPAv6.0 / Linux 5.15 GRO/GSO/checksum offloads
  *   u60-ipa-ctl country <ifname> <CC>   - Push self-managed WCN7851 regulatory country code via SIOCDEVPRIVATE+1
  *   u60-ipa-ctl cleanup                 - Release stale kernel ipaNatTable / ipaIpv6CTTable & user hdrs across ipacm restarts
  *   u60-ipa-ctl sync-wlan               - Replay cached kernel WLAN_AP_CONNECT / WLAN_CLIENT_CONNECT_EX msgs to ipacm
@@ -41,7 +41,7 @@
 /* 0x01 (DEAGG) | 0x10 (COALESCE) | 0x20 (IN_CKSUMV5) | 0x40 (EG_CKSUMV5)
  * Matches Stock B31 /etc/data/netmgr_config.xml (<listitem name="sdxpinn">):
  * dataformat_agg_ul_pkt=0, dataformat_agg_ul_size=0 (no software 0x80000000 UL_AGG timer;
- * uplink aggregation is handled directly by kernel GSO + IPAv5.5 egress HW aggr_en=1). */
+ * uplink aggregation is handled directly by kernel GSO + IPAv6.0 egress HW aggr_en=1). */
 #define RMNET_SDXPINN_VND_FLAGS             0x00000071U
 /* Mainline drivers/net/ethernet/qualcomm/rmnet flags (include/uapi/linux/if_link.h):
  * 0x01 (INGRESS_DEAGGREGATION) | 0x10 (INGRESS_MAP_CKSUMV5) | 0x20 (EGRESS_MAP_CKSUMV5) */
@@ -504,8 +504,8 @@ static int cmd_offload(int fd)
     /*
      * Aligns with Qualcomm SDX75 (<listitem name="sdxpinn">) Stock B31 offload pipeline:
      *   - Sync rmnet_data0 QMAPv5 flags (0x00000071, no extra software UL_AGG delay)
-     *   - Enable IPAv5.5 MAPv5 hardware RX/TX checksums + scatter-gather so Linux unlocks GSO
-     *   - Enable IPAv5.5 hardware RSC/RSB TCP+UDP coalescing (rx-gro-hw) + software GRO
+     *   - Enable IPAv6.0 MAPv5 hardware RX/TX checksums + scatter-gather so Linux unlocks GSO
+     *   - Enable IPAv6.0 hardware RSC/RSB TCP+UDP coalescing (rx-gro-hw) + software GRO
      *   - Keep hardware TSO/USO disabled on rmnet AND wlan* (matches Stock B31 TSOEnable=0;
      *     prevents WCN7851 qdf_nbuf TSO mac_header / HW checksum corruption on forwarded frames)
      *   - Keep rx-udp-gro-forwarding / rx-gro-list disabled so Linux 5.15 udp_gro_receive() never
@@ -588,7 +588,7 @@ static int cmd_init(int fd, const char *ifname, uint32_t mux_id, const char *vch
     /*
      * 1. CRITICAL ORDERING (owrt/src/dataipa/.../rmnet_ipa.c:2841):
      *    Enable NETIF_F_GRO_HW on rmnet_ipa0 BEFORE RMNET_IOCTL_SET_INGRESS_DATA_FORMAT_V2
-     *    so IPAv5.5 sets up the hardware IPA_CLIENT_APPS_WAN_COAL_CONS coalescing pipe!
+     *    so IPAv6.0 sets up the hardware IPA_CLIENT_APPS_WAN_COAL_CONS coalescing pipe!
      */
     (void)cmd_offload(fd);
 
@@ -939,7 +939,7 @@ static int cmd_hwstats(const char *upstream_if)
     uint64_t hw_rx = 0, hw_tx = 0, hw_rx_pkts = 0, hw_tx_pkts = 0;
     int stats_ok = 0;
 
-    /* Primary zero-wake, zero-dmesg hardware byte & packet counters straight from IPAv5.5 SRAM */
+    /* Primary zero-wake, zero-dmesg hardware byte & packet counters straight from IPAv6.0 SRAM */
     const char *dbg_path = getenv("U60_IPA_TETHER_STATS_PATH");
     if (!dbg_path || !*dbg_path)
         dbg_path = "/sys/kernel/debug/ipa/hw_stats/tethering";

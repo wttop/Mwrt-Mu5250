@@ -552,7 +552,7 @@ function check_authentication(method) {
 		if (sess) {
 			if (m?.[1] == 'cookie' && !http.eoh) {
 				let cookie_secure = (http.getenv('HTTPS') == 'on') ? '; secure' : '';
-				http.header('Set-Cookie', `${m[2]}=${restored.sid}; path=${build_url()}; Max-Age=${REMEMBER_MAX_AGE}; SameSite=strict; HttpOnly${cookie_secure}`);
+				http.header('Set-Cookie', `${m[2]}=${restored.sid}; path=${build_url()}; Max-Age=${REMEMBER_MAX_AGE}; SameSite=Lax; HttpOnly${cookie_secure}`);
 			}
 			return sess;
 		}
@@ -991,7 +991,7 @@ dispatch = function(_http, path) {
 					cookie_age = `; Max-Age=${REMEMBER_MAX_AGE}`;
 				}
 
-				http.header('Set-Cookie', `${cookie_name}=${session.sid}; path=${build_url()}${cookie_age}; SameSite=strict; HttpOnly${cookie_secure}`);
+				http.header('Set-Cookie', `${cookie_name}=${session.sid}; path=${build_url()}${cookie_age}; SameSite=Lax; HttpOnly${cookie_secure}`);
 				http.redirect(build_url(...resolved.ctx.request_path));
 
 				return;
