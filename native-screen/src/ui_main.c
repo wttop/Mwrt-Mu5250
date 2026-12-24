@@ -3663,7 +3663,7 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     gfx_chevron_right(g, 293.0f, 93.0f, 3.4f, RGB(92, 168, 255), 235);
 
     gfx_text_vcenter(g, FONT_UI, 16, 22, 125, "http://mwrt.me", th->txt_main, 255, ALIGN_LEFT);
-    snprintf(buf, sizeof(buf), "本机管理地址 192.168.0.1 · 内核 %s",
+    snprintf(buf, sizeof(buf), "本机管理地址 %s · 内核 %s", s->lan_ipv4,
              s->kernel[0] ? s->kernel : "7.3.9-u60pro");
     utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 11, 274);
     gfx_text_vcenter(g, FONT_UI, 11, 22, 153, buf, th->txt_muted, 235, ALIGN_LEFT);
@@ -5281,7 +5281,9 @@ static int draw_sub_ipcheck(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
     gfx_glass_card(g, 10, y, 300, 144, 16, 0);
     gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "本机网关与蜂窝接口", RGB(96, 165, 250), 255, ALIGN_LEFT);
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 48, "管理域名", th->txt_muted, 235, ALIGN_LEFT);
-    gfx_text_vcenter(g, FONT_NUM, 14, 296, y + 48, "mwrt.me (192.168.0.1)", th->txt_main, 255, ALIGN_RIGHT);
+    snprintf(buf, sizeof(buf), "mwrt.me (%s)", s->lan_ipv4);
+    int lan_px = gfx_text_width(FONT_NUM, 14, buf) > 212 ? 12 : 14;
+    gfx_text_vcenter(g, FONT_NUM, lan_px, 296, y + 48, buf, th->txt_main, 255, ALIGN_RIGHT);
     gfx_text_vcenter(g, FONT_UI, 11, 296, y + 68, "局域网 DNS 默认指向本机后台", th->txt_sub, 230, ALIGN_RIGHT);
     gfx_text_vcenter(g, FONT_UI, 11, 22, y + 98, "接口 IPv4", th->txt_muted, 235, ALIGN_LEFT);
     gfx_text_vcenter(g, s->wan_ipv4[0] ? FONT_NUM : FONT_UI, 13, 296, y + 98,

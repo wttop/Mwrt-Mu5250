@@ -168,6 +168,7 @@ typedef struct {
     uint32_t air_pend_until;
     int      air_pend_val;
     uint32_t air_cmd_ms;
+    char lan_ipv4[16];
     int  wan_up;
     char wan_ipv4[24];
     char wan_ipv6[48];

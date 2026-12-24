@@ -7,10 +7,14 @@
 #include "json.h"
 #include "backlight.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -315,6 +319,7 @@ void state_init(u60_state_t *s)
     snprintf(s->net_sel_mode, sizeof(s->net_sel_mode), "auto");
     snprintf(s->apn_mode, sizeof(s->apn_mode), "auto");
     snprintf(s->cfg_pdp, sizeof(s->cfg_pdp), "IPV4V6");
+    snprintf(s->lan_ipv4, sizeof(s->lan_ipv4), "--");
     snprintf(s->wan_ipv4, sizeof(s->wan_ipv4), "--");
     snprintf(s->power_mode, sizeof(s->power_mode), "battery");
     snprintf(s->wifi_country, sizeof(s->wifi_country), "US");
@@ -877,6 +882,24 @@ static int poll_better_speedtest(u60_state_t *s, uint32_t now_ms)
     return changed;
 }
 
+static int poll_lan_ipv4(u60_state_t *s)
+{
+    char addr[INET_ADDRSTRLEN] = "--";
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        struct ifreq req = { .ifr_name = "br-lan" };
+        if (ioctl(fd, SIOCGIFADDR, &req) == 0) {
+            const struct sockaddr_in *ip = (const struct sockaddr_in *)&req.ifr_addr;
+            inet_ntop(AF_INET, &ip->sin_addr, addr, sizeof(addr));
+        }
+        close(fd);
+    }
+    if (!strcmp(s->lan_ipv4, addr))
+        return 0;
+    snprintf(s->lan_ipv4, sizeof(s->lan_ipv4), "%s", addr);
+    return 1;
+}
+
 int state_poll(u60_state_t *s, uint32_t now_ms)
 {
     int changed = poll_better_speedtest(s, now_ms);
@@ -1185,6 +1208,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
     if (g_last_poll_ms != 0 && (now_ms - g_last_poll_ms) < 1000)
         return changed;
     g_last_poll_ms = now_ms;
+    changed |= poll_lan_ipv4(s);
 
     static char js[49152];
     if (read_file_buf(STATE_PATH, js, sizeof(js)) > 20) {
