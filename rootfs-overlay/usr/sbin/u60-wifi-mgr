@@ -1083,31 +1083,110 @@ function is_netdev_up(ifn) {
 	return (v != null) && ((v & 1) != 0);
 }
 
-function run_wifi_scan(want_survey) {
-	let temp_bound = ensure_wifi_pci_bound();
-	let scan_raw = '';
-	let survey_raws = [];
-	for (let ifn in ['wlan2', 'wlan0']) {
-		if (!fs.access(`/sys/class/net/${ifn}`) || !is_netdev_up(ifn)) continue;
-		scan_raw = sh(`iw dev ${ifn} scan ap-force`);
-		if (length(scan_raw) <= 40)
-			scan_raw = sh(`iw dev ${ifn} scan`);
-		if (length(scan_raw) > 40) break;
-	}
-	if (want_survey) {
-		for (let ifn in ['wlan0', 'wlan2']) {
-			if (fs.access(`/sys/class/net/${ifn}`) && is_netdev_up(ifn))
-				push(survey_raws, sh(`iw dev ${ifn} survey dump`));
+function get_phy_scan_freqs(want_list) {
+	let phy = get_phy();
+	let info = sh(`iw phy ${phy} info`);
+	let en_map = {}, en_2g = [], en_56g = [], en_5g_fast = [];
+	let re_pf = /^\s*\*\s+(\d+)(\.\d+)?\s+MHz\s+\[\d+\]/;
+	for (let ln in split(info, '\n')) {
+		if (index(ln, ' MHz [') < 0 || index(ln, 'disabled') >= 0) continue;
+		let m = match(ln, re_pf);
+		if (!m) continue;
+		let f = int(m[1]);
+		if (f <= 0 || en_map[f]) continue;
+		en_map[f] = true;
+		if (f < 4000) {
+			push(en_2g, f);
+		} else if (f >= 5000) {
+			// Include all enabled 5 GHz channels (Non-DFS + DFS) + 6 GHz 80MHz-spaced PSC discovery channels
+			if (f < 5925 || ((f - 5975) >= 0 && ((f - 5975) % 80) == 0))
+				push(en_56g, f);
+			if (f >= 5180 && f <= 5885 && index(ln, 'radar') < 0)
+				push(en_5g_fast, f);
 		}
 	}
-	if (length(scan_raw) <= 40 && fs.access('/sys/class/net/wlan0') && !is_netdev_up('wlan0')) {
+	if (type(want_list) == 'array' && length(want_list) > 0) {
+		let f2 = [], f56 = [];
+		for (let wf in want_list) {
+			let f = int(wf);
+			if (!en_map[f]) continue;
+			if (f < 4000) { if (index(f2, f) < 0) push(f2, f); }
+			else if (f >= 5000) { if (index(f56, f) < 0) push(f56, f); }
+		}
+		return { f2, f56, f5_fast: [] };
+	}
+	return { f2: en_2g, f56: en_56g, f5_fast: en_5g_fast };
+}
+
+function run_wifi_scan(want_survey, freq_list, passes) {
+	let temp_bound = ensure_wifi_pci_bound();
+	let scan_raws = [];
+	let survey_raws = [];
+	let pre_survey_raws = [];
+	let n_passes = (passes && passes > 1) ? passes : 1;
+	let bands = get_phy_scan_freqs(freq_list);
+
+	// WCN7850 ath12k Single-Wiphy Dual-MAC selects ONE hardware radio (ar0=2.4G vs ar1=5G/6G)
+	// from req->channels[0]->center_freq! Never mix 2.4G and 5G/6G in a single iw scan invocation,
+	// otherwise ar0 handles 2.4G and silently drops all 5G/6G channels.
+	let band_cmds = [];
+	if (length(bands.f2) > 0)
+		push(band_cmds, ' freq ' + join(' ', bands.f2));
+	if (length(bands.f56) > 0)
+		push(band_cmds, ' freq ' + join(' ', bands.f56));
+	if (!want_survey && length(bands.f5_fast) > 0)
+		push(band_cmds, ' freq ' + join(' ', bands.f5_fast));
+	if (length(band_cmds) == 0)
+		push(band_cmds, '');
+
+	let scan_ifn = '';
+	for (let ifn in ['wlan2', 'wlan0']) {
+		if (fs.access(`/sys/class/net/${ifn}`) && is_netdev_up(ifn)) {
+			scan_ifn = ifn;
+			break;
+		}
+	}
+
+	if (scan_ifn) {
+		if (want_survey) {
+			for (let ifn in ['wlan0', 'wlan2']) {
+				if (fs.access(`/sys/class/net/${ifn}`) && is_netdev_up(ifn))
+					push(pre_survey_raws, sh(`iw dev ${ifn} survey dump`));
+			}
+		}
+		for (let p = 0; p < n_passes; p++) {
+			for (let farg in band_cmds) {
+				let out = sh(`iw dev ${scan_ifn} scan ap-force${farg}`);
+				if (length(out) <= 40)
+					out = sh(`iw dev ${scan_ifn} scan${farg}`);
+				if (length(out) > 40)
+					push(scan_raws, out);
+			}
+			if (want_survey) {
+				for (let ifn in ['wlan0', 'wlan2']) {
+					if (fs.access(`/sys/class/net/${ifn}`) && is_netdev_up(ifn))
+						push(survey_raws, sh(`iw dev ${ifn} survey dump`));
+				}
+			}
+		}
+	}
+
+	if (length(scan_raws) == 0 && fs.access('/sys/class/net/wlan0') && !is_netdev_up('wlan0')) {
 		let had_br = fs.access('/sys/class/net/wlan0/brport');
 		if (had_br) sh_rc('ip link set dev wlan0 nomaster');
 		sh_rc('iw dev wlan0 set type managed; ip link set dev wlan0 up');
 		try {
-			scan_raw = sh('iw dev wlan0 scan');
 			if (want_survey)
-				push(survey_raws, sh('iw dev wlan0 survey dump'));
+				push(pre_survey_raws, sh('iw dev wlan0 survey dump'));
+			for (let p = 0; p < n_passes; p++) {
+				for (let farg in band_cmds) {
+					let out = sh(`iw dev wlan0 scan${farg}`);
+					if (length(out) > 40)
+						push(scan_raws, out);
+				}
+				if (want_survey)
+					push(survey_raws, sh('iw dev wlan0 survey dump'));
+			}
 		} catch (e) {}
 		sh_rc('ip link set dev wlan0 down; iw dev wlan0 set type __ap');
 		if (had_br) sh_rc('ip link set dev wlan0 master br-lan');
@@ -1119,7 +1198,8 @@ function run_wifi_scan(want_survey) {
 		if (!any_on)
 			unbind_wifi_pci();
 	}
-	return { scan_raw, survey_raws };
+	let scan_raw = join('\n', scan_raws);
+	return { scan_raw, scan_raws, survey_raws, pre_survey_raws };
 }
 
 function scan_wifi_networks() {
@@ -1165,22 +1245,34 @@ function scan_wifi_networks() {
 		}
 	};
 
+	let re_sc_bss  = /^BSS\s+([0-9a-fA-F:]{17})/;
+	let re_sc_freq = /^\s*freq:\s+(\d+)/;
+	let re_sc_sig  = /^\s*signal:\s+(-?\d+)/;
+	let re_sc_priv = /^\s*capability:.*Privacy/;
+	let re_sc_ssid = /^\s*SSID:\s*(.*)$/;
+	let re_sc_rsn  = /^\s*RSN:/;
+	let re_sc_wpa  = /^\s*WPA:/;
+	let re_sc_sae  = /Authentication suites:.*SAE/;
+	let re_sc_psk  = /Authentication suites:.*PSK/;
+
 	for (let line in split(scan_out, '\n')) {
 		let m;
-		if ((m = match(line, /^BSS\s+([0-9a-fA-F:]{17})/))) {
+		if (substr(line, 0, 4) == 'BSS ' && (m = match(line, re_sc_bss))) {
 			flush_cur();
 			cur = { bssid: lc(m[1]), ssid: '', freq_mhz: 2412, signal_dbm: -90, privacy: false, has_rsn: false, has_wpa: false, has_sae: false, has_psk: false };
 		} else if (cur) {
-			if ((m = match(line, /^\s*freq:\s+(\d+)/))) cur.freq_mhz = int(m[1]);
-			else if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur.signal_dbm = int(m[1]);
-			else if ((m = match(line, /^\s*capability:.*Privacy/))) cur.privacy = true;
-			else if ((m = match(line, /^\s*SSID:\s*(.*)$/))) {
+			if (index(line, 'freq:') >= 0 && (m = match(line, re_sc_freq))) cur.freq_mhz = int(m[1]);
+			else if (index(line, 'signal:') >= 0 && (m = match(line, re_sc_sig))) cur.signal_dbm = int(m[1]);
+			else if (index(line, 'capability:') >= 0 && match(line, re_sc_priv)) cur.privacy = true;
+			else if (index(line, 'SSID:') >= 0 && (m = match(line, re_sc_ssid))) {
 				let s = decode_iw_ssid(m[1]);
 				if (length(s) > 0 && index(s, '\x00') < 0) cur.ssid = s;
-			} else if (match(line, /^\s*RSN:/)) cur.has_rsn = true;
-			else if (match(line, /^\s*WPA:/)) cur.has_wpa = true;
-			else if (match(line, /Authentication suites:.*SAE/)) cur.has_sae = true;
-			else if (match(line, /Authentication suites:.*PSK/)) cur.has_psk = true;
+			} else if (index(line, 'RSN:') >= 0 && match(line, re_sc_rsn)) cur.has_rsn = true;
+			else if (index(line, 'WPA:') >= 0 && match(line, re_sc_wpa)) cur.has_wpa = true;
+			else if (index(line, 'Authentication suites:') >= 0) {
+				if (match(line, re_sc_sae)) cur.has_sae = true;
+				if (match(line, re_sc_psk)) cur.has_psk = true;
+			}
 		}
 	}
 	flush_cur();
@@ -1197,118 +1289,397 @@ function probe_wifi_channels() {
 	let cur_2g = int(cfg.radios?.['2g']?.channel || 11);
 	let cur_5g = int(cfg.radios?.['5g']?.channel || 36);
 	let cur_6g = int(cfg.radios?.['6g']?.channel || 37);
+	let ht_5g  = '' + (cfg.radios?.['5g']?.htmode || 'EHT80');
+	let ht_6g  = '' + (cfg.radios?.['6g']?.htmode || 'EHT160');
 
-	// Collect own wlan interface MACs so colocated/self AP beacons never penalize active channel
+	let clamp = function(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); };
+	let iabs  = function(x) { return x < 0 ? -x : x; };
+
+	// Collect own wlan interface & MLO link MACs so colocated/self AP beacons never penalize active channel
 	let own_macs = {};
 	for (let ifn in ['wlan0', 'wlan1', 'wlan2']) {
 		let m = lc(trim(fs.readfile(`/sys/class/net/${ifn}/address`) || ''));
 		if (length(m) == 17) own_macs[m] = true;
 	}
-
-	let scan_res = run_wifi_scan(true);
-	let scan_out = scan_res.scan_raw;
-
-	// Parse ALL neighbor BSSIDs (including mesh nodes sharing SSID and hidden SSIDs)
-	let bss_map = {};
-	let cur = null;
-	let flush_bss = function() {
-		if (!cur || !cur.bssid || own_macs[cur.bssid]) return;
-		if (cur.signal_dbm <= -96) return;
-		let ch = freq_to_chan(cur.freq_mhz);
-		if (ch <= 0) return;
-		let band = (cur.freq_mhz >= 5925) ? 2 : ((cur.freq_mhz >= 5000) ? 1 : 0);
-		if (!bss_map[cur.bssid] || cur.signal_dbm > bss_map[cur.bssid].signal_dbm) {
-			bss_map[cur.bssid] = {
-				freq_mhz: cur.freq_mhz,
-				channel: ch,
-				band,
-				signal_dbm: cur.signal_dbm
-			};
+	for (let cf in ['wlan0.conf', 'wlan2.conf', 'wlan2-link0.conf', 'wlan2-link1.conf']) {
+		let raw = fs.readfile(`${HAPD_DIR}/${cf}`) || '';
+		for (let ln in split(raw, '\n')) {
+			let mm = match(ln, /^bssid=([0-9a-fA-F:]{17})/);
+			if (mm) own_macs[lc(mm[1])] = true;
 		}
+	}
+
+	// Build targeted probe frequency list (cuts full-band scan from ~11s to ~2.4s across 2 CCA passes)
+	let max_2g = (country == 'US') ? 11 : 13;
+	let probe_freqs = [];
+	for (let c = 1; c <= max_2g; c++)
+		push(probe_freqs, 2407 + c * 5);
+	for (let f5 in [5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825])
+		push(probe_freqs, f5);
+	if (cur_5g >= 36 && cur_5g <= 177) {
+		let cf5 = 5000 + cur_5g * 5;
+		if (index(probe_freqs, cf5) < 0) push(probe_freqs, cf5);
+	}
+	let probe_6g = !!(cfg.radios?.['6g']?.enabled || country != 'CN');
+	if (probe_6g) {
+		for (let f6 in [5975, 6055, 6135, 6215, 6295, 6375])
+			push(probe_freqs, f6);
+		if (cur_6g >= 1 && cur_6g <= 233) {
+			let cf6 = 5950 + cur_6g * 5;
+			if (index(probe_freqs, cf6) < 0) push(probe_freqs, cf6);
+		}
+	}
+
+	let read_ap_bytes = function() {
+		let tot = 0;
+		for (let ifn in ['wlan0', 'wlan2']) {
+			if (!fs.access(`/sys/class/net/${ifn}`) || !is_netdev_up(ifn)) continue;
+			tot += +(trim(fs.readfile(`/sys/class/net/${ifn}/statistics/tx_bytes`) || '0'));
+			tot += +(trim(fs.readfile(`/sys/class/net/${ifn}/statistics/rx_bytes`) || '0'));
+		}
+		return tot;
 	};
 
-	for (let line in split(scan_out, '\n')) {
-		let m;
-		if ((m = match(line, /^BSS\s+([0-9a-fA-F:]{17})/))) {
-			flush_bss();
-			cur = { bssid: lc(m[1]), freq_mhz: 2412, signal_dbm: -96 };
-		} else if (cur) {
-			if ((m = match(line, /^\s*freq:\s+(\d+)/))) cur.freq_mhz = int(m[1]);
-			else if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur.signal_dbm = int(m[1]);
-		}
-	}
-	flush_bss();
+	let bytes_t0 = read_ap_bytes();
+	let scan_res = run_wifi_scan(true, probe_freqs, 2);
+	let bytes_dt = read_ap_bytes() - bytes_t0;
+	if (bytes_dt < 0) bytes_dt = 0;
+	// Estimated own AP airtime during the ~2.4s window (~250 Mbps effective PHY rate => 31250 bytes/ms)
+	let self_air_ms = int(bytes_dt / 31250);
 
-	let bss_list = [];
-	let bss_cnt = [0, 0, 0];
-	for (let k in keys(bss_map)) {
-		let b = bss_map[k];
-		push(bss_list, b);
-		if (b.band >= 0 && b.band <= 2) bss_cnt[b.band]++;
-	}
+	// Hoist regex objects & guard with index()/substr() so ucode never recompiles regexes per line
+	let re_p_bss   = /^BSS\s+([0-9a-fA-F:]{17})/;
+	let re_p_freq  = /^\s*freq:\s+(\d+)/;
+	let re_p_sig   = /^\s*signal:\s+(-?\d+)/;
+	let re_p_qsta  = /\*\s*station count:\s*(\d+)/;
+	let re_p_qutil = /\*\s*channel utilisation:\s*(\d+)\/255/;
+	let re_p_sec   = /\*\s*secondary channel offset:\s*(above|below)/;
+	let re_p_vhtw  = /\*\s*channel width:\s*(\d+)\s*\(/;
+	let re_p_hebw  = /\*\s*channel width:.*\b(320|160|80|40)\s*MHz/;
+	let re_p_cf1   = /\*\s*center freq segment 1:\s*(\d+)/;
+	let re_p_cf2   = /\*\s*center freq segment 2:\s*(\d+)/;
 
-	// Parse WCN7851 hardware CCA survey dump (subtracting own AP transmit time!)
-	let survey = {};
-	for (let raw_sv in scan_res.survey_raws) {
-		if (!raw_sv) continue;
-		let sf = 0, s_noise = -95, s_act = 0, s_busy = 0, s_tx = 0;
-		let commit_sv = function() {
-			if (sf <= 0 || s_act < 5) return;
-			let ch = freq_to_chan(sf);
-			let band = (sf >= 5925) ? 2 : ((sf >= 5000) ? 1 : 0);
+	// Parse ALL neighbor BSSIDs across passes with HT/VHT/HE/EHT bandwidth + center freq + 802.11k QBSS Load
+	let bss_map = {};
+	let parse_scan_pass = function(raw_txt) {
+		let cur = null;
+		let flush_bss = function() {
+			if (!cur || !cur.bssid || own_macs[cur.bssid]) return;
+			if (cur.signal_dbm <= -95) return;
+			let ch = freq_to_chan(cur.freq_mhz);
 			if (ch <= 0) return;
-			let ext_busy = s_busy - s_tx;
-			if (ext_busy < 0) ext_busy = 0;
-			let pct = int((ext_busy * 100 + s_act / 2) / s_act);
-			if (pct > 100) pct = 100;
-			let sk = `${band}:${ch}`;
-			if (!survey[sk] || s_act > survey[sk].act) {
-				survey[sk] = { noise: s_noise, cca: pct, act: s_act };
+			let band = (cur.freq_mhz >= 5925) ? 2 : ((cur.freq_mhz >= 5000) ? 1 : 0);
+
+			// Determine occupied spectrum span [f_lo, f_hi] from HT/VHT/HE/EHT operation IEs
+			let bw = 20, center_f = cur.freq_mhz;
+			if (band == 0) {
+				if (cur.sec_ofs != 0) {
+					bw = 40;
+					center_f = cur.freq_mhz + cur.sec_ofs * 10;
+				}
+			} else if (band == 1) {
+				if (cur.he_bw >= 160 || cur.vht_w >= 2 ||
+				    (cur.vht_w == 1 && cur.cf2 > 0 && iabs(cur.cf2 - cur.cf1) == 8)) {
+					bw = 160;
+					let cch = (cur.cf2 > 0 && iabs(cur.cf2 - cur.cf1) == 8)
+						? int((cur.cf1 + cur.cf2) / 2)
+						: (cur.cf1 > 0 ? cur.cf1 : ch);
+					center_f = 5000 + cch * 5;
+				} else if (cur.he_bw == 80 || cur.vht_w == 1 ||
+				           (cur.cf1 > 0 && iabs(cur.cf1 - ch) >= 6)) {
+					bw = 80;
+					let cch = cur.cf1 > 0 ? cur.cf1 : ((ch <= 48) ? 42 : 155);
+					center_f = 5000 + cch * 5;
+				} else if (cur.he_bw == 40 || cur.sec_ofs != 0 ||
+				           (cur.cf1 > 0 && iabs(cur.cf1 - ch) == 2)) {
+					bw = 40;
+					center_f = (cur.sec_ofs != 0)
+						? (cur.freq_mhz + cur.sec_ofs * 10)
+						: (5000 + cur.cf1 * 5);
+				}
+			} else {
+				bw = (cur.he_bw >= 40) ? cur.he_bw : 80;
+				let cch = cur.cf1 > 0 ? cur.cf1 : ch;
+				center_f = 5950 + cch * 5;
+			}
+			let f_lo = center_f - int(bw / 2);
+			let f_hi = center_f + int(bw / 2);
+
+			let prev = bss_map[cur.bssid];
+			if (!prev) {
+				bss_map[cur.bssid] = {
+					bssid: cur.bssid,
+					freq_mhz: cur.freq_mhz,
+					channel: ch,
+					band,
+					signal_dbm: cur.signal_dbm,
+					bw_mhz: bw,
+					f_lo,
+					f_hi,
+					qbss_util: cur.qbss_util,
+					qbss_sta: cur.qbss_sta
+				};
+			} else {
+				if (cur.signal_dbm > prev.signal_dbm) prev.signal_dbm = cur.signal_dbm;
+				if (bw > prev.bw_mhz) { prev.bw_mhz = bw; prev.f_lo = f_lo; prev.f_hi = f_hi; }
+				if (cur.qbss_util > prev.qbss_util) prev.qbss_util = cur.qbss_util;
+				if (cur.qbss_sta > prev.qbss_sta) prev.qbss_sta = cur.qbss_sta;
 			}
 		};
-		for (let ln in split(raw_sv, '\n')) {
+
+		for (let line in split(raw_txt || '', '\n')) {
 			let m;
-			if (match(ln, /^Survey data from/)) {
-				commit_sv();
-				sf = 0; s_noise = -95; s_act = 0; s_busy = 0; s_tx = 0;
-			} else if ((m = match(ln, /^\s*frequency:\s+(\d+)\s+MHz/))) sf = int(m[1]);
-			else if ((m = match(ln, /^\s*noise:\s+(-?\d+)\s+dBm/))) s_noise = int(m[1]);
-			else if ((m = match(ln, /^\s*channel active time:\s+(\d+)\s+ms/))) s_act = int(m[1]);
-			else if ((m = match(ln, /^\s*channel busy time:\s+(\d+)\s+ms/))) s_busy = int(m[1]);
-			else if ((m = match(ln, /^\s*channel transmit time:\s+(\d+)\s+ms/))) s_tx = int(m[1]);
+			if (substr(line, 0, 4) == 'BSS ' && (m = match(line, re_p_bss))) {
+				flush_bss();
+				cur = {
+					bssid: lc(m[1]), freq_mhz: 2412, signal_dbm: -96,
+					sec_ofs: 0, vht_w: 0, cf1: 0, cf2: 0, he_bw: 0,
+					qbss_util: -1, qbss_sta: 0
+				};
+			} else if (cur) {
+				if (index(line, 'freq:') >= 0 && (m = match(line, re_p_freq)))
+					cur.freq_mhz = int(m[1]);
+				else if (index(line, 'signal:') >= 0 && (m = match(line, re_p_sig)))
+					cur.signal_dbm = int(m[1]);
+				else if (index(line, 'station count:') >= 0 && (m = match(line, re_p_qsta)))
+					cur.qbss_sta = int(m[1]);
+				else if (index(line, 'channel utilisation:') >= 0 && (m = match(line, re_p_qutil)))
+					cur.qbss_util = int(m[1]);
+				else if (index(line, 'secondary channel offset:') >= 0 && (m = match(line, re_p_sec)))
+					cur.sec_ofs = (m[1] == 'above') ? 1 : -1;
+				else if (index(line, 'channel width:') >= 0) {
+					if ((m = match(line, re_p_vhtw))) cur.vht_w = int(m[1]);
+					else if ((m = match(line, re_p_hebw))) {
+						let wv = int(m[1]);
+						if (wv > cur.he_bw) cur.he_bw = wv;
+					}
+				} else if (index(line, 'center freq segment ') >= 0) {
+					if ((m = match(line, re_p_cf1))) {
+						let v = int(m[1]);
+						if (v > 0) cur.cf1 = v;
+					} else if ((m = match(line, re_p_cf2))) {
+						let v = int(m[1]);
+						if (v > 0) cur.cf2 = v;
+					}
+				}
+			}
 		}
-		commit_sv();
+		flush_bss();
+	};
+
+	if (type(scan_res.scan_raws) == 'array' && length(scan_res.scan_raws) > 0) {
+		for (let sr in scan_res.scan_raws) parse_scan_pass(sr);
+	} else {
+		parse_scan_pass(scan_res.scan_raw);
 	}
 
-	let clamp = function(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); };
-	let rssi_w = function(dbm) { return clamp(int(((dbm + 96) * 72) / 100), 4, 46); };
-	let iabs = function(x) { return x < 0 ? -x : x; };
+	// Collapse Multi-BSSID virtual APs (Enterprise 16-VAP / Guest / IoT / Mesh VAPs on the same physical radio)
+	let radio_map = {};
+	for (let k in keys(bss_map)) {
+		let b = bss_map[k];
+		let oct = map(split(b.bssid, ':'), x => hex(x) || 0);
+		let o0 = (length(oct) == 6) ? ((oct[0] & 0x02) ? 0x02 : (oct[0] & 0xfc)) : 0;
+		let rkey = (length(oct) == 6)
+			? sprintf('%d:%02x:%02x:%02x:%02x:%02x:%02x',
+			          b.freq_mhz, o0, oct[1], oct[2], oct[3] & 0xaf, oct[4], oct[5] & 0xf0)
+			: `${b.freq_mhz}:${b.bssid}`;
+		let r = radio_map[rkey];
+		if (!r) {
+			radio_map[rkey] = {
+				freq_mhz: b.freq_mhz,
+				channel: b.channel,
+				band: b.band,
+				signal_dbm: b.signal_dbm,
+				bw_mhz: b.bw_mhz,
+				f_lo: b.f_lo,
+				f_hi: b.f_hi,
+				qbss_util: b.qbss_util,
+				qbss_sta: b.qbss_sta,
+				vaps: 1
+			};
+		} else {
+			r.vaps++;
+			if (b.signal_dbm > r.signal_dbm) r.signal_dbm = b.signal_dbm;
+			if (b.bw_mhz > r.bw_mhz) { r.bw_mhz = b.bw_mhz; r.f_lo = b.f_lo; r.f_hi = b.f_hi; }
+			if (b.qbss_util > r.qbss_util) r.qbss_util = b.qbss_util;
+			if (b.qbss_sta > r.qbss_sta) r.qbss_sta = b.qbss_sta;
+		}
+	}
+
+	let radio_list = [];
+	let bss_cnt = [0, 0, 0];
+	for (let rk in keys(radio_map)) {
+		let r = radio_map[rk];
+		push(radio_list, r);
+		if (r.band >= 0 && r.band <= 2) bss_cnt[r.band]++;
+	}
+
+	// Parse & accumulate WCN7850 hardware CCA survey across passes (with baseline delta for [in use] channel)
+	let re_sv_freq = /^\s*frequency:\s+(\d+)\s+MHz(.*)$/;
+	let re_sv_ns   = /^\s*noise:\s+(-?\d+)\s+dBm/;
+	let re_sv_act  = /^\s*channel active time:\s+(\d+)\s+ms/;
+	let re_sv_busy = /^\s*channel busy time:\s+(\d+)\s+ms/;
+	let re_sv_tx   = /^\s*channel transmit time:\s+(\d+)\s+ms/;
+
+	let parse_sv_map = function(raws) {
+		let out = {};
+		for (let raw_sv in (raws || [])) {
+			if (!raw_sv) continue;
+			let sf = 0, s_noise = -95, s_act = 0, s_busy = 0, s_tx = 0, s_in_use = false;
+			let commit_one = function() {
+				if (sf <= 0 || s_act <= 0) return;
+				let prev = out[sf];
+				if (!prev || s_act > prev.act) {
+					out[sf] = { noise: s_noise, act: s_act, busy: s_busy, tx: s_tx, in_use: s_in_use };
+				}
+			};
+			for (let ln in split(raw_sv, '\n')) {
+				let m;
+				if (substr(ln, 0, 12) == 'Survey data ') {
+					commit_one();
+					sf = 0; s_noise = -95; s_act = 0, s_busy = 0; s_tx = 0; s_in_use = false;
+				} else if (index(ln, 'frequency:') >= 0 && (m = match(ln, re_sv_freq))) {
+					sf = int(m[1]);
+					s_in_use = (index(m[2] || '', 'in use') >= 0);
+				} else if (index(ln, 'noise:') >= 0 && (m = match(ln, re_sv_ns))) s_noise = int(m[1]);
+				else if (index(ln, 'channel ') >= 0) {
+					if ((m = match(ln, re_sv_act))) s_act = int(m[1]);
+					else if ((m = match(ln, re_sv_busy))) s_busy = int(m[1]);
+					else if ((m = match(ln, re_sv_tx))) s_tx = int(m[1]);
+				}
+			}
+			commit_one();
+		}
+		return out;
+	};
+
+	let base_sv = parse_sv_map(scan_res.pre_survey_raws);
+	let acc_sv = {};
+	for (let raw_sv in (scan_res.survey_raws || [])) {
+		let cur_map = parse_sv_map([raw_sv]);
+		for (let fk in keys(cur_map)) {
+			let sf = int(fk);
+			let c = cur_map[fk];
+			let b = base_sv[fk];
+			let d_act = c.act, d_busy = c.busy - c.tx;
+			if (b && c.act >= b.act + 10 && c.busy >= b.busy) {
+				d_act = c.act - b.act;
+				d_busy = (c.busy - b.busy) - ((c.tx >= b.tx) ? (c.tx - b.tx) : 0);
+			}
+			base_sv[fk] = c;
+			if (d_act < 5) continue;
+			if (d_busy < 0) d_busy = 0;
+			if (!acc_sv[sf])
+				acc_sv[sf] = { noise: c.noise, act: 0, busy: 0, in_use: c.in_use };
+			acc_sv[sf].act += d_act;
+			acc_sv[sf].busy += d_busy;
+			if (c.noise > -110 && c.noise < 0) acc_sv[sf].noise = c.noise;
+			if (c.in_use) acc_sv[sf].in_use = true;
+		}
+	}
+
+	let survey = {};
+	for (let fk in keys(acc_sv)) {
+		let sf = int(fk);
+		let ch = freq_to_chan(sf);
+		if (ch <= 0) continue;
+		let band = (sf >= 5925) ? 2 : ((sf >= 5000) ? 1 : 0);
+		let a = acc_sv[fk];
+		let ext_busy = a.busy;
+		if (a.in_use) {
+			// Subtract own AP beacon (~1%) and own active Wi-Fi transfer airtime during scan
+			let beacon_ms = int((a.act + 50) / 100);
+			ext_busy -= (beacon_ms + self_air_ms);
+		}
+		if (ext_busy < 0) ext_busy = 0;
+		let pct = clamp(int((ext_busy * 100 + int(a.act / 2)) / a.act), 0, 100);
+		survey[`${band}:${ch}`] = { noise: a.noise, cca: pct, act: a.act };
+	}
+
+	// Non-linear decibel RF interference weight + 802.11k QBSS utilization scaling
+	let radio_weight = function(r) {
+		let dbm = r.signal_dbm;
+		let base = 1;
+		if (dbm >= -48) base = 38;
+		else if (dbm >= -55) base = 28 + int(((dbm + 55) * 10) / 7);
+		else if (dbm >= -65) base = 16 + int(((dbm + 65) * 12) / 10);
+		else if (dbm >= -75) base = 7 + int(((dbm + 75) * 9) / 10);
+		else if (dbm >= -85) base = 2 + int(((dbm + 85) * 5) / 10);
+		else base = 1;
+
+		let act_mul = 95;
+		if (r.qbss_util >= 0) {
+			let u_pct = int((r.qbss_util * 100) / 255);
+			let sta_b = (r.qbss_sta > 6 ? 6 : r.qbss_sta) * 4;
+			act_mul = clamp(65 + int((u_pct * 130) / 100) + sta_b, 65, 175);
+		}
+		let vap_pen = (r.vaps > 1) ? ((r.vaps - 1 > 4) ? 4 : (r.vaps - 1)) : 0;
+		return clamp(int((base * act_mul + 50) / 100) + vap_pen, 1, 58);
+	};
+
+	let combine_cca_rload = function(cca, rload_raw, aps, has_cca) {
+		// Soft-saturation curve for multi-AP contention so dense environments retain real inter-channel ranking
+		let r_eff = (rload_raw > 0)
+			? int((rload_raw * 86 + int((rload_raw + 68) / 2)) / (rload_raw + 68))
+			: 0;
+		let sc;
+		if (has_cca) {
+			if (cca >= r_eff)
+				sc = cca + int((r_eff * 35 + 50) / 100);
+			else
+				sc = int((r_eff * 68 + cca * 62 + 50) / 100);
+		} else {
+			sc = r_eff;
+		}
+		if (aps == 0 && sc < 2) return 2;
+		return clamp(sc, (aps > 0 ? 3 : 2), 98);
+	};
 
 	let items = [];
 
-	// 1. 2.4 GHz (Channels 1..11 for US, 1..13 otherwise)
-	let max_2g = (country == 'US') ? 11 : 13;
+	// 1. 2.4 GHz (Channels 1..11 for US, 1..13 otherwise; full 22 MHz passband + ACI collision physics)
 	let sc_2g = {};
 	for (let c = 1; c <= max_2g; c++) {
-		let aps = 0, rload = 0;
-		for (let i = 0; i < length(bss_list); i++) {
-			let b = bss_list[i];
-			if (b.band != 0) continue;
-			let d = iabs(b.channel - c);
-			if (d <= 2) aps++;
-			if (d <= 3) rload += int((rssi_w(b.signal_dbm) * (4 - d)) / 4);
+		let fc = 2407 + c * 5;
+		let aps = 0, aci_aps = 0, rload = 0;
+		for (let i = 0; i < length(radio_list); i++) {
+			let r = radio_list[i];
+			if (r.band != 0) continue;
+			let ov_lo = (fc - 11 > r.f_lo - 1) ? (fc - 11) : (r.f_lo - 1);
+			let ov_hi = (fc + 11 < r.f_hi + 1) ? (fc + 11) : (r.f_hi + 1);
+			let ov_mhz = ov_hi - ov_lo;
+			if (ov_mhz <= 2) continue;
+			aps++;
+			let w = radio_weight(r);
+			let ov_ratio = clamp(int((ov_mhz * 100) / 22), 25, 100);
+			// Adjacent-channel partial overlap lacks 802.11 preamble CSMA/CA (-82 dBm CCA-SD), causing uncoordinated CRC collisions
+			let is_aci = (r.channel != c);
+			if (is_aci) aci_aps++;
+			let aci_mul = is_aci ? 148 : 100;
+			rload += int((w * ov_ratio * aci_mul + 5000) / 10000);
 		}
-		rload = clamp(rload, 0, 100);
+
+		// Off-center channels only register -62 dBm CCA-ED against neighbor 1/6/11 transmissions;
+		// project overlapping neighbor-channel CCA-SD airtime across the 22 MHz passband (c-3..c+3)
+		let c_sum = 0, c_w = 0, proj_cca = 0;
+		let w_tap = [1, 2, 3, 4, 3, 2, 1];
+		let p_mul = [38, 68, 88, 100, 88, 68, 38];
+		for (let d = -3; d <= 3; d++) {
+			let sv = survey[`0:${c + d}`];
+			if (sv && sv.act >= 15) {
+				let wt = w_tap[d + 3];
+				c_sum += sv.cca * wt;
+				c_w += wt;
+				let pm = int((sv.cca * p_mul[d + 3] + 50) / 100);
+				if (pm > proj_cca) proj_cca = pm;
+			}
+		}
+		let avg_cca = (c_w > 0) ? int((c_sum + int(c_w / 2)) / c_w) : 0;
+		let cca = (proj_cca > avg_cca) ? int((proj_cca * 65 + avg_cca * 35 + 50) / 100) : avg_cca;
+		let score = combine_cca_rload(cca, rload, aps, c_w > 0);
+		if (aci_aps >= 3 && c != 1 && c != 6 && c != 11 && c != 13)
+			score = clamp(score + clamp(aci_aps, 3, 8), 3, 98);
 		let sv0 = survey[`0:${c}`];
-		let svL = survey[`0:${c - 1}`];
-		let svR = survey[`0:${c + 1}`];
-		let c_sum = 0, c_w = 0;
-		if (sv0) { c_sum += sv0.cca * 2; c_w += 2; }
-		if (svL) { c_sum += svL.cca; c_w += 1; }
-		if (svR) { c_sum += svR.cca; c_w += 1; }
-		let cca = (c_w > 0) ? int((c_sum + c_w / 2) / c_w) : 0;
-		let raw_sc = int((cca * 55 + rload * 65) / 100);
-		let score = (aps == 0 && raw_sc < 2) ? 2 : clamp(raw_sc, 2, 99);
 		let noise = sv0 ? sv0.noise : -95;
 		sc_2g[c] = score;
 		push(items, { band: 0, ch: c, aps, busy: cca, score, noise });
@@ -1320,61 +1691,85 @@ function probe_wifi_channels() {
 		let eff = sc_2g[c] - ((c == cur_2g) ? 2 : 0);
 		if (eff < best_2g_eff) { best_2g_eff = eff; best_2g = c; }
 	}
+	if (max_2g >= 13 && sc_2g[13] != null && (sc_2g[13] + 6) < best_2g_eff) {
+		best_2g = 13;
+	}
 
-	// 2. 5 GHz Non-DFS 80MHz-ready channels (U-NII-1 36..48 & U-NII-3 149..161)
+	// 2. 5 GHz Non-DFS channels (U-NII-1 36..48 & U-NII-3 149..161; accounts for 40/80/160 MHz wide-band overlap)
 	let chs_5g = [36, 40, 44, 48, 149, 153, 157, 161];
+	let bw5_num = (index(ht_5g, '160') >= 0) ? 160 : ((index(ht_5g, '40') >= 0) ? 40 : ((index(ht_5g, '20') >= 0) ? 20 : 80));
 	let prim_5g = {}, aps_5g = {}, cca_5g = {}, ns_5g = {};
 	for (let i = 0; i < length(chs_5g); i++) {
 		let c = chs_5g[i];
+		let fc = 5000 + c * 5;
 		let aps = 0, rload = 0;
-		for (let j = 0; j < length(bss_list); j++) {
-			let b = bss_list[j];
-			if (b.band == 1 && b.channel == c) {
-				aps++;
-				rload += rssi_w(b.signal_dbm);
-			}
+		for (let j = 0; j < length(radio_list); j++) {
+			let r = radio_list[j];
+			if (r.band != 1) continue;
+			if (r.f_hi <= fc - 10 || r.f_lo >= fc + 10) continue;
+			aps++;
+			let w = radio_weight(r);
+			if (r.channel == c)
+				rload += w;
+			else
+				rload += int((w * 68 + 50) / 100);
 		}
-		rload = clamp(rload, 0, 100);
 		let sv = survey[`1:${c}`];
 		let cca = sv ? sv.cca : 0;
 		ns_5g[c] = sv ? sv.noise : -95;
 		aps_5g[c] = aps;
 		cca_5g[c] = cca;
-		prim_5g[c] = clamp(int((cca * 60 + rload * 75) / 100), 0, 100);
+		prim_5g[c] = combine_cca_rload(cca, rload, aps, !!(sv && sv.act >= 15));
 	}
 	let blk_u1 = int((prim_5g[36] + prim_5g[40] + prim_5g[44] + prim_5g[48] + 2) / 4);
 	let blk_u3 = int((prim_5g[149] + prim_5g[153] + prim_5g[157] + prim_5g[161] + 2) / 4);
+	let pair_40 = { '36': 40, '40': 36, '44': 48, '48': 44, '149': 153, '153': 149, '157': 161, '161': 157 };
 	let best_5g = 36, best_5g_eff = 999;
 	for (let i = 0; i < length(chs_5g); i++) {
 		let c = chs_5g[i];
-		let blk = (c <= 48) ? blk_u1 : blk_u3;
-		let raw_sc = int((prim_5g[c] * 72 + blk * 28) / 100);
-		let score = (aps_5g[c] == 0 && raw_sc < 2) ? 2 : clamp(raw_sc, 2, 99);
+		let raw_sc = prim_5g[c];
+		if (bw5_num >= 80) {
+			let blk = (c <= 48) ? blk_u1 : blk_u3;
+			raw_sc = int((prim_5g[c] * 62 + blk * 38 + 50) / 100);
+		} else if (bw5_num == 40) {
+			let mate = pair_40[`${c}`] || c;
+			raw_sc = int((prim_5g[c] * 70 + prim_5g[mate] * 30 + 50) / 100);
+		}
+		let score = (aps_5g[c] == 0 && raw_sc < 2) ? 2 : clamp(raw_sc, (aps_5g[c] > 0 ? 3 : 2), 99);
 		push(items, { band: 1, ch: c, aps: aps_5g[c], busy: cca_5g[c], score, noise: ns_5g[c] });
 		let eff = score - ((c == cur_5g) ? 2 : 0) - ((c == 36 || c == 149) ? 1 : 0);
 		if (eff < best_5g_eff) { best_5g_eff = eff; best_5g = c; }
 	}
 
-	// 3. 6 GHz Universal U-NII-5 PSC channels
+	// 3. 6 GHz Universal U-NII-5 PSC channels (80/160/320 MHz wide-band overlap aware)
 	let chs_6g = [5, 21, 37, 53, 69, 85];
+	let bw6_num = (index(ht_6g, '320') >= 0) ? 320 : ((index(ht_6g, '160') >= 0) ? 160 : 80);
+	let prim_6g = {}, aps_6g = {}, cca_6g = {}, ns_6g = {};
+	for (let i = 0; i < length(chs_6g); i++) {
+		let c = chs_6g[i];
+		let fc = 5950 + c * 5;
+		let half_w = (bw6_num >= 160) ? 80 : 40;
+		let aps = 0, rload = 0;
+		for (let j = 0; j < length(radio_list); j++) {
+			let r = radio_list[j];
+			if (r.band != 2) continue;
+			if (r.f_hi <= fc - half_w || r.f_lo >= fc + half_w) continue;
+			aps++;
+			let w = radio_weight(r);
+			rload += (r.channel == c) ? w : int((w * 70 + 50) / 100);
+		}
+		let sv = survey[`2:${c}`];
+		let cca = sv ? sv.cca : 0;
+		ns_6g[c] = sv ? sv.noise : -95;
+		aps_6g[c] = aps;
+		cca_6g[c] = cca;
+		prim_6g[c] = combine_cca_rload(cca, rload, aps, !!(sv && sv.act >= 15));
+	}
 	let best_6g = 37, best_6g_eff = 999;
 	for (let i = 0; i < length(chs_6g); i++) {
 		let c = chs_6g[i];
-		let aps = 0, rload = 0;
-		for (let j = 0; j < length(bss_list); j++) {
-			let b = bss_list[j];
-			if (b.band == 2 && iabs(b.channel - c) <= 8) {
-				aps++;
-				rload += rssi_w(b.signal_dbm);
-			}
-		}
-		rload = clamp(rload, 0, 100);
-		let sv = survey[`2:${c}`];
-		let cca = sv ? sv.cca : 0;
-		let noise = sv ? sv.noise : -95;
-		let raw_sc = int((cca * 60 + rload * 75) / 100);
-		let score = (aps == 0 && raw_sc < 2) ? 2 : clamp(raw_sc, 2, 99);
-		push(items, { band: 2, ch: c, aps, busy: cca, score, noise });
+		let score = prim_6g[c];
+		push(items, { band: 2, ch: c, aps: aps_6g[c], busy: cca_6g[c], score, noise: ns_6g[c] });
 		let eff = score - ((c == cur_6g) ? 2 : 0) - ((c == 37 || c == 69) ? 1 : 0);
 		if (eff < best_6g_eff) { best_6g_eff = eff; best_6g = c; }
 	}

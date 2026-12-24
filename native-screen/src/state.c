@@ -38,6 +38,8 @@
 #define PLMN_DONE    "/tmp/u60-plmn-scan-done"
 #define CHPROBE_PATH "/tmp/u60-chan-probe.json"
 #define CHPROBE_DONE "/tmp/u60-chan-probe-done"
+#define REP_SCAN_PATH "/tmp/u60-rep-scan.json"
+#define REP_SCAN_DONE "/tmp/u60-rep-scan-done"
 #define PREFS_PATH   "/data/openwrt-custom/state/screen.conf"
 #define TRAFFIC_PATH "/data/openwrt-custom/state/traffic.dat"
 #define BARK_CFG_PATH "/data/openwrt-custom/state/bark.json"
@@ -94,6 +96,9 @@ static long     g_plmn_nsec = -1;
 static ino_t    g_chp_ino = 0;
 static time_t   g_chp_sec = 0;
 static long     g_chp_nsec = -1;
+static ino_t    g_reps_ino = 0;
+static time_t   g_reps_sec = 0;
+static long     g_reps_nsec = -1;
 
 static void shell_sq_escape(char *dst, size_t cap, const char *src)
 {
@@ -398,6 +403,8 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->apn_pend_until)) return 1;
     if (s->plmn_scanning || ms_before(now_ms, s->plmn_scan_pend_until)) return 1;
     if (s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until)) return 1;
+    if (ms_before(now_ms, s->rep_pend_until)) return 1;
+    if (s->rep_scanning || ms_before(now_ms, s->rep_scan_pend_until)) return 1;
     if (ms_before(now_ms, s->reconn_pend_until)) return 1;
     if (ms_before(now_ms, s->ambr_pend_until)) return 1;
     if (s->ipchk_loading && ms_before(now_ms, s->ipchk_pend_until)) return 1;
@@ -1191,17 +1198,78 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                         p = e + 1;
                     }
                 }
+                time_t now_ep = time(NULL);
+                if (now_ep > 0 && cst.st_mtim.tv_sec > 0 && (now_ep - cst.st_mtim.tv_sec) <= 45)
+                    s->chprobe_done_ms = now_ms ? now_ms : 1u;
                 changed = 1;
             }
         }
         if ((s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until)) &&
             (access(CHPROBE_DONE, F_OK) == 0 || !ms_before(now_ms, s->chprobe_pend_until))) {
+            if (access(CHPROBE_DONE, F_OK) == 0 && s->chprobe_n > 0)
+                s->chprobe_done_ms = now_ms ? now_ms : 1u;
             s->chprobe_scanning = 0;
             s->chprobe_pend_until = 0;
             unlink(CHPROBE_DONE);
             changed = 1;
         } else if (!s->chprobe_scanning && access(CHPROBE_DONE, F_OK) == 0) {
             unlink(CHPROBE_DONE);
+        }
+    }
+
+    /* Fast inode/mtime-gated Wi-Fi Repeater (WISP) nearby hotspot scan sync */
+    {
+        struct stat rst;
+        if (stat(REP_SCAN_PATH, &rst) == 0 &&
+            (rst.st_ino != g_reps_ino || rst.st_mtim.tv_sec != g_reps_sec || rst.st_mtim.tv_nsec != g_reps_nsec)) {
+            g_reps_ino  = rst.st_ino;
+            g_reps_sec  = rst.st_mtim.tv_sec;
+            g_reps_nsec = rst.st_mtim.tv_nsec;
+            static char rbuf[32768];
+            if (read_file_buf(REP_SCAN_PATH, rbuf, sizeof(rbuf)) > 10) {
+                static char rarr[30720];
+                if (json_get(rbuf, "networks", rarr, sizeof(rarr))) {
+                    s->rep_net_n = 0;
+                    const char *p = rarr, *lim = rarr + strlen(rarr);
+                    while (s->rep_net_n < MAX_REP_SCAN_ITEMS && (p = next_obj(p, lim)) != NULL) {
+                        const char *e = find_obj_end(p);
+                        if (!e) break;
+                        char item[512], rv[24];
+                        size_t l = (size_t)(e - p + 1);
+                        if (l >= sizeof(item)) l = sizeof(item) - 1;
+                        memcpy(item, p, l);
+                        item[l] = 0;
+                        u60_rep_net_t *rn = &s->rep_nets[s->rep_net_n];
+                        memset(rn, 0, sizeof(*rn));
+                        json_get(item, "ssid", rn->ssid, sizeof(rn->ssid));
+                        json_get(item, "bssid", rn->bssid, sizeof(rn->bssid));
+                        json_get(item, "band", rn->band, sizeof(rn->band));
+                        json_get(item, "encryption", rn->encryption, sizeof(rn->encryption));
+                        rn->channel    = (int)json_get_int(item, "channel", 0);
+                        rn->signal_dbm = (int)json_get_int(item, "signal_dbm", -90);
+                        if (json_get(item, "saved", rv, sizeof(rv)))
+                            rn->saved = (!strcmp(rv, "true") || !strcmp(rv, "1"));
+                        if (rn->ssid[0])
+                            s->rep_net_n++;
+                        p = e + 1;
+                    }
+                }
+                time_t now_ep = time(NULL);
+                if (now_ep > 0 && rst.st_mtim.tv_sec > 0 && (now_ep - rst.st_mtim.tv_sec) <= 60)
+                    s->rep_scan_done_ms = now_ms ? now_ms : 1u;
+                changed = 1;
+            }
+        }
+        if ((s->rep_scanning || ms_before(now_ms, s->rep_scan_pend_until)) &&
+            (access(REP_SCAN_DONE, F_OK) == 0 || !ms_before(now_ms, s->rep_scan_pend_until))) {
+            if (access(REP_SCAN_DONE, F_OK) == 0)
+                s->rep_scan_done_ms = now_ms ? now_ms : 1u;
+            s->rep_scanning = 0;
+            s->rep_scan_pend_until = 0;
+            unlink(REP_SCAN_DONE);
+            changed = 1;
+        } else if (!s->rep_scanning && access(REP_SCAN_DONE, F_OK) == 0) {
+            unlink(REP_SCAN_DONE);
         }
     }
 
@@ -1662,11 +1730,38 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 }
                 s->rep_rx_mbps = json_get(sub, "rx_mbps", v, sizeof(v)) ? (int)(atof(v) + 0.5) : 0;
                 s->rep_tx_mbps = json_get(sub, "tx_mbps", v, sizeof(v)) ? (int)(atof(v) + 0.5) : 0;
-                s->rep_enabled = (rep_en && s->rep_ssid[0] != 0) ? 1 : 0;
+                int live_rep_en = (rep_en && s->rep_ssid[0] != 0) ? 1 : 0;
                 s->rep_connected = rep_conn;
                 s->rep_internet_ready = rep_ready;
                 s->rep_subnet_conflict = rep_conf;
-                if (!rep_en)
+
+                if (ms_before(now_ms, s->rep_pend_until)) {
+                    if (s->rep_pend_ap_band[0]) {
+                        if ((now_ms - s->rep_cmd_ms) >= 3000 && !strcasecmp(s->rep_ap_band, s->rep_pend_ap_band)) {
+                            s->rep_pend_ap_band[0] = '\0';
+                            s->rep_pend_until = 0;
+                        } else {
+                            snprintf(s->rep_ap_band, sizeof(s->rep_ap_band), "%s", s->rep_pend_ap_band);
+                        }
+                        s->rep_enabled = live_rep_en;
+                    } else if (s->rep_pend_val == 0) {
+                        if ((now_ms - s->rep_cmd_ms) >= 2800 && !live_rep_en) {
+                            s->rep_pend_until = 0;
+                        }
+                        s->rep_enabled = 0;
+                    } else {
+                        if ((now_ms - s->rep_cmd_ms) >= 3200 && live_rep_en &&
+                            (rep_conn || (now_ms - s->rep_cmd_ms) >= 9500)) {
+                            s->rep_pend_until = 0;
+                        }
+                        s->rep_enabled = 1;
+                    }
+                } else {
+                    s->rep_pend_ap_band[0] = '\0';
+                    s->rep_enabled = live_rep_en;
+                }
+
+                if (!s->rep_enabled)
                     s->rep_state = 0;
                 else if (rep_conn && rep_ready && !rep_conf)
                     s->rep_state = 1;
@@ -2129,7 +2224,8 @@ void state_act_wifi_chan_probe(u60_state_t *s, uint32_t now_ms)
 {
     if (!s || (s->chprobe_scanning && ms_before(now_ms, s->chprobe_pend_until))) return;
     s->chprobe_scanning = 1;
-    s->chprobe_pend_until = ms_deadline(now_ms, 10000);
+    s->chprobe_cmd_ms = now_ms ? now_ms : 1u;
+    s->chprobe_pend_until = ms_deadline(now_ms, 18000);
     unlink(CHPROBE_DONE);
     run_bg("/usr/bin/u60-ctl wifi-chan-probe >/dev/null");
 }
@@ -2153,6 +2249,114 @@ void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t n
     build_wifi_qr_payload(s);
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-set-channel %s %d", bkeys[band_idx], ch);
+    run_bg(cmd);
+}
+
+void state_act_rep_scan(u60_state_t *s, uint32_t now_ms)
+{
+    if (!s || (s->rep_scanning && ms_before(now_ms, s->rep_scan_pend_until))) return;
+    s->rep_scanning = 1;
+    s->rep_scan_cmd_ms = now_ms ? now_ms : 1u;
+    s->rep_scan_pend_until = ms_deadline(now_ms, 18000);
+    unlink(REP_SCAN_DONE);
+    run_bg("/usr/bin/u60-ctl wifi-rep-scan >/dev/null");
+}
+
+void state_act_rep_toggle(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    if (!s) return;
+    s->rep_enabled = enable ? 1 : 0;
+    s->rep_state   = enable ? (s->rep_connected && s->rep_internet_ready ? 1 : 2) : 0;
+    s->rep_pend_val = enable ? 1 : 0;
+    s->rep_pend_ap_band[0] = '\0';
+    s->rep_cmd_ms = now_ms ? now_ms : 1u;
+    s->rep_pend_until = ms_deadline(now_ms, 14000);
+    if (enable) {
+        int pick = (!strcasecmp(s->rep_ap_band, "2g")) ? 0 : ((!strcasecmp(s->rep_ap_band, "6g")) ? 2 : 1);
+        for (int i = 0; i < 3; i++) {
+            s->wf_en[i] = (i == pick);
+            s->wf_pend_val[i] = s->wf_en[i];
+            s->wf_pend_until[i] = ms_deadline(now_ms, 13000);
+        }
+        s->wf_cmd_ms = now_ms;
+    }
+    char cmd[96];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-rep-toggle %d >/dev/null", enable ? 1 : 0);
+    run_bg(cmd);
+}
+
+void state_act_rep_ap_band(u60_state_t *s, const char *ap_band, uint32_t now_ms)
+{
+    if (!s || !ap_band || !ap_band[0]) return;
+    snprintf(s->rep_ap_band, sizeof(s->rep_ap_band), "%s", ap_band);
+    snprintf(s->rep_pend_ap_band, sizeof(s->rep_pend_ap_band), "%s", ap_band);
+    s->rep_cmd_ms = now_ms ? now_ms : 1u;
+    s->rep_pend_until = ms_deadline(now_ms, 12000);
+    if (s->rep_enabled) {
+        int pick = (!strcasecmp(ap_band, "2g")) ? 0 : ((!strcasecmp(ap_band, "6g")) ? 2 : 1);
+        for (int i = 0; i < 3; i++) {
+            s->wf_en[i] = (i == pick);
+            s->wf_pend_val[i] = s->wf_en[i];
+            s->wf_pend_until[i] = ms_deadline(now_ms, 13000);
+        }
+        s->wf_cmd_ms = now_ms;
+        if (pick == 2 && (!strcmp(s->wifi_country, "CN") || !s->wifi_country[0]))
+            snprintf(s->wifi_country, sizeof(s->wifi_country), "US");
+    }
+    char sq_ab[24], cmd[128];
+    shell_sq_escape(sq_ab, sizeof(sq_ab), ap_band);
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-rep-apband %s >/dev/null", sq_ab);
+    run_bg(cmd);
+}
+
+void state_act_rep_connect(u60_state_t *s, const char *ssid, const char *bssid,
+                           const char *enc, int use_saved, const char *key, uint32_t now_ms)
+{
+    if (!s || !ssid || !ssid[0]) return;
+    snprintf(s->rep_ssid, sizeof(s->rep_ssid), "%s", ssid);
+    s->rep_enabled = 1;
+    s->rep_connected = 0;
+    s->rep_internet_ready = 0;
+    s->rep_state = 2;
+    s->rep_pend_val = 1;
+    s->rep_pend_ap_band[0] = '\0';
+    s->rep_cmd_ms = now_ms ? now_ms : 1u;
+    s->rep_pend_until = ms_deadline(now_ms, 16000);
+
+    if (!s->rep_ap_band[0])
+        snprintf(s->rep_ap_band, sizeof(s->rep_ap_band), "5g");
+    int pick = (!strcasecmp(s->rep_ap_band, "2g")) ? 0 : ((!strcasecmp(s->rep_ap_band, "6g")) ? 2 : 1);
+    for (int i = 0; i < 3; i++) {
+        s->wf_en[i] = (i == pick);
+        s->wf_pend_val[i] = s->wf_en[i];
+        s->wf_pend_until[i] = ms_deadline(now_ms, 14000);
+    }
+    s->wf_cmd_ms = now_ms;
+    for (int i = 0; i < s->rep_net_n; i++) {
+        if (!strcmp(s->rep_nets[i].ssid, ssid))
+            s->rep_nets[i].saved = 1;
+    }
+
+    char sq_ssid[160], sq_enc[48], sq_key[280], sq_bssid[64], cmd[640];
+    shell_sq_escape(sq_ssid, sizeof(sq_ssid), ssid);
+    shell_sq_escape(sq_enc, sizeof(sq_enc), (enc && enc[0]) ? enc : "sae-mixed");
+    shell_sq_escape(sq_key, sizeof(sq_key), key ? key : "");
+    shell_sq_escape(sq_bssid, sizeof(sq_bssid), bssid ? bssid : "");
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-rep-connect %s %s %d %s %s >/dev/null",
+             sq_ssid, sq_enc, use_saved ? 1 : 0, sq_key, sq_bssid);
+    run_bg(cmd);
+}
+
+void state_act_rep_forget(u60_state_t *s, const char *ssid)
+{
+    if (!s || !ssid || !ssid[0]) return;
+    for (int i = 0; i < s->rep_net_n; i++) {
+        if (!strcmp(s->rep_nets[i].ssid, ssid))
+            s->rep_nets[i].saved = 0;
+    }
+    char sq_ssid[160], cmd[240];
+    shell_sq_escape(sq_ssid, sizeof(sq_ssid), ssid);
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-rep-forget %s >/dev/null", sq_ssid);
     run_bg(cmd);
 }
 

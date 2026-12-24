@@ -18,6 +18,7 @@
 #define MAX_CALL_HIST_UI 20
 #define MAX_PLMN_ITEMS   16
 #define MAX_CHPROBE_ITEMS 32
+#define MAX_REP_SCAN_ITEMS 40
 #define LATENCY_ITEM_CNT 6
 
 static inline int ms_before(uint32_t now, uint32_t deadline)
@@ -72,6 +73,16 @@ typedef struct {
     char code[12];
     char text[2048];
 } u60_sms_t;
+
+typedef struct {
+    char ssid[36];
+    char bssid[20];
+    char band[8];
+    char encryption[16];
+    int  channel;
+    int  signal_dbm;
+    int  saved;
+} u60_rep_net_t;
 
 typedef struct {
     char id[48];
@@ -236,6 +247,16 @@ typedef struct {
     char rep_wpa_state[24];
     char rep_ssid[36];
     char rep_ap_band[8];
+    uint32_t      rep_pend_until;
+    uint32_t      rep_cmd_ms;
+    int           rep_pend_val;
+    char          rep_pend_ap_band[8];
+    int           rep_scanning;
+    uint32_t      rep_scan_pend_until;
+    uint32_t      rep_scan_cmd_ms;
+    uint32_t      rep_scan_done_ms;
+    u60_rep_net_t rep_nets[MAX_REP_SCAN_ITEMS];
+    int           rep_net_n;
     int  wf_en[3];       /* 0=2.4G, 1=5G, 2=6G */
     int  wf_up[3];
     int  wf_ch[3];
@@ -263,6 +284,8 @@ typedef struct {
     /* Wi-Fi Channel Spectrum Probe */
     int             chprobe_scanning;
     uint32_t        chprobe_pend_until;
+    uint32_t        chprobe_cmd_ms;
+    uint32_t        chprobe_done_ms;
     int             chprobe_best[3];
     int             chprobe_bss[3];
     u60_chan_item_t chprobe_items[MAX_CHPROBE_ITEMS];
@@ -446,6 +469,12 @@ void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms);
 void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms);
 void state_act_wifi_chan_probe(u60_state_t *s, uint32_t now_ms);
 void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t now_ms);
+void state_act_rep_scan(u60_state_t *s, uint32_t now_ms);
+void state_act_rep_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+void state_act_rep_ap_band(u60_state_t *s, const char *ap_band, uint32_t now_ms);
+void state_act_rep_connect(u60_state_t *s, const char *ssid, const char *bssid,
+                           const char *enc, int use_saved, const char *key, uint32_t now_ms);
+void state_act_rep_forget(u60_state_t *s, const char *ssid);
 void state_act_modem_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
 void state_act_set_bands(u60_state_t *s, const char *lte_csv, const char *nr_csv, uint32_t now_ms);
 void state_act_reset_bands(u60_state_t *s, uint32_t now_ms);

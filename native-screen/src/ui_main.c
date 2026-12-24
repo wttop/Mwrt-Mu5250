@@ -72,6 +72,7 @@ enum {
     SUB_NETCTL     = 20,
     SUB_WIFI_CHAN  = 21,
     SUB_LATENCY    = 22,
+    SUB_WIFI_REP   = 23,
 };
 
 enum {
@@ -183,6 +184,18 @@ enum {
     ACT_CHPROBE_TAB,
     ACT_CHPROBE_APPLY_BEST,
     ACT_CHPROBE_SELECT_CH,
+    ACT_REP_TOGGLE,
+    ACT_REP_SCAN,
+    ACT_REP_AP_BAND,
+    ACT_REP_NET_TAP,
+    ACT_REP_KB_CHAR,
+    ACT_REP_KB_MODE,
+    ACT_REP_KB_EYE,
+    ACT_REP_KB_DEL,
+    ACT_REP_KB_CLR,
+    ACT_REP_KB_FORGET,
+    ACT_REP_KB_SAVE,
+    ACT_REP_KB_CANCEL,
 };
 
 static const int NR_BAND_LIST[]  = { 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 };
@@ -641,6 +654,15 @@ typedef struct {
     int      apn_kb_open;
     int      apn_kb_upper;
     char     apn_edit_buf[64];
+    int      rep_kb_open;
+    int      rep_kb_mode;
+    int      rep_kb_reveal;
+    int      rep_kb_saved;
+    char     rep_kb_ssid[36];
+    char     rep_kb_bssid[20];
+    char     rep_kb_band[8];
+    char     rep_kb_enc[16];
+    char     rep_edit_buf[68];
     char     toast[96];
     uint32_t toast_until;
 } ui_nav_t;
@@ -2252,7 +2274,7 @@ static int build_cover_notifs(const u60_state_t *s, ui_nav_t *nv,
         it->badge_col  = (s->rep_state == 1) ? RGB(16, 185, 129) : RGB(245, 158, 11);
         it->sms_idx    = -1;
         it->sort_ts    = track_notif_seen(kbuf, now_hm, it->rtag, sizeof(it->rtag));
-        it->target_page = 2; /* Page 2 = Wi-Fi */
+        it->target_sub = SUB_WIFI_REP;
 
         const char *rssid = s->rep_ssid[0] ? s->rep_ssid : "上游热点";
         if (s->rep_state == 1) {
@@ -2296,7 +2318,7 @@ static int build_cover_notifs(const u60_state_t *s, ui_nav_t *nv,
                 int txm = (s->rep_tx_mbps > 0) ? s->rep_tx_mbps : s->rep_rx_mbps;
                 snprintf(it->line2, sizeof(it->line2), "协商速率 ↓%d / ↑%d Mbps", rxm, txm);
             } else {
-                snprintf(it->line2, sizeof(it->line2), "点击前往 Wi-Fi 页面检查中继设置");
+                snprintf(it->line2, sizeof(it->line2), "点击前往无线中继页面检查设置");
             }
         }
     }
@@ -3253,17 +3275,33 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     }
 
     /* Row 4: 3 Bottom Action Tiles (y=372, h=68) */
-    int txp = s->wf_txp[btab] > 0 ? s->wf_txp[btab] : (s->wf_txp[1] > 0 ? s->wf_txp[1] : 30);
-    int chprobe_busy = s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until);
-    const char *p_mode = (txp >= 29) ? "高功率" :
-                         ((txp >= 26) ? "强劲" :
-                         ((txp >= 23) ? "增强" :
-                         ((txp >= 20) ? "均衡" :
-                         ((txp >= 17) ? "标准" : "节能"))));
-    const char *t_titles[3] = { "发射功率", "国家地区", "信道探测" };
+    int txp = s->wf_txp[btab] > 0 ? s->wf_txp[btab] : (s->wf_txp[1] > 0 ? s->wf_txp[1] : (s->wf_txp[0] > 0 ? s->wf_txp[0] : 30));
+    int chprobe_busy  = s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until);
+    int rep_cfg_busy  = ms_before(now_ms, s->rep_pend_until);
+    int rep_scan_busy = s->rep_scanning || ms_before(now_ms, s->rep_scan_pend_until);
+    const char *t_titles[3] = { "无线调节", "无线中继", "信道探测" };
     char s0[24], s1[24], s2[24];
-    snprintf(s0, sizeof(s0), "%s %ddB", p_mode, txp);
-    snprintf(s1, sizeof(s1), "%s", s->wifi_country[0] ? s->wifi_country : "CN");
+    snprintf(s0, sizeof(s0), "%s · %ddB", s->wifi_country[0] ? s->wifi_country : "CN", txp);
+    if (rep_cfg_busy) {
+        snprintf(s1, sizeof(s1), "配置中...");
+    } else if (rep_scan_busy) {
+        snprintf(s1, sizeof(s1), "扫描中...");
+    } else if (s->rep_enabled) {
+        if (s->rep_state == 1) {
+            if (s->rep_band[0])
+                snprintf(s1, sizeof(s1), "%s 已连接", s->rep_band);
+            else
+                snprintf(s1, sizeof(s1), "已连接");
+        } else if (s->rep_subnet_conflict) {
+            snprintf(s1, sizeof(s1), "网段冲突");
+        } else if (s->rep_connected) {
+            snprintf(s1, sizeof(s1), "获取地址");
+        } else {
+            snprintf(s1, sizeof(s1), "连接中...");
+        }
+    } else {
+        snprintf(s1, sizeof(s1), "已关闭");
+    }
     if (chprobe_busy)
         snprintf(s2, sizeof(s2), "探测中...");
     else if (any_on && s->wf_ch[btab] > 0)
@@ -3271,21 +3309,25 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     else
         snprintf(s2, sizeof(s2), "频谱与干扰");
     const char *t_subs[3] = { s0, s1, s2 };
-    int t_sub_ids[3] = { SUB_WIFI_CFG, SUB_WIFI_CFG, SUB_WIFI_CHAN };
+    int t_sub_ids[3] = { SUB_WIFI_CFG, SUB_WIFI_REP, SUB_WIFI_CHAN };
 
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        int tile_busy = (i < 2) ? ms_before(now_ms, s->wf_cfg_pend_until)
-                                : (chprobe_busy || ms_before(now_ms, s->wf_cfg_pend_until));
-        gfx_glass_card(g, cx, 372, cw, 66, 14, 0);
+        int tile_busy = (i == 0) ? ms_before(now_ms, s->wf_cfg_pend_until)
+                      : ((i == 1) ? (rep_cfg_busy || rep_scan_busy)
+                                  : (chprobe_busy || ms_before(now_ms, s->wf_cfg_pend_until)));
+        int tile_hi = (i == 1 && s->rep_enabled) || tile_busy;
+        gfx_glass_card(g, cx, 372, cw, 66, 14, tile_hi);
         gfx_text_vcenter(g, FONT_UI, 14, cx + 11, 393, t_titles[i], th->txt_main, 255, ALIGN_LEFT);
         if (tile_busy) {
             gfx_spinner(g, (float)(cx + cw - 12), 393.0f, 4.6f, 1.5f, now_ms, RGB(96, 165, 250));
         } else {
             gfx_chevron_right(g, (float)(cx + cw - 11), 393.0f, 3.4f, th->txt_muted, 235);
         }
-        gfx_text_vcenter(g, FONT_UI, 12, cx + 11, 417, t_subs[i], th->txt_muted, 255, ALIGN_LEFT);
+        gfx_col_t sub_c = tile_busy ? RGB(118, 182, 255)
+                        : ((i == 1 && s->rep_enabled && s->rep_state == 1) ? th->ok : th->txt_muted);
+        gfx_text_vcenter(g, FONT_UI, 12, cx + 11, 417, t_subs[i], sub_c, 255, ALIGN_LEFT);
         gfx_hit_add(g, cx, 372, cw, 66, ACT_OPEN_SUB, t_sub_ids[i]);
     }
 }
@@ -4652,9 +4694,11 @@ static int draw_sub_wifi_chan(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     int cur_ch  = s->wf_ch[bt] > 0 ? s->wf_ch[bt] : (bt == 0 ? 11 : (bt == 1 ? 36 : 37));
     int best_ch = s->chprobe_best[bt] > 0 ? s->chprobe_best[bt] : cur_ch;
     int bss_cnt = s->chprobe_bss[bt];
+    uint32_t el_ms = (scanning && s->chprobe_cmd_ms && now_ms >= s->chprobe_cmd_ms)
+                     ? (now_ms - s->chprobe_cmd_ms) : 0u;
 
-    /* Card 1: Band Selector + Optimal Channel Recommendation (h=112) */
-    gfx_glass_card(g, 10, y, 300, 112, 16, scanning || cfg_busy);
+    /* Card 1: Band Selector + Live Scan Progress / Optimal Channel Recommendation (h=116) */
+    gfx_glass_card(g, 10, y, 300, 116, 16, scanning || cfg_busy);
     for (int i = 0; i < tab_cnt; i++) {
         int tw = (tab_cnt == 3) ? 88 : 136;
         int tx = 20 + i * ((tab_cnt == 3) ? 96 : 144);
@@ -4668,43 +4712,81 @@ static int draw_sub_wifi_chan(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
         gfx_hit_add(g, tx - 2, y + 10, tw + 4, 32, ACT_CHPROBE_TAB, i);
     }
 
-    if (scanning && s->chprobe_n == 0) {
-        gfx_spinner(g, 34.0f, (float)(y + 74), 6.2f, 1.8f, now_ms, RGB(96, 165, 250));
-        gfx_text_vcenter(g, FONT_UI, 13, 52, y + 66, "正在探测周边频谱与底噪...", th->txt_main, 255, ALIGN_LEFT);
-        gfx_text_vcenter(g, FONT_UI, 11, 52, y + 86, "分析同频/邻频干扰及信道占空比 (约 3 秒)", th->txt_muted, 235, ALIGN_LEFT);
-    } else if (s->chprobe_n == 0) {
-        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 66, "点击右上角「重扫」开始信道探测", th->txt_sub, 245, ALIGN_CENTER);
-        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 86, "自动评估周边热点干扰并推荐最优空闲信道", th->txt_muted, 225, ALIGN_CENTER);
-    } else {
-        int lw = gfx_text_base(g, FONT_UI, 12, 22, y + 71, "推荐最优 ", th->txt_sub, 245, ALIGN_LEFT);
-        snprintf(buf, sizeof(buf), "CH %d", best_ch);
-        gfx_text_base(g, FONT_NUM, 20, 22 + lw, y + 73, buf, th->ok, 255, ALIGN_LEFT);
-
-        if (scanning) {
-            snprintf(buf, sizeof(buf), "正在刷新频谱数据...");
+    if (scanning) {
+        int prog_pct;
+        if (el_ms <= 2600u) {
+            prog_pct = 6 + (int)((el_ms * 80u) / 2600u);
         } else {
-            snprintf(buf, sizeof(buf), "当前 CH %d · 周边 %d 个 %s 信号", cur_ch, bss_cnt, b_short[bt]);
+            uint32_t rem = el_ms - 2600u;
+            prog_pct = 86 + (int)((11u * rem) / (rem + 1800u));
         }
-        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 92, buf,
-                         scanning ? RGB(118, 182, 255) : th->txt_muted, 240, ALIGN_LEFT);
+        if (prog_pct > 97) prog_pct = 97;
+
+        /* 5-bar 60 FPS animated RF spectrum wave */
+        gfx_col_t eq_c1 = th->is_light ? RGB(37, 99, 235) : RGB(56, 189, 248);
+        gfx_col_t eq_c2 = th->is_light ? RGB(59, 130, 246) : RGB(96, 165, 250);
+        for (int k = 0; k < 5; k++) {
+            float ph = (float)now_ms * 0.0095f + (float)k * 1.05f;
+            float wv = 0.5f + 0.5f * sinf(ph);
+            int bh = 7 + (int)(wv * 15.0f + 0.5f);
+            int bx = 22 + k * 5;
+            int by = y + 70 - bh / 2;
+            gfx_round_rect(g, bx, by, 3, bh, 1, (k & 1) ? eq_c2 : eq_c1, 245, 0, 0);
+        }
+
+        gfx_text_vcenter(g, FONT_UI, 13, 52, y + 61, "正在扫描周边频谱与占空比...", th->txt_main, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "%d%%", prog_pct);
+        gfx_text_vcenter(g, FONT_NUM, 13, 296, y + 61, buf, eq_c1, 255, ALIGN_RIGHT);
+
+        const char *phase_s = (el_ms < 1350u) ? "第 1/2 轮全频段信标与宽频采样" :
+                              ((el_ms < 2650u) ? "第 2/2 轮硬件 CCA 底噪与干扰评估" :
+                                                 "正在聚合多径干扰与最优信道评分");
+        gfx_text_vcenter(g, FONT_UI, 11, 52, y + 80, phase_s,
+                         th->is_light ? RGB(59, 130, 246) : RGB(147, 197, 253), 240, ALIGN_LEFT);
+
+        /* Smooth sweeping progress bar at bottom of Card 1 */
+        gfx_round_rect(g, 22, y + 97, 276, 6, 3,
+                       th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                       th->is_light ? 22 : 28, 0, 0);
+        int pfw = (276 * prog_pct + 50) / 100;
+        if (pfw < 16) pfw = 16;
+        if (pfw > 276) pfw = 276;
+        gfx_round_rect(g, 22, y + 97, pfw, 6, 3, RGB(59, 130, 246), 235, 0, 0);
+
+        int sw = 46;
+        int sx = 22 - sw + (int)((now_ms / 4u) % (uint32_t)(276 + sw));
+        int hx0 = sx < 22 ? 22 : sx;
+        int hx1 = (sx + sw) > 298 ? 298 : (sx + sw);
+        if (hx1 - hx0 >= 6)
+            gfx_round_rect(g, hx0, y + 97, hx1 - hx0, 6, 3, RGB(125, 211, 252), th->is_light ? 185 : 215, 0, 0);
+    } else if (s->chprobe_n == 0) {
+        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 68, "点击右上角「重扫」开始信道探测", th->txt_sub, 245, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 88, "自动评估周边热点干扰并推荐最优空闲信道", th->txt_muted, 225, ALIGN_CENTER);
+    } else {
+        int lw = gfx_text_base(g, FONT_UI, 12, 22, y + 73, "推荐最优 ", th->txt_sub, 245, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "CH %d", best_ch);
+        gfx_text_base(g, FONT_NUM, 20, 22 + lw, y + 75, buf, th->ok, 255, ALIGN_LEFT);
+
+        snprintf(buf, sizeof(buf), "当前 CH %d · 周边 %d 个 %s 物理源", cur_ch, bss_cnt, b_short[bt]);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 95, buf, th->txt_muted, 240, ALIGN_LEFT);
 
         int is_opt = (cur_ch == best_ch);
         if (cfg_busy) {
-            gfx_round_rect(g, 214, y + 58, 82, 32, 16, RGB(59, 130, 246), 55, RGB(96, 165, 250), 90);
-            gfx_spinner(g, 231.0f, (float)(y + 74), 5.0f, 1.6f, now_ms, RGB(96, 165, 250));
-            gfx_text_vcenter(g, FONT_UI, 11, 265, y + 74, "切换中", RGB(147, 197, 253), 255, ALIGN_CENTER);
+            gfx_round_rect(g, 214, y + 60, 82, 32, 16, RGB(59, 130, 246), 55, RGB(96, 165, 250), 90);
+            gfx_spinner(g, 231.0f, (float)(y + 76), 5.0f, 1.6f, now_ms, RGB(96, 165, 250));
+            gfx_text_vcenter(g, FONT_UI, 11, 265, y + 76, "切换中", RGB(147, 197, 253), 255, ALIGN_CENTER);
         } else if (is_opt) {
-            gfx_round_rect(g, 218, y + 58, 78, 32, 16, th->ok, 38, th->ok, 75);
-            gfx_text_vcenter(g, FONT_UI, 11, 257, y + 74, "已是最优", th->ok, 255, ALIGN_CENTER);
+            gfx_round_rect(g, 218, y + 60, 78, 32, 16, th->ok, 38, th->ok, 75);
+            gfx_text_vcenter(g, FONT_UI, 11, 257, y + 76, "已是最优", th->ok, 255, ALIGN_CENTER);
         } else {
-            gfx_round_rect(g, 214, y + 58, 82, 32, 16, RGB(37, 99, 235), 235, RGB(147, 197, 253), 85);
-            gfx_text_vcenter(g, FONT_UI, 12, 255, y + 74, "一键优化", RGB(255, 255, 255), 255, ALIGN_CENTER);
-            gfx_hit_add(g, 210, y + 54, 90, 40, ACT_CHPROBE_APPLY_BEST, bt);
+            gfx_round_rect(g, 214, y + 60, 82, 32, 16, RGB(37, 99, 235), 235, RGB(147, 197, 253), 85);
+            gfx_text_vcenter(g, FONT_UI, 12, 255, y + 76, "一键优化", RGB(255, 255, 255), 255, ALIGN_CENTER);
+            gfx_hit_add(g, 210, y + 56, 90, 40, ACT_CHPROBE_APPLY_BEST, bt);
         }
     }
-    y += 120;
+    y += 124;
 
-    /* Card 2: Per-Channel Congestion Bar List */
+    /* Card 2: Per-Channel Congestion Bar List (with 60 FPS Radar Sweep while Scanning) */
     int band_rows = 0;
     for (int i = 0; i < s->chprobe_n; i++) {
         if (s->chprobe_items[i].band == bt) band_rows++;
@@ -4712,46 +4794,377 @@ static int draw_sub_wifi_chan(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t
     if (band_rows > 0) {
         int list_h = 40 + band_rows * 40;
         gfx_glass_card(g, 10, y, 300, list_h, 16, 0);
-        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 19, "各信道拥堵度（点击任一信道可直接切换）", th->txt_muted, 240, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 19,
+                         scanning ? "正在逐信道采样频谱与硬件 CCA 占空比..." : "各信道拥堵度（点击任一信道可直接切换）",
+                         scanning ? (th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255)) : th->txt_muted,
+                         240, ALIGN_LEFT);
 
+        float sweep_pos = scanning ? fmodf((float)el_ms * 0.0055f, (float)band_rows) : -10.0f;
         int r_idx = 0;
         for (int i = 0; i < s->chprobe_n; i++) {
             const u60_chan_item_t *it = &s->chprobe_items[i];
             if (it->band != bt) continue;
             int ry = y + 34 + r_idx * 40;
             int is_cur  = (it->ch == cur_ch);
-            int is_best = (it->ch == best_ch);
+            int is_best = (!scanning && it->ch == best_ch);
             int sc = it->score < 0 ? 0 : (it->score > 100 ? 100 : it->score);
+
+            float d = fabsf((float)r_idx - sweep_pos);
+            if (band_rows > 2 && ((float)band_rows - d) < d)
+                d = (float)band_rows - d;
+            float glow = (scanning && d < 1.25f) ? (1.0f - d / 1.25f) : 0.0f;
 
             gfx_col_t r_bg = is_cur ? RGB(37, 99, 235) : (is_best ? th->ok : RGB(255, 255, 255));
             int r_ba = is_cur ? 48 : (is_best ? 26 : 16);
             int r_sa = is_cur ? 95 : (is_best ? 60 : 24);
+            if (glow > 0.04f) {
+                r_bg = RGB(56, 189, 248);
+                r_ba = 20 + (int)(glow * 52.0f);
+                r_sa = 38 + (int)(glow * 105.0f);
+            }
             gfx_round_rect(g, 18, ry, 284, 34, 10, r_bg, r_ba, r_bg, r_sa);
 
             snprintf(buf, sizeof(buf), "CH %d", it->ch);
             gfx_text_vcenter(g, FONT_UI, 12, 26, ry + 17, buf,
-                             is_cur ? RGB(147, 197, 253) : th->txt_main, 255, ALIGN_LEFT);
+                             (glow > 0.35f) ? (th->is_light ? RGB(37, 99, 235) : RGB(186, 230, 253))
+                                            : (is_cur ? RGB(147, 197, 253) : th->txt_main),
+                             255, ALIGN_LEFT);
 
             /* Spectrum Congestion Progress Bar (x=74..166, w=92) */
-            gfx_round_rect(g, 74, ry + 13, 92, 8, 4, RGB(255, 255, 255), 26, 0, 0);
+            gfx_round_rect(g, 74, ry + 13, 92, 8, 4,
+                           th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                           th->is_light ? 20 : 26, 0, 0);
             int fw = (92 * sc + 50) / 100;
             if (fw < 5) fw = 5;
             if (fw > 92) fw = 92;
             gfx_col_t bar_c = (sc <= 25) ? th->ok : ((sc <= 55) ? th->warn : th->bad);
-            gfx_round_rect(g, 74, ry + 13, fw, 8, 4, bar_c, 235, 0, 0);
+            gfx_round_rect(g, 74, ry + 13, fw, 8, 4, bar_c, scanning ? 145 : 235, 0, 0);
+            if (glow > 0.08f) {
+                int s_w = 18 + (int)(glow * 46.0f);
+                if (s_w > 92) s_w = 92;
+                gfx_round_rect(g, 74, ry + 13, s_w, 8, 4, RGB(56, 189, 248), (int)(90.0f + glow * 150.0f), 0, 0);
+            }
 
             snprintf(buf, sizeof(buf), "%d邻 · %d%%", it->aps, sc);
-            gfx_text_vcenter(g, FONT_UI, 11, 174, ry + 17, buf, th->txt_sub, 240, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 11, 174, ry + 17, buf,
+                             scanning ? th->txt_muted : th->txt_sub, 240, ALIGN_LEFT);
 
-            const char *r_tag = is_cur ? "当前" : (is_best ? "推荐" : "切换");
-            gfx_col_t t_col   = is_cur ? RGB(118, 182, 255) : (is_best ? th->ok : th->txt_muted);
+            const char *r_tag;
+            gfx_col_t t_col;
+            if (scanning) {
+                r_tag = (glow > 0.35f) ? "采样中" : (is_cur ? "当前" : "待刷新");
+                t_col = (glow > 0.35f) ? (th->is_light ? RGB(37, 99, 235) : RGB(125, 211, 252)) : th->txt_muted;
+            } else {
+                r_tag = is_cur ? "当前" : (is_best ? "推荐" : "切换");
+                t_col = is_cur ? RGB(118, 182, 255) : (is_best ? th->ok : th->txt_muted);
+            }
             gfx_text_vcenter(g, FONT_UI, 11, 294, ry + 17, r_tag, t_col, 245, ALIGN_RIGHT);
 
-            if (!cfg_busy)
+            if (!cfg_busy && !scanning)
                 gfx_hit_add(g, 18, ry, 284, 36, ACT_CHPROBE_SELECT_CH, (bt << 16) | it->ch);
             r_idx++;
         }
         y += list_h + 12;
+    } else if (scanning) {
+        static const int sk_2g[5] = { 1, 3, 6, 9, 11 };
+        static const int sk_5g[8] = { 36, 40, 44, 48, 149, 153, 157, 161 };
+        static const int sk_6g[6] = { 5, 21, 37, 53, 69, 85 };
+        const int *sk_chs = (bt == 0) ? sk_2g : ((bt == 1) ? sk_5g : sk_6g);
+        int sk_n = (bt == 0) ? 5 : ((bt == 1) ? 8 : 6);
+        int list_h = 40 + sk_n * 40;
+
+        gfx_glass_card(g, 10, y, 300, list_h, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 19, "正在逐信道采样周边射频信标与底噪...",
+                         th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255), 240, ALIGN_LEFT);
+
+        float sweep_pos = fmodf((float)el_ms * 0.0055f, (float)sk_n);
+        for (int k = 0; k < sk_n; k++) {
+            int ry = y + 34 + k * 40;
+            int is_cur = (sk_chs[k] == cur_ch);
+            float d = fabsf((float)k - sweep_pos);
+            if (sk_n > 2 && ((float)sk_n - d) < d)
+                d = (float)sk_n - d;
+            float glow = (d < 1.25f) ? (1.0f - d / 1.25f) : 0.0f;
+
+            gfx_col_t r_bg = (glow > 0.05f) ? RGB(56, 189, 248) : (is_cur ? RGB(37, 99, 235) : RGB(255, 255, 255));
+            int r_ba = (glow > 0.05f) ? (20 + (int)(glow * 52.0f)) : (is_cur ? 40 : 14);
+            int r_sa = (glow > 0.05f) ? (38 + (int)(glow * 105.0f)) : (is_cur ? 80 : 22);
+            gfx_round_rect(g, 18, ry, 284, 34, 10, r_bg, r_ba, r_bg, r_sa);
+
+            snprintf(buf, sizeof(buf), "CH %d", sk_chs[k]);
+            gfx_text_vcenter(g, FONT_UI, 12, 26, ry + 17, buf,
+                             is_cur ? RGB(147, 197, 253) : th->txt_main, 255, ALIGN_LEFT);
+
+            gfx_round_rect(g, 74, ry + 13, 92, 8, 4,
+                           th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                           th->is_light ? 20 : 26, 0, 0);
+            float wv = 0.5f + 0.5f * sinf((float)now_ms * 0.0075f + (float)k * 0.85f);
+            int fw = 18 + (int)(wv * 54.0f);
+            gfx_round_rect(g, 74, ry + 13, fw, 8, 4, RGB(59, 130, 246),
+                           (int)(85.0f + glow * 150.0f), 0, 0);
+
+            gfx_text_vcenter(g, FONT_UI, 11, 174, ry + 17,
+                             (glow > 0.35f) ? "CCA 采样中" : "等待采样...",
+                             th->txt_muted, 225, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 11, 294, ry + 17,
+                             (glow > 0.35f) ? "扫描中" : (is_cur ? "当前" : "--"),
+                             (glow > 0.35f) ? (th->is_light ? RGB(37, 99, 235) : RGB(125, 211, 252)) : th->txt_muted,
+                             240, ALIGN_RIGHT);
+        }
+        y += list_h + 12;
+    }
+
+    return y + 6;
+}
+
+static void draw_rep_sig_bars(gfx_ctx_t *g, int x, int y_bot, int dbm, const gfx_theme_t *th)
+{
+    int bars = (dbm >= -58) ? 4 : ((dbm >= -68) ? 3 : ((dbm >= -78) ? 2 : 1));
+    gfx_col_t c = (bars >= 3) ? th->ok : ((bars == 2) ? th->warn : th->txt_muted);
+    int off_a = th->is_light ? 26 : 36;
+    for (int k = 0; k < 4; k++) {
+        int bh = 4 + k * 3; /* 4, 7, 10, 13 */
+        int on = (k < bars);
+        gfx_round_rect(g, x + k * 4, y_bot - bh, 3, bh, 1, c, on ? 240 : off_a, 0, 0);
+    }
+}
+
+static const char *rep_enc_short(const char *enc)
+{
+    if (!enc || !enc[0]) return "WPA2/3";
+    if (!strcmp(enc, "none")) return "开放";
+    if (strstr(enc, "sae-mixed")) return "WPA2/3";
+    if (strstr(enc, "sae")) return "WPA3";
+    return "WPA2";
+}
+
+static int draw_sub_wifi_rep(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[128], fit[96];
+    int y = 70;
+    int rep_pend = ms_before(now_ms, s->rep_pend_until);
+    int apb_busy = rep_pend && (s->rep_pend_ap_band[0] != '\0');
+    int tog_busy = rep_pend && !apb_busy;
+    int scanning = s->rep_scanning || ms_before(now_ms, s->rep_scan_pend_until);
+    uint32_t el_ms = (scanning && s->rep_scan_cmd_ms && now_ms >= s->rep_scan_cmd_ms)
+                     ? (now_ms - s->rep_scan_cmd_ms) : 0u;
+
+    /* Card 1: Repeater Master Switch & Live Upstream Status (h=112) */
+    gfx_glass_card(g, 10, y, 300, 112, 16, s->rep_enabled || rep_pend);
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 23, "无线中继 (WISP)", th->txt_main, 255, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 260, y + 13, 38, 20, s->rep_enabled, tog_busy, now_ms);
+    gfx_hit_add(g, 16, y + 6, 288, 36, ACT_REP_TOGGLE, 0);
+
+    gfx_fill_rect(g, 22, y + 44, 276, 1,
+                  th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255),
+                  th->is_light ? 16 : 20);
+
+    if (tog_busy) {
+        gfx_spinner(g, 31.0f, (float)(y + 66), 5.2f, 1.7f, now_ms, RGB(96, 165, 250));
+        gfx_text_vcenter(g, FONT_UI, 13, 46, y + 66,
+                         s->rep_enabled ? "正在连接上游热点并配置转发..." : "正在关闭中继并恢复热点...",
+                         th->txt_main, 255, ALIGN_LEFT);
+        utf8_fit_px(fit, sizeof(fit),
+                    s->rep_ssid[0] ? s->rep_ssid : "正在重新编排射频接口 (约 5 秒)",
+                    FONT_UI, 11, 248);
+        gfx_text_vcenter(g, FONT_UI, 11, 46, y + 90, fit,
+                         th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255), 240, ALIGN_LEFT);
+    } else if (s->rep_enabled) {
+        const char *st_lbl = (s->rep_state == 1) ? "已联网" :
+                             (s->rep_subnet_conflict ? "网段冲突" :
+                             (s->rep_connected ? "获取地址" : "连接中"));
+        gfx_col_t st_col = (s->rep_state == 1) ? th->ok :
+                           (s->rep_subnet_conflict ? th->bad : th->warn);
+        int pw = gfx_text_width(FONT_UI, 11, st_lbl) + 16;
+        gfx_round_rect(g, 298 - pw, y + 56, pw, 20, 10, st_col, 36, st_col, 85);
+        gfx_text_vcenter(g, FONT_UI, 11, 298 - pw / 2, y + 66, st_lbl, st_col, 255, ALIGN_CENTER);
+
+        utf8_fit_px(fit, sizeof(fit), s->rep_ssid[0] ? s->rep_ssid : "上游热点", FONT_UI, 14, 266 - pw);
+        gfx_text_vcenter(g, FONT_UI, 14, 22, y + 66, fit, th->txt_main, 255, ALIGN_LEFT);
+
+        if (s->rep_state == 1) {
+            int sig = s->rep_has_sig ? s->rep_sig_dbm : -60;
+            if (s->rep_band[0] && s->rep_channel > 0 && s->rep_ipv4[0])
+                snprintf(buf, sizeof(buf), "%s CH%d · %ddBm · IP %s",
+                         s->rep_band, s->rep_channel, sig, s->rep_ipv4);
+            else if (s->rep_ipv4[0])
+                snprintf(buf, sizeof(buf), "信号 %d dBm · 上游 IP %s", sig, s->rep_ipv4);
+            else
+                snprintf(buf, sizeof(buf), "上游信号 %d dBm · 中继转发已就绪", sig);
+        } else if (s->rep_subnet_conflict) {
+            snprintf(buf, sizeof(buf), "上游与本机 LAN 网段冲突，请在后台修改网段");
+        } else if (s->rep_connected) {
+            snprintf(buf, sizeof(buf), "已关联上游热点，正在获取 DHCP 地址...");
+        } else if (!strcmp(s->rep_wpa_state, "4WAY_HANDSHAKE") || !strcmp(s->rep_wpa_state, "AUTHENTICATING")) {
+            snprintf(buf, sizeof(buf), "正在验证密码与四次握手（若超时请点下方重输）");
+        } else {
+            snprintf(buf, sizeof(buf), "未连接上游热点 · 正在后台自动搜索重连");
+        }
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 276);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 91, fit, th->txt_muted, 240, ALIGN_LEFT);
+    } else {
+        if (s->rep_ssid[0]) {
+            snprintf(buf, sizeof(buf), "上次中继：%s", s->rep_ssid);
+            utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 13, 274);
+            gfx_text_vcenter(g, FONT_UI, 13, 22, y + 66, fit, th->txt_sub, 245, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 11, 22, y + 90, "开启上方开关直接重连，或点击下方热点切换",
+                             th->txt_muted, 230, ALIGN_LEFT);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 13, 22, y + 66, "暂未配置上游 Wi-Fi 热点", th->txt_sub, 245, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 11, 22, y + 90, "点击下方扫描列表中的热点即可接入无线中继",
+                             th->txt_muted, 230, ALIGN_LEFT);
+        }
+    }
+    y += 120;
+
+    /* Card 2: Local Hotspot Broadcast Band During Repeater (h=76) */
+    int show_6g = (s->wf_en[2] || !strcasecmp(s->rep_ap_band, "6g") ||
+                   (s->wifi_country[0] && strcmp(s->wifi_country, "CN") != 0));
+    int ab_cnt = show_6g ? 3 : 2;
+    int cur_ab = !strcasecmp(s->rep_ap_band, "2g") ? 0 : (!strcasecmp(s->rep_ap_band, "6g") ? 2 : 1);
+    if (cur_ab >= ab_cnt) cur_ab = 1;
+
+    gfx_glass_card(g, 10, y, 300, 76, 16, apb_busy);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "中继时本机热点频段", th->txt_main, 255, ALIGN_LEFT);
+    if (apb_busy) {
+        gfx_spinner(g, 252.0f, (float)(y + 19), 4.5f, 1.5f, now_ms, RGB(96, 165, 250));
+        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 19, "切换中", RGB(118, 182, 255), 245, ALIGN_RIGHT);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 19, "单频并发转发", th->txt_muted, 225, ALIGN_RIGHT);
+    }
+
+    static const char *const ab_lbl2[2] = { "2.4G 热点", "5G 热点" };
+    static const char *const ab_lbl3[3] = { "2.4G", "5G", "6G" };
+    for (int i = 0; i < ab_cnt; i++) {
+        int bw = (ab_cnt == 3) ? 88 : 136;
+        int bx = 20 + i * ((ab_cnt == 3) ? 96 : 144);
+        int on = (cur_ab == i);
+        gfx_round_rect(g, bx, y + 36, bw, 28, 9,
+                       on ? RGB(37, 99, 235) : RGB(255, 255, 255), on ? 232 : 20,
+                       on ? RGB(96, 165, 250) : RGB(255, 255, 255), on ? 85 : 28);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + bw / 2, y + 50,
+                         (ab_cnt == 3) ? ab_lbl3[i] : ab_lbl2[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        if (!rep_pend)
+            gfx_hit_add(g, bx - 2, y + 34, bw + 4, 32, ACT_REP_AP_BAND, i);
+    }
+    y += 84;
+
+    /* Card 3: Nearby Wi-Fi Hotspots List (with 60 FPS Scanning Radar Sweep) */
+    if (s->rep_net_n > 0) {
+        int list_h = 38 + s->rep_net_n * 46 + 4;
+        gfx_glass_card(g, 10, y, 300, list_h, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 19,
+                         scanning ? "正在刷新周边热点信号与加密信息..." : "周边可用 Wi-Fi（点击连接 · 已存热点免密切换）",
+                         scanning ? (th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255)) : th->txt_muted,
+                         240, ALIGN_LEFT);
+
+        float sweep_pos = scanning ? fmodf((float)el_ms * 0.0055f, (float)s->rep_net_n) : -10.0f;
+        for (int i = 0; i < s->rep_net_n; i++) {
+            const u60_rep_net_t *rn = &s->rep_nets[i];
+            int ry = y + 34 + i * 46;
+            int is_cur  = (s->rep_enabled && s->rep_ssid[0] && !strcmp(rn->ssid, s->rep_ssid));
+            int is_open = (!strcmp(rn->encryption, "none"));
+
+            float d = fabsf((float)i - sweep_pos);
+            if (s->rep_net_n > 2 && ((float)s->rep_net_n - d) < d)
+                d = (float)s->rep_net_n - d;
+            float glow = (scanning && d < 1.3f) ? (1.0f - d / 1.3f) : 0.0f;
+
+            gfx_col_t r_bg = is_cur ? ((s->rep_state == 1) ? th->ok : RGB(37, 99, 235))
+                                    : (rn->saved ? RGB(59, 130, 246) : RGB(255, 255, 255));
+            int r_ba = is_cur ? 36 : (rn->saved ? 24 : 16);
+            int r_sa = is_cur ? 85 : (rn->saved ? 48 : 24);
+            if (glow > 0.04f) {
+                r_bg = RGB(56, 189, 248);
+                r_ba = 20 + (int)(glow * 50.0f);
+                r_sa = 38 + (int)(glow * 102.0f);
+            }
+            gfx_round_rect(g, 18, ry, 284, 40, 10, r_bg, r_ba, r_bg, r_sa);
+
+            draw_rep_sig_bars(g, 25, ry + 27, rn->signal_dbm, th);
+
+            utf8_fit_px(fit, sizeof(fit), rn->ssid, FONT_UI, 13, 184);
+            gfx_text_vcenter(g, FONT_UI, 13, 47, ry + 13, fit,
+                             is_cur ? (th->is_light ? RGB(16, 185, 129) : RGB(167, 243, 208)) : th->txt_main,
+                             255, ALIGN_LEFT);
+
+            if (rn->channel > 0)
+                snprintf(buf, sizeof(buf), "%s CH%d · %ddBm · %s",
+                         rn->band[0] ? rn->band : "Wi-Fi", rn->channel, rn->signal_dbm, rep_enc_short(rn->encryption));
+            else
+                snprintf(buf, sizeof(buf), "%s · %ddBm · %s",
+                         rn->band[0] ? rn->band : "Wi-Fi", rn->signal_dbm, rep_enc_short(rn->encryption));
+            gfx_text_vcenter(g, FONT_UI, 10, 47, ry + 29, buf, th->txt_muted, 235, ALIGN_LEFT);
+
+            const char *r_tag;
+            gfx_col_t t_col;
+            if (scanning && glow > 0.35f) {
+                r_tag = "刷新中";
+                t_col = th->is_light ? RGB(37, 99, 235) : RGB(125, 211, 252);
+            } else if (is_cur) {
+                r_tag = (s->rep_state == 1) ? "已连接" : "连接中";
+                t_col = (s->rep_state == 1) ? th->ok : th->warn;
+            } else if (rn->saved) {
+                r_tag = "已保存";
+                t_col = th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255);
+            } else if (is_open) {
+                r_tag = "免密连接";
+                t_col = th->ok;
+            } else {
+                r_tag = "连接";
+                t_col = th->txt_sub;
+            }
+            gfx_text_vcenter(g, FONT_UI, 11, 286, ry + 20, r_tag, t_col, 245, ALIGN_RIGHT);
+            gfx_chevron_right(g, 293.0f, (float)(ry + 20), 3.0f, t_col, 205);
+
+            if (!scanning && !tog_busy)
+                gfx_hit_add(g, 18, ry, 284, 42, ACT_REP_NET_TAP, i);
+        }
+        y += list_h + 12;
+    } else if (scanning) {
+        int sk_n = 4;
+        int list_h = 38 + sk_n * 46 + 4;
+        gfx_glass_card(g, 10, y, 300, list_h, 16, 0);
+
+        gfx_col_t eq_c = th->is_light ? RGB(37, 99, 235) : RGB(56, 189, 248);
+        for (int k = 0; k < 4; k++) {
+            float wv = 0.5f + 0.5f * sinf((float)now_ms * 0.0095f + (float)k * 1.1f);
+            int bh = 5 + (int)(wv * 9.0f + 0.5f);
+            gfx_round_rect(g, 22 + k * 4, y + 19 - bh / 2, 2, bh, 1, eq_c, 240, 0, 0);
+        }
+        gfx_text_vcenter(g, FONT_UI, 11, 42, y + 19, "正在扫描周边 2.4G / 5G / 6G 热点...",
+                         th->is_light ? RGB(37, 99, 235) : RGB(118, 182, 255), 245, ALIGN_LEFT);
+
+        float sweep_pos = fmodf((float)el_ms * 0.0055f, (float)sk_n);
+        static const char *const sk_bands[4] = { "5G 频段", "2.4G 频段", "5G DFS 频段", "6G PSC 频段" };
+        for (int k = 0; k < sk_n; k++) {
+            int ry = y + 34 + k * 46;
+            float d = fabsf((float)k - sweep_pos);
+            if ((float)sk_n - d < d) d = (float)sk_n - d;
+            float glow = (d < 1.25f) ? (1.0f - d / 1.25f) : 0.0f;
+
+            gfx_col_t r_bg = (glow > 0.05f) ? RGB(56, 189, 248) : RGB(255, 255, 255);
+            int r_ba = (glow > 0.05f) ? (20 + (int)(glow * 48.0f)) : 14;
+            int r_sa = (glow > 0.05f) ? (36 + (int)(glow * 98.0f)) : 22;
+            gfx_round_rect(g, 18, ry, 284, 40, 10, r_bg, r_ba, r_bg, r_sa);
+
+            draw_rep_sig_bars(g, 25, ry + 27, (glow > 0.35f) ? -55 : -82, th);
+            gfx_text_vcenter(g, FONT_UI, 12, 47, ry + 13, sk_bands[k], th->txt_sub, 240, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 10, 47, ry + 29,
+                             (glow > 0.35f) ? "正在监听信标帧与加密套件..." : "等待信道轮询...",
+                             th->txt_muted, 220, ALIGN_LEFT);
+            gfx_text_vcenter(g, FONT_UI, 11, 294, ry + 20,
+                             (glow > 0.35f) ? "扫描中" : "--",
+                             (glow > 0.35f) ? eq_c : th->txt_muted, 240, ALIGN_RIGHT);
+        }
+        y += list_h + 12;
+    } else {
+        gfx_glass_card(g, 10, y, 300, 86, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 32, "暂未发现周边 Wi-Fi 热点", th->txt_sub, 245, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 54, "点击此处或右上角「扫描」搜索附近路由器", th->txt_muted, 225, ALIGN_CENTER);
+        gfx_hit_add(g, 10, y, 300, 86, ACT_REP_SCAN, 0);
+        y += 96;
     }
 
     return y + 6;
@@ -5816,7 +6229,14 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_BANDLOCK:  title = "频段锁定"; break;
     case SUB_NETMODE:   title = "网络设置"; break;
     case SUB_NETCTL:    title = "网络控制"; break;
-    case SUB_WIFI_CFG:  title = "功率与国家地区"; break;
+    case SUB_WIFI_CFG:  title = "无线调节"; break;
+    case SUB_WIFI_REP:
+        title = "无线中继";
+        if (!s->rep_scanning && !ms_before(now_ms, s->rep_scan_pend_until)) {
+            rtag = "扫描";
+            ract = ACT_REP_SCAN;
+        }
+        break;
     case SUB_WIFI_CHAN:
         title = "信道探测";
         if (!s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until)) {
@@ -5880,6 +6300,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   end_y = draw_sub_netmode(g, s, nv, now_ms, th); break;
     case SUB_NETCTL:    end_y = draw_sub_netctl(g, s, now_ms, th); break;
     case SUB_WIFI_CFG:  end_y = draw_sub_wifi_cfg(g, s, now_ms, th); break;
+    case SUB_WIFI_REP:  end_y = draw_sub_wifi_rep(g, s, now_ms, th); break;
     case SUB_WIFI_CHAN: end_y = draw_sub_wifi_chan(g, s, nv, now_ms, th); break;
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
     case SUB_CARRIERS:  end_y = draw_sub_carriers(g, s, th); break;
@@ -5905,6 +6326,17 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     gfx_set_offset(g, 0, 0);
     gfx_reset_clip(g);
     draw_sub_header(g, title, rtag, ract, th);
+    if ((nv->subpage == SUB_WIFI_CHAN &&
+         (s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until))) ||
+        (nv->subpage == SUB_WIFI_REP &&
+         (s->rep_scanning || ms_before(now_ms, s->rep_scan_pend_until)))) {
+        int pw = 68, px = 310 - 68;
+        gfx_col_t pc = th->is_light ? RGB(37, 99, 235) : RGB(147, 197, 253);
+        gfx_round_rect(g, px, 34, pw, 24, 12, RGB(59, 130, 246),
+                       th->is_light ? 38 : 65, RGB(96, 165, 250), 115);
+        gfx_spinner(g, (float)(px + 13), 46.0f, 4.8f, 1.6f, now_ms, pc);
+        gfx_text_vcenter(g, FONT_UI, 11, px + 43, 46, "扫描中", pc, 255, ALIGN_CENTER);
+    }
 }
 
 /* ============================================================================
@@ -6060,6 +6492,161 @@ static void draw_apn_kb_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms,
 
     gfx_text_vcenter(g, FONT_UI, 10, 160, 392,
                      "若专网卡需配置 PAP/CHAP 账号密码，可在网页后台进一步设置",
+                     th->txt_muted, 215, ALIGN_CENTER);
+}
+
+static void draw_rep_kb_modal(gfx_ctx_t *g, const ui_nav_t *nv, uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96], fit[80];
+    int klen = (int)strlen(nv->rep_edit_buf);
+
+    gfx_set_offset(g, 0, 0);
+    gfx_reset_clip(g);
+    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 14), 228);
+    gfx_hit_clear(g);
+    gfx_hit_add(g, 0, 0, GFX_W, GFX_H, ACT_REP_KB_CANCEL, 0);
+
+    gfx_glass_card(g, 4, 28, 312, 420, 20, 0);
+    gfx_hit_add(g, 4, 28, 312, 420, ACT_NONE, 0);
+
+    utf8_fit_px(fit, sizeof(fit), nv->rep_kb_ssid[0] ? nv->rep_kb_ssid : "连接中继热点", FONT_UI, 15, 206);
+    gfx_text_vcenter(g, FONT_UI, 15, 16, 49, fit, th->txt_main, 255, ALIGN_LEFT);
+    snprintf(buf, sizeof(buf), "%s · %s",
+             nv->rep_kb_band[0] ? nv->rep_kb_band : "Wi-Fi",
+             rep_enc_short(nv->rep_kb_enc));
+    gfx_text_vcenter(g, FONT_UI, 11, 304, 49, buf, th->txt_muted, 230, ALIGN_RIGHT);
+
+    /* Password Input Box */
+    gfx_round_rect(g, 12, 65, 296, 36, 10, RGB(8, 12, 22), th->is_light ? 30 : 175, RGB(96, 165, 250), 125);
+    if (klen > 0) {
+        char disp_s[196];
+        if (nv->rep_kb_reveal) {
+            snprintf(disp_s, sizeof(disp_s), "%s", nv->rep_edit_buf);
+        } else {
+            size_t o = 0;
+            for (int i = 0; i < klen && o + 4 < sizeof(disp_s); i++) {
+                memcpy(disp_s + o, "•", strlen("•"));
+                o += strlen("•");
+            }
+            disp_s[o] = '\0';
+        }
+        utf8_fit_px(fit, sizeof(fit), disp_s, FONT_UI, 14, 202);
+        int tw = gfx_text_vcenter(g, FONT_UI, 14, 20, 83, fit, th->txt_main, 255, ALIGN_LEFT);
+        if (((now_ms / 500u) & 1u) == 0u)
+            gfx_fill_rect(g, 22 + tw, 74, 2, 18, RGB(96, 165, 250), 245);
+
+        gfx_icon_eye(g, 245, 83, nv->rep_kb_reveal, th->txt_sub);
+        gfx_hit_add(g, 228, 66, 32, 34, ACT_REP_KB_EYE, 0);
+
+        gfx_round_rect(g, 263, 71, 39, 24, 8, RGB(255, 255, 255), 28, 0, 0);
+        gfx_text_vcenter(g, FONT_UI, 11, 282, 83, "清空", th->txt_sub, 245, ALIGN_CENTER);
+        gfx_hit_add(g, 260, 66, 46, 34, ACT_REP_KB_CLR, 0);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 12, 20, 83,
+                         nv->rep_kb_saved ? "留空直接连接，或输入新密码覆盖" : "请输入 8~63 位 Wi-Fi 密码",
+                         th->txt_muted, 215, ALIGN_LEFT);
+        if (((now_ms / 500u) & 1u) == 0u)
+            gfx_fill_rect(g, 18, 74, 2, 18, RGB(96, 165, 250), 245);
+    }
+
+    /* Quick Symbol / Saved Profile Bar (y=108) */
+    if (nv->rep_kb_saved && klen == 0) {
+        gfx_round_rect(g, 12, 108, 86, 24, 8, th->bad, 34, th->bad, 80);
+        gfx_text_vcenter(g, FONT_UI, 11, 55, 120, "忘记已存密码", th->bad, 250, ALIGN_CENTER);
+        gfx_hit_add(g, 10, 105, 92, 30, ACT_REP_KB_FORGET, 0);
+        gfx_text_vcenter(g, FONT_UI, 11, 302, 120, "已保存密码 · 可直接连接",
+                         th->is_light ? RGB(37, 99, 235) : RGB(147, 197, 253), 240, ALIGN_RIGHT);
+    } else {
+        static const char q_syms[4] = { '@', '_', '-', '!' };
+        for (int i = 0; i < 4; i++) {
+            int qx = 12 + i * 44;
+            char qs[4] = { q_syms[i], 0, 0, 0 };
+            gfx_round_rect(g, qx, 108, 38, 24, 8, RGB(59, 130, 246), 42, RGB(96, 165, 250), 65);
+            gfx_text_vcenter(g, FONT_UI, 13, qx + 19, 120, qs,
+                             th->is_light ? RGB(37, 99, 235) : RGB(147, 197, 253), 255, ALIGN_CENTER);
+            gfx_hit_add(g, qx - 2, 106, 42, 28, ACT_REP_KB_CHAR, (unsigned char)q_syms[i]);
+        }
+        snprintf(buf, sizeof(buf), klen > 0 ? "已输入 %d 位%s" : "支持字母 / 数字 / 全符号",
+                 klen, (klen < 8) ? " (至少8位)" : "");
+        gfx_text_vcenter(g, FONT_UI, 11, 302, 120, buf,
+                         (klen >= 8) ? th->ok : ((klen > 0) ? th->warn : th->txt_muted),
+                         235, ALIGN_RIGHT);
+    }
+
+    /* 3-Mode Full ASCII Keyboard: 0=abc, 1=ABC, 2=#+= */
+    static const char *const rows_m0[3] = { "1234567890", "qwertyuiop", "asdfghjkl." };
+    static const char *const rows_m1[3] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL@" };
+    static const char *const rows_m2[3] = { "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?" };
+    int km = (nv->rep_kb_mode >= 0 && nv->rep_kb_mode <= 2) ? nv->rep_kb_mode : 0;
+    const char *const *rk = (km == 2) ? rows_m2 : ((km == 1) ? rows_m1 : rows_m0);
+
+    for (int r = 0; r < 3; r++) {
+        int ky = 140 + r * 44;
+        for (int c = 0; c < 10; c++) {
+            int kx = 7 + c * 31;
+            char ch = rk[r][c];
+            char ks[4] = { ch, 0, 0, 0 };
+            gfx_round_rect(g, kx, ky, 28, 38, 8, RGB(255, 255, 255), 30, RGB(255, 255, 255), 38);
+            gfx_text_vcenter(g, (km != 2 && r == 0) ? FONT_NUM : FONT_UI, 15,
+                             kx + 14, ky + 19, ks, th->txt_main, 255, ALIGN_CENTER);
+            gfx_hit_add(g, kx - 1, ky - 2, 30, 42, ACT_REP_KB_CHAR, (unsigned char)ch);
+        }
+    }
+
+    /* Row 3: Mode Switch [ABC / #+= / abc] + keys / space + [⌫] */
+    int r3y = 272;
+    const char *m_lbl = (km == 0) ? "ABC" : ((km == 1) ? "#+=" : "abc");
+    gfx_round_rect(g, 7, r3y, 38, 38, 8,
+                   (km > 0) ? RGB(59, 130, 246) : RGB(255, 255, 255),
+                   (km > 0) ? 215 : 32, RGB(255, 255, 255), 38);
+    gfx_text_vcenter(g, FONT_UI, 11, 26, r3y + 19, m_lbl,
+                     (km > 0) ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 5, r3y - 2, 42, 42, ACT_REP_KB_MODE, 0);
+
+    if (km < 2) {
+        const char *r3_chars = (km == 1) ? "ZXCVBNM-" : "zxcvbnm_";
+        for (int c = 0; c < 8; c++) {
+            int kx = 48 + c * 28;
+            char ch = r3_chars[c];
+            char ks[4] = { ch, 0, 0, 0 };
+            gfx_round_rect(g, kx, r3y, 25, 38, 8, RGB(255, 255, 255), 30, RGB(255, 255, 255), 38);
+            gfx_text_vcenter(g, FONT_UI, 15, kx + 12, r3y + 19, ks, th->txt_main, 255, ALIGN_CENTER);
+            gfx_hit_add(g, kx - 1, r3y - 2, 27, 42, ACT_REP_KB_CHAR, (unsigned char)ch);
+        }
+    } else {
+        static const char sym_extra[2] = { '`', '~' };
+        for (int c = 0; c < 2; c++) {
+            int kx = 48 + c * 30;
+            char ks[4] = { sym_extra[c], 0, 0, 0 };
+            gfx_round_rect(g, kx, r3y, 27, 38, 8, RGB(255, 255, 255), 30, RGB(255, 255, 255), 38);
+            gfx_text_vcenter(g, FONT_UI, 15, kx + 13, r3y + 19, ks, th->txt_main, 255, ALIGN_CENTER);
+            gfx_hit_add(g, kx - 1, r3y - 2, 29, 42, ACT_REP_KB_CHAR, (unsigned char)sym_extra[c]);
+        }
+        gfx_round_rect(g, 108, r3y, 160, 38, 8, RGB(255, 255, 255), 30, RGB(255, 255, 255), 38);
+        gfx_text_vcenter(g, FONT_UI, 12, 188, r3y + 19, "空格 Space", th->txt_sub, 240, ALIGN_CENTER);
+        gfx_hit_add(g, 106, r3y - 2, 164, 42, ACT_REP_KB_CHAR, (unsigned char)' ');
+    }
+
+    gfx_round_rect(g, 272, r3y, 41, 38, 8, RGB(255, 255, 255), 34, RGB(255, 255, 255), 40);
+    gfx_icon_backspace(g, 292.5f, (float)(r3y + 19), th->txt_main, 250);
+    gfx_hit_add(g, 270, r3y - 2, 44, 42, ACT_REP_KB_DEL, 0);
+
+    /* Bottom Action Buttons: [取消] | [免密直接连接 / 连接中继] */
+    gfx_round_rect(g, 12, 322, 142, 40, 12, RGB(255, 255, 255), 28, RGB(255, 255, 255), 38);
+    gfx_text_vcenter(g, FONT_UI, 14, 83, 342, "取消", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 10, 320, 146, 44, ACT_REP_KB_CANCEL, 0);
+
+    int can_conn = (klen >= 8) || (nv->rep_kb_saved && klen == 0);
+    gfx_round_rect(g, 166, 322, 142, 40, 12,
+                   can_conn ? RGB(59, 130, 246) : RGB(71, 85, 105),
+                   can_conn ? 240 : 135, RGB(255, 255, 255), 45);
+    gfx_text_vcenter(g, FONT_UI, 14, 237, 342,
+                     (nv->rep_kb_saved && klen == 0) ? "免密直接连接" : "连接中继",
+                     RGB(255, 255, 255), can_conn ? 255 : 185, ALIGN_CENTER);
+    gfx_hit_add(g, 164, 320, 146, 44, ACT_REP_KB_SAVE, 0);
+
+    gfx_text_vcenter(g, FONT_UI, 10, 160, 386,
+                     "接入上游热点后将自动保存配置，本机同步保留单频 Wi-Fi 热点",
                      th->txt_muted, 215, ALIGN_CENTER);
 }
 
@@ -6277,6 +6864,9 @@ static void navigate_packed_target(ui_nav_t *nv, u60_state_t *s, int param, uint
             state_act_ip_check(s, now_ms);
         } else if (sub == SUB_LATENCY && !(s->lat_loading && ms_before(now_ms, s->lat_pend_until))) {
             state_act_latency_check(s, now_ms);
+        } else if (sub == SUB_WIFI_REP && !s->rep_scanning && !ms_before(now_ms, s->rep_scan_pend_until) &&
+                   (s->rep_net_n == 0 || s->rep_scan_done_ms == 0 || (now_ms - s->rep_scan_done_ms) > 60000u)) {
+            state_act_rep_scan(s, now_ms);
         }
     } else if (param >= 0 && param < NUM_PAGES) {
         nv->page = param;
@@ -6440,6 +7030,7 @@ static void render_frame(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, int d
 
     if (nv->qr_modal) draw_qr_modal(g, s, nv, th);
     if (nv->apn_kb_open) draw_apn_kb_modal(g, nv, now_ms, th);
+    if (nv->rep_kb_open) draw_rep_kb_modal(g, nv, now_ms, th);
     if (nv->pwr_sheet) draw_power_sheet(g, nv, now_ms, th);
     if (is_voice_call_active(s)) draw_call_modal(g, s, now_ms, th);
 
@@ -6518,12 +7109,18 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             state_act_ip_check(s, now_ms);
         if (param == SUB_LATENCY && !(s->lat_loading && ms_before(now_ms, s->lat_pend_until)))
             state_act_latency_check(s, now_ms);
+        if (param == SUB_WIFI_REP) {
+            if (!s->rep_scanning && !ms_before(now_ms, s->rep_scan_pend_until) &&
+                (s->rep_net_n == 0 || s->rep_scan_done_ms == 0 || (now_ms - s->rep_scan_done_ms) > 60000u))
+                state_act_rep_scan(s, now_ms);
+        }
         if (param == SUB_WIFI_CHAN) {
             int btab = nv->wifi_band_tab;
             int en_bands[3];
             (void)get_enabled_wifi_bands(s, en_bands, &btab);
             nv->chprobe_band_tab = btab;
-            if (s->chprobe_n == 0 && !s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until))
+            if (!s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until) &&
+                (s->chprobe_n == 0 || s->chprobe_done_ms == 0 || (now_ms - s->chprobe_done_ms) > 45000u))
                 state_act_wifi_chan_probe(s, now_ms);
         }
         break;
@@ -6642,6 +7239,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         nv->pwr_sheet = 0;
         nv->pwr_arm_act = 0;
         nv->apn_kb_open = 0;
+        nv->rep_kb_open = 0;
         break;
     case ACT_REVEAL_KEY:
         nv->reveal_key = !nv->reveal_key;
@@ -6916,6 +7514,113 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
                 snprintf(msg, sizeof(msg), s->wf_en[bt] ? "正在切换至 CH %d..." : "已预设信道为 CH %d", ch);
                 show_toast(nv, msg, now_ms);
             }
+        }
+        break;
+    }
+    case ACT_REP_TOGGLE: {
+        if (!s->rep_enabled && !s->rep_ssid[0]) {
+            if (!s->rep_scanning && !ms_before(now_ms, s->rep_scan_pend_until))
+                state_act_rep_scan(s, now_ms);
+            show_toast(nv, "请先在下方列表选择要中继的 Wi-Fi", now_ms);
+            break;
+        }
+        int next = !s->rep_enabled;
+        state_act_rep_toggle(s, next, now_ms);
+        show_toast(nv, next ? "正在开启无线中继..." : "正在关闭无线中继并恢复热点...", now_ms);
+        break;
+    }
+    case ACT_REP_SCAN:
+        state_act_rep_scan(s, now_ms);
+        show_toast(nv, "正在扫描周边可用 Wi-Fi 热点...", now_ms);
+        break;
+    case ACT_REP_AP_BAND: {
+        static const char *const ab_keys[3] = { "2g", "5g", "6g" };
+        static const char *const ab_names[3] = { "2.4G", "5G", "6G" };
+        if (param >= 0 && param <= 2) {
+            if (s->rep_ap_band[0] && !strcasecmp(s->rep_ap_band, ab_keys[param])) {
+                show_toast(nv, "当前已设为该中继热点频段", now_ms);
+            } else {
+                state_act_rep_ap_band(s, ab_keys[param], now_ms);
+                char msg[64];
+                snprintf(msg, sizeof(msg), s->rep_enabled ? "正在将本机中继热点切至 %s..." : "已预设中继时本机热点为 %s",
+                         ab_names[param]);
+                show_toast(nv, msg, now_ms);
+            }
+        }
+        break;
+    }
+    case ACT_REP_NET_TAP: {
+        if (param < 0 || param >= s->rep_net_n) break;
+        const u60_rep_net_t *rn = &s->rep_nets[param];
+        if (!strcmp(rn->encryption, "none")) {
+            state_act_rep_connect(s, rn->ssid, "", "none", 0, "", now_ms);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "正在接入开放热点 %.28s...", rn->ssid);
+            show_toast(nv, msg, now_ms);
+        } else {
+            nv->rep_kb_open   = 1;
+            nv->rep_kb_mode   = 0;
+            nv->rep_kb_reveal = 1;
+            nv->rep_kb_saved  = rn->saved;
+            snprintf(nv->rep_kb_ssid, sizeof(nv->rep_kb_ssid), "%s", rn->ssid);
+            nv->rep_kb_bssid[0] = '\0';
+            snprintf(nv->rep_kb_band, sizeof(nv->rep_kb_band), "%s", rn->band);
+            snprintf(nv->rep_kb_enc, sizeof(nv->rep_kb_enc), "%s",
+                     rn->encryption[0] ? rn->encryption : "sae-mixed");
+            nv->rep_edit_buf[0] = '\0';
+        }
+        break;
+    }
+    case ACT_REP_KB_CANCEL:
+        nv->rep_kb_open = 0;
+        break;
+    case ACT_REP_KB_MODE:
+        nv->rep_kb_mode = (nv->rep_kb_mode + 1) % 3;
+        break;
+    case ACT_REP_KB_EYE:
+        nv->rep_kb_reveal = !nv->rep_kb_reveal;
+        break;
+    case ACT_REP_KB_CLR:
+        nv->rep_edit_buf[0] = '\0';
+        break;
+    case ACT_REP_KB_DEL: {
+        size_t l = strlen(nv->rep_edit_buf);
+        if (l > 0) nv->rep_edit_buf[l - 1] = '\0';
+        break;
+    }
+    case ACT_REP_KB_CHAR: {
+        size_t l = strlen(nv->rep_edit_buf);
+        if (l + 1 < sizeof(nv->rep_edit_buf) && l < 63 && param >= 0x20 && param < 0x7F) {
+            nv->rep_edit_buf[l] = (char)param;
+            nv->rep_edit_buf[l + 1] = '\0';
+        }
+        break;
+    }
+    case ACT_REP_KB_FORGET:
+        if (nv->rep_kb_ssid[0]) {
+            state_act_rep_forget(s, nv->rep_kb_ssid);
+            nv->rep_kb_saved = 0;
+            show_toast(nv, "已清除该热点的保存密码", now_ms);
+        }
+        break;
+    case ACT_REP_KB_SAVE: {
+        size_t l = strlen(nv->rep_edit_buf);
+        if (l == 0 && nv->rep_kb_saved) {
+            nv->rep_kb_open = 0;
+            state_act_rep_connect(s, nv->rep_kb_ssid, nv->rep_kb_bssid,
+                                  nv->rep_kb_enc, 1, "", now_ms);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "正在使用已存密码连接 %.24s...", nv->rep_kb_ssid);
+            show_toast(nv, msg, now_ms);
+        } else if (l >= 8 && l <= 63) {
+            nv->rep_kb_open = 0;
+            state_act_rep_connect(s, nv->rep_kb_ssid, nv->rep_kb_bssid,
+                                  nv->rep_kb_enc, 0, nv->rep_edit_buf, now_ms);
+            char msg[80];
+            snprintf(msg, sizeof(msg), "正在接入 %.28s...", nv->rep_kb_ssid);
+            show_toast(nv, msg, now_ms);
+        } else {
+            show_toast(nv, "Wi-Fi 密码需至少输入 8 位字符", now_ms);
         }
         break;
     }
@@ -7318,6 +8023,7 @@ static void enter_sleep_screen(gfx_ctx_t *g, drm_disp_t *disp, ui_nav_t *nv, u60
     nv->pwr_sheet = 0;
     nv->qr_modal = 0;
     nv->apn_kb_open = 0;
+    nv->rep_kb_open = 0;
     nv->pwr_arm_act = 0;
     nv->pin_edit = 0;
     nv->pin_buf[0] = 0;
@@ -8010,8 +8716,8 @@ int main(int argc, char **argv)
                         }
                         wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 1);
                         dirty = 1;
-                    } else if (nv.pwr_sheet || nv.qr_modal || nv.apn_kb_open) {
-                        nv.pwr_sheet = 0; nv.qr_modal = 0; nv.apn_kb_open = 0; dirty = 1;
+                    } else if (nv.pwr_sheet || nv.qr_modal || nv.apn_kb_open || nv.rep_kb_open) {
+                        nv.pwr_sheet = 0; nv.qr_modal = 0; nv.apn_kb_open = 0; nv.rep_kb_open = 0; dirty = 1;
                     } else {
                         t_active = 0;
                         drag_mode = 0;
@@ -8090,7 +8796,7 @@ int main(int argc, char **argv)
                 continue;
             }
 
-            int modal_top = is_voice_call_active(&st) || nv.qr_modal || nv.pwr_sheet || nv.apn_kb_open || (nv.pwr_exec_act != 0);
+            int modal_top = is_voice_call_active(&st) || nv.qr_modal || nv.pwr_sheet || nv.apn_kb_open || nv.rep_kb_open || (nv.pwr_exec_act != 0);
             int can_pull_shade = (!modal_top && !nv.in_cover && !nv.locked && !nv.pin_edit);
 
             last_input_ms = now;

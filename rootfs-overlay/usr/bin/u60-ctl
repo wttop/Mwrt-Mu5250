@@ -3296,6 +3296,54 @@ if (cmd == 'signaling') {
 	}
 	spawn_detached(`/usr/sbin/u60-wifi-mgr set-channel ${band} ${ch}`, '/tmp/u60-wifi-chan.log');
 	print(sprintf('%J\n', { ok: true, band, channel: ch }));
+} else if (cmd == 'wifi-rep-scan') {
+	spawn_detached('flock -n /tmp/u60-rep-scan.flock sh -c "rm -f /tmp/u60-rep-scan-done; /usr/sbin/u60-wifi-mgr scan > /tmp/u60-rep-scan.json.tmp && mv /tmp/u60-rep-scan.json.tmp /tmp/u60-rep-scan.json; echo 1 > /tmp/u60-rep-scan-done"', '/tmp/u60-rep-scan.log');
+	print('{"ok":true,"scanning":true}\n');
+} else if (cmd == 'wifi-rep-toggle') {
+	let en = (ARGV[1] == '1' || ARGV[1] == 'true') ? '1' : '0';
+	spawn_detached(`/usr/sbin/u60-wifi-mgr --bg repeater-toggle ${en}`, '/tmp/u60-wifi-rep.log');
+	print(sprintf('%J\n', { ok: true, enabled: (en == '1') }));
+} else if (cmd == 'wifi-rep-apband') {
+	let ab = replace(lc(trim('' + (ARGV[1] || '5g'))), /[^0-9a-z]/g, '');
+	if (ab != '2g' && ab != '5g' && ab != '6g') {
+		print('{"ok":false,"error":"invalid_ap_band"}\n');
+		exit(1);
+	}
+	fs.writefile('/tmp/.u60-rep-req.json', sprintf('%J\n', { ap_band: ab }));
+	spawn_detached('/usr/sbin/u60-wifi-mgr --bg repeater-set < /tmp/.u60-rep-req.json', '/tmp/u60-wifi-rep.log');
+	print(sprintf('%J\n', { ok: true, ap_band: ab }));
+} else if (cmd == 'wifi-rep-connect') {
+	let ssid = replace('' + (ARGV[1] || ''), /[\r\n]+/g, '');
+	let enc  = replace(lc(trim('' + (ARGV[2] || 'sae-mixed'))), /[^a-z0-9-]/g, '');
+	let use_saved = (ARGV[3] == '1' || ARGV[3] == 'true');
+	let key  = (ARGV[4] != null) ? replace('' + ARGV[4], /[\r\n]+/g, '') : '';
+	let bssid = trim('' + (ARGV[5] || ''));
+	if (length(ssid) < 1 || length(ssid) > 32) {
+		print('{"ok":false,"error":"invalid_ssid"}\n');
+		exit(1);
+	}
+	if (enc != 'none' && enc != 'psk2' && enc != 'sae' && enc != 'sae-mixed')
+		enc = 'sae-mixed';
+	let req = { enabled: true, ssid, encryption: enc };
+	if (match(bssid, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/))
+		req.bssid = lc(bssid);
+	if (use_saved && length(key) == 0)
+		req.use_saved = true;
+	else
+		req.key = key;
+	fs.writefile('/tmp/.u60-rep-req.json', sprintf('%J\n', req));
+	fs.chmod('/tmp/.u60-rep-req.json', 0600);
+	spawn_detached('sh -c "/usr/sbin/u60-wifi-mgr --bg repeater-set < /tmp/.u60-rep-req.json; rm -f /tmp/.u60-rep-req.json"', '/tmp/u60-wifi-rep.log');
+	print(sprintf('%J\n', { ok: true, ssid, enabled: true }));
+} else if (cmd == 'wifi-rep-forget') {
+	let ssid = replace('' + (ARGV[1] || ''), /[\r\n]+/g, '');
+	if (length(ssid) < 1 || length(ssid) > 32) {
+		print('{"ok":false,"error":"invalid_ssid"}\n');
+		exit(1);
+	}
+	fs.writefile('/tmp/.u60-rep-fgt.txt', ssid);
+	spawn_detached('sh -c "/usr/sbin/u60-wifi-mgr repeater-forget \\"$(cat /tmp/.u60-rep-fgt.txt)\\" >/dev/null 2>&1; rm -f /tmp/.u60-rep-fgt.txt /tmp/u60-rep-scan.json"', '/tmp/u60-wifi-rep.log');
+	print(sprintf('%J\n', { ok: true, ssid }));
 } else {
 	print('{"ok":false,"error":"unknown u60-ctl command"}\n');
 	exit(1);

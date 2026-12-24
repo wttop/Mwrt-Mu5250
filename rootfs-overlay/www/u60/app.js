@@ -2955,6 +2955,20 @@
       if (selBw && !bwList.some(([v]) => v === selBw)) {
         bwList.push([selBw, selBw]);
       }
+      const rawTx = Number(r.txpower);
+      const selTx = (Number.isFinite(rawTx) && rawTx >= 8 && rawTx <= 30) ? rawTx : 30;
+      const txList = [
+        [14, '节能 (14 dBm)'],
+        [18, '标准 (18 dBm)'],
+        [21, '均衡 (21 dBm)'],
+        [24, '增强 (24 dBm)'],
+        [27, '强劲 (27 dBm)'],
+        [30, '高功率 (30 dBm)']
+      ];
+      if (!txList.some(([v]) => v === selTx)) {
+        txList.push([selTx, `自定义 (${selTx} dBm)`]);
+        txList.sort((a, b) => a[0] - b[0]);
+      }
       return `
       <section class="card">
         <div class="row-between" style="margin-bottom:10px;">
@@ -2981,7 +2995,9 @@
           <select id="wf-bw-${k}" class="ios-select">
             ${bwList.map(([v, l]) => `<option value="${v}" ${selBw === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
           </select>
-          <input id="wf-tx-${k}" type="number" min="8" max="30" class="ios-input" value="${r.txpower || 30}" placeholder="dBm">
+          <select id="wf-tx-${k}" class="ios-select">
+            ${txList.map(([v, l]) => `<option value="${v}" ${selTx === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+          </select>
         </div>
       </section>
       `;
@@ -4776,9 +4792,9 @@
       </section>
 
       <section class="card">
-        <div class="row-between" style="margin-bottom:8px;">
-          <h3 class="sec-title" style="margin:0;">Qualcomm SDX75 IPAv6.0 + WCN7850 WDI3 硬件加速</h3>
-          <span class="badge ${!ipa.supported ? 'b-gray' : (ipa.active ? 'b-green' : (ipa.enabled ? 'b-amber' : 'b-gray'))}" id="ipa-acc-badge">${!ipa.supported ? '当前内核不支持' : (ipa.active ? 'IPAv6.0 + WDI3 运行中' : (ipa.enabled ? '待就绪' : '软件转发'))}</span>
+        <div class="row-between" style="margin-bottom:8px;flex-wrap:nowrap;">
+          <h3 class="sec-title" style="margin:0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">SDX75 IPA 硬件加速</h3>
+          <span class="badge ${!ipa.supported ? 'b-gray' : (ipa.active ? 'b-green' : (ipa.enabled ? 'b-amber' : 'b-gray'))}" id="ipa-acc-badge" style="white-space:nowrap;flex-shrink:0;">${!ipa.supported ? '当前内核不支持' : (ipa.active ? 'IPAv6.0 + WDI3 运行中' : (ipa.enabled ? '待就绪' : '软件转发'))}</span>
         </div>
         <div class="seg-bar" style="margin-bottom:8px;">
           <button class="seg-btn ${ipa.enabled !== false ? 'active' : ''} ipa-acc-btn" data-ipa="1" ${!ipa.supported ? 'disabled' : ''}>IPA 硬件加速</button>
