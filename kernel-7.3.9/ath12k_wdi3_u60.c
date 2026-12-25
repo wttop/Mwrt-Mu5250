@@ -511,6 +511,11 @@ static int ath12k_u60_wdi3_on_pipes_activated(void *priv,
 			(void)ath12k_u60_wmi_send_ipa_offload(wdi3->ap_ar[vid], vid, true);
 	}
 
+	if (READ_ONCE(dp->u60_rx_works_ready) &&
+	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
+				 msecs_to_jiffies(50));
+
 	ath12k_info(ab,
 		    "u60_wdi3: wired WBM2SW6->GSI_DB(0x%llx hp=%u) & REO2SW4->GSI_DB(0x%llx)\n",
 		    (unsigned long long)wdi3->tx_db_iova, wbm_srng->u.dst_ring.cached_hp,
@@ -538,10 +543,13 @@ static void ath12k_u60_wdi3_on_pipes_resumed(void *priv)
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	struct ath12k_u60_wdi3 *wdi3 = dp->u60_wdi3;
 
-	if (!wdi3 || !wdi3->pipes_activated)
+	if (!wdi3)
 		return;
 
 	wdi3->hif_suspended = false;
+	if (!wdi3->pipes_activated)
+		return;
+
 	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
 	    wdi3->active_ap_vdev_mask != 0) {
 		ath12k_hif_set_mhi_pinned(ab, true);
@@ -549,6 +557,10 @@ static void ath12k_u60_wdi3_on_pipes_resumed(void *priv)
 		ath12k_u60_wdi3_reserve_tcl_bank(ab);
 		ath12k_u60_wdi3_set_reo_remap(ab, true);
 	}
+	if (READ_ONCE(dp->u60_rx_works_ready) &&
+	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
+				 msecs_to_jiffies(10));
 }
 
 static void ath12k_u60_wdi3_on_pipes_deactivated(void *priv)
@@ -565,6 +577,41 @@ static void ath12k_u60_wdi3_on_pipes_deactivated(void *priv)
 	    !wdi3->hif_suspended && wdi3->active_ap_vdev_mask != 0)
 		ath12k_u60_wdi3_set_reo_remap(ab, false);
 }
+
+static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
+{
+	u32 hp, tp, rsz, esz;
+
+	if (!srng)
+		return 0;
+	esz = srng->entry_size;
+	rsz = srng->ring_size;
+	if (!esz || !rsz ||
+	    !srng->u.src_ring.hp_addr ||
+	    !srng->u.src_ring.tp_addr)
+		return 0;
+
+	hp = READ_ONCE(*srng->u.src_ring.hp_addr);
+	tp = READ_ONCE(*srng->u.src_ring.tp_addr);
+	if (unlikely(hp >= rsz || tp >= rsz))
+		return 0;
+
+	if (hp >= tp)
+		return (hp - tp) / esz;
+	return (rsz - tp + hp) / esz;
+}
+
+u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
+{
+	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
+
+	if (!wdi3 || !wdi3->rx_refill_ring.vaddr_unaligned)
+		return 0;
+
+	return ath12k_u60_srng_src_queued(
+		&wdi3->ab->hal.srng_list[wdi3->rx_refill_ring.ring_id]);
+}
+EXPORT_SYMBOL(ath12k_u60_wdi3_rx_buf2_queued);
 
 static void ath12k_u60_wdi3_dump_wlan_rings(void *priv, struct seq_file *m)
 {
@@ -596,13 +643,15 @@ static void ath12k_u60_wdi3_dump_wlan_rings(void *priv, struct seq_file *m)
 	buf2_srng = &hal->srng_list[wdi3->rx_refill_ring.ring_id];
 
 	if (!wdi3->active_ap_vdev_mask) {
-		seq_printf(m, "wlan_rxbuf_rings: buf0_entries=%u buf0_wrp=%u buf0_rdp=%u buf2_entries=%u buf2_wrp=%u buf2_rdp=%u (umac_idle=1)\n",
+		seq_printf(m, "wlan_rxbuf_rings: buf0_entries=%u buf0_wrp=%u buf0_rdp=%u buf0_q=%u buf2_entries=%u buf2_wrp=%u buf2_rdp=%u buf2_q=%u (umac_idle=1)\n",
 			   buf0_srng->num_entries,
 			   buf0_srng->u.src_ring.hp_addr ? READ_ONCE(*buf0_srng->u.src_ring.hp_addr) : 0xdeadbeefU,
 			   buf0_srng->u.src_ring.tp_addr ? READ_ONCE(*buf0_srng->u.src_ring.tp_addr) : 0xdeadbeefU,
+			   ath12k_u60_srng_src_queued(buf0_srng),
 			   buf2_srng->num_entries,
 			   buf2_srng->u.src_ring.hp_addr ? READ_ONCE(*buf2_srng->u.src_ring.hp_addr) : 0xdeadbeefU,
-			   buf2_srng->u.src_ring.tp_addr ? READ_ONCE(*buf2_srng->u.src_ring.tp_addr) : 0xdeadbeefU);
+			   buf2_srng->u.src_ring.tp_addr ? READ_ONCE(*buf2_srng->u.src_ring.tp_addr) : 0xdeadbeefU,
+			   ath12k_u60_srng_src_queued(buf2_srng));
 		return;
 	}
 
@@ -648,13 +697,15 @@ static void ath12k_u60_wdi3_dump_wlan_rings(void *priv, struct seq_file *m)
 		   ath12k_hif_read32(ab, HAL_TCL_SW_CONFIG_BANK_ADDR + 4 * wdi3->ipa_bank_id),
 		   ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SW_COOKIE_CONVERT_CFG));
 	r2 = buf2_srng->hwreg_base[HAL_SRNG_REG_GRP_R2];
-	seq_printf(m, "wlan_rxbuf_rings: buf0_entries=%u buf0_wrp=%u buf0_rdp=%u buf2_entries=%u buf2_wrp=%u buf2_rdp=%u buf2_r2_hp=%u buf2_r2_tp=%u\n",
+	seq_printf(m, "wlan_rxbuf_rings: buf0_entries=%u buf0_wrp=%u buf0_rdp=%u buf0_q=%u buf2_entries=%u buf2_wrp=%u buf2_rdp=%u buf2_q=%u buf2_r2_hp=%u buf2_r2_tp=%u\n",
 		   buf0_srng->num_entries,
 		   buf0_srng->u.src_ring.hp_addr ? READ_ONCE(*buf0_srng->u.src_ring.hp_addr) : 0xdeadbeefU,
 		   buf0_srng->u.src_ring.tp_addr ? READ_ONCE(*buf0_srng->u.src_ring.tp_addr) : 0xdeadbeefU,
+		   ath12k_u60_srng_src_queued(buf0_srng),
 		   buf2_srng->num_entries,
 		   buf2_srng->u.src_ring.hp_addr ? READ_ONCE(*buf2_srng->u.src_ring.hp_addr) : 0xdeadbeefU,
 		   buf2_srng->u.src_ring.tp_addr ? READ_ONCE(*buf2_srng->u.src_ring.tp_addr) : 0xdeadbeefU,
+		   ath12k_u60_srng_src_queued(buf2_srng),
 		   ath12k_hif_read32(ab, r2 + 0x00),
 		   ath12k_hif_read32(ab, r2 + 0x04));
 
@@ -686,6 +737,8 @@ void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab)
 	if (!ab)
 		return;
 	dp = ath12k_ab_to_dp(ab);
+	if (dp && READ_ONCE(dp->u60_rx_works_ready))
+		cancel_delayed_work_sync(&dp->u60_rx_refill_work);
 	wdi3 = dp ? dp->u60_wdi3 : NULL;
 	if (!wdi3)
 		return;
@@ -802,6 +855,10 @@ void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart)
 	ahvif = arvif->ahvif;
 	ab = arvif->ar->ab;
 	dp = ath12k_ab_to_dp(ab);
+	if (dp && READ_ONCE(dp->u60_rx_works_ready) &&
+	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
+				 msecs_to_jiffies(150));
 	wdi3 = dp->u60_wdi3;
 	if (!wdi3)
 		return;

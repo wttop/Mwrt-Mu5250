@@ -3928,12 +3928,14 @@
  };
  
  struct ath12k_pdev_mon_stats {
-@@ -439,6 +440,18 @@
+@@ -439,6 +440,20 @@
  	/* protects the access and update of bank_profiles */
  	spinlock_t tx_bank_lock;
  	struct ath12k_dp_tx_bank_profile *bank_profiles;
 +	struct ath12k_u60_wdi3 *u60_wdi3; /* U60_DP_WDI3_HOOKS */
 +	/* U60_DP_RX_REFILL_AND_REO_QUARANTINE */
++	/* U60_DP_RX_HYDRATED_FIELD */
++	atomic_t u60_rx_hydrated;
 +	atomic_t u60_rx_refill_deficit;
 +	struct delayed_work u60_rx_refill_work;
 +	struct sk_buff_head u60_rx_skb_pool;
@@ -3947,7 +3949,7 @@
  	enum ath12k_htc_ep_id eid;
  	struct completion htt_tgt_version_received;
  	u8 htt_tgt_ver_major;
-@@ -749,4 +762,25 @@
+@@ -749,4 +764,26 @@
  struct ath12k_tx_desc_info *ath12k_dp_get_tx_desc(struct ath12k_dp *dp,
  						  u32 desc_id);
  void ath12k_dp_reoq_lut_addr_reset(struct ath12k_dp *dp);
@@ -3963,6 +3965,7 @@
 +void ath12k_u60_wdi3_unmap_reo3(struct ath12k_base *ab);
 +int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab);
 +void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab);
++u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp);
 +void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart);
 +void ath12k_u60_wdi3_on_vdev_delete(struct ath12k_link_vif *arvif);
 +void ath12k_u60_wdi3_on_peer_evicted(const u8 *addr);
@@ -4016,26 +4019,75 @@
  #include <linux/skbuff.h>
  #include "core.h"
  #include "debug.h"
-@@ -68,6 +69,76 @@
+@@ -68,6 +69,134 @@
  	spin_unlock_bh(&dp->rx_desc_lock);
  }
  
 +/* U60_DP_RX_CONSERVATION_REPLENISH */
-+#define U60_RX_SKB_POOL_TARGET	128
-+#define U60_RX_SKB_POOL_LOW	64
-+#define U60_RX_CATCHUP_BATCH	64
++/* U60_DP_RX_JOINT_SPARE_HYDRATION */
++#define U60_RX_SKB_POOL_TARGET		128
++#define U60_RX_SKB_POOL_LOW		64
++#define U60_RX_CATCHUP_BATCH		64
++#define U60_RX_SPARE_TARGET		1792
++#define U60_RX_SPARE_LOW		1024
++#define U60_RX_HYDRATE_BATCH		256
++#define U60_RX_NAPI_TOPUP_BATCH		64
++#define U60_RX_WDI3_MAX_HYDRATED	11264
 +
++static atomic64_t ath12k_u60_rx_spare_added = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_rx_pool_hits = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_rx_pool_alloc_fail = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_rx_deficit_events = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_rx_deficit_healed = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_reo_quar_queued = ATOMIC64_INIT(0);
 +static atomic64_t ath12k_u60_reo_quar_freed = ATOMIC64_INIT(0);
++static DEFINE_SPINLOCK(ath12k_u60_stats_dp_lock);
++static struct ath12k_dp *ath12k_u60_primary_dp;
++
++static u32 ath12k_u60_srng_ddr_queued(struct hal_srng *srng)
++{
++	u32 hp, tp, rsz, esz;
++
++	if (!srng)
++		return 0;
++	esz = srng->entry_size;
++	rsz = srng->ring_size;
++	if (!esz || !rsz ||
++	    !srng->u.src_ring.hp_addr ||
++	    !srng->u.src_ring.tp_addr)
++		return 0;
++
++	hp = READ_ONCE(*srng->u.src_ring.hp_addr);
++	tp = READ_ONCE(*srng->u.src_ring.tp_addr);
++	if (unlikely(hp >= rsz || tp >= rsz))
++		return 0;
++
++	if (hp >= tp)
++		return (hp - tp) / esz;
++	return (rsz - tp + hp) / esz;
++}
 +
 +static int ath12k_u60_rx_stats_get(char *buf, const struct kernel_param *kp)
 +{
++	struct ath12k_dp *dp;
++	int hydrated = 0;
++	u32 buf0_ready = 0, buf2_ready = 0;
++
++	spin_lock_bh(&ath12k_u60_stats_dp_lock);
++	dp = ath12k_u60_primary_dp;
++	if (dp && dp->hal) {
++		u32 rid = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;
++
++		hydrated = atomic_read(&dp->u60_rx_hydrated);
++		buf0_ready = ath12k_u60_srng_ddr_queued(&dp->hal->srng_list[rid]);
++		buf2_ready = ath12k_u60_wdi3_rx_buf2_queued(dp);
++	}
++	spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++
 +	return sysfs_emit(buf,
-+			  "pool_hits=%lld pool_alloc_fail=%lld deficit_events=%lld deficit_healed=%lld reo_quar_queued=%lld reo_quar_freed=%lld\n",
++			  "hydrated=%d buf0_ready=%u buf2_ready=%u spare_added=%lld pool_hits=%lld pool_alloc_fail=%lld deficit_events=%lld deficit_healed=%lld reo_quar_queued=%lld reo_quar_freed=%lld\n",
++			  hydrated, buf0_ready, buf2_ready,
++			  (long long)atomic64_read(&ath12k_u60_rx_spare_added),
 +			  (long long)atomic64_read(&ath12k_u60_rx_pool_hits),
 +			  (long long)atomic64_read(&ath12k_u60_rx_pool_alloc_fail),
 +			  (long long)atomic64_read(&ath12k_u60_rx_deficit_events),
@@ -4049,9 +4101,8 @@
 +};
 +module_param_cb(u60_rx_stats, &ath12k_u60_rx_stats_ops, NULL, 0444);
 +
-+static void ath12k_u60_rx_pool_work_fn(struct work_struct *work)
++static void ath12k_u60_rx_pool_fill(struct ath12k_dp *dp)
 +{
-+	struct ath12k_dp *dp = container_of(work, struct ath12k_dp, u60_rx_pool_work);
 +	struct ath12k_base *ab = dp->ab;
 +
 +	while (READ_ONCE(dp->u60_rx_works_ready) &&
@@ -4068,6 +4119,14 @@
 +		}
 +		skb_queue_tail(&dp->u60_rx_skb_pool, skb);
 +	}
++}
++
++static void ath12k_u60_rx_pool_work_fn(struct work_struct *work)
++{
++	struct ath12k_dp *dp = container_of(work, struct ath12k_dp, u60_rx_pool_work);
++	struct ath12k_base *ab = dp->ab;
++
++	ath12k_u60_rx_pool_fill(dp);
 +
 +	if (READ_ONCE(dp->u60_rx_works_ready) &&
 +	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
@@ -4087,13 +4146,15 @@
 +	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
 +		return;
 +
++	ath12k_u60_rx_pool_fill(dp);
 +	ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &list, 0);
++	ath12k_u60_rx_pool_fill(dp);
 +}
 +
  /* Returns number of Rx buffers replenished */
  int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
  				struct dp_rxdma_ring *rx_ring,
-@@ -80,12 +151,18 @@
+@@ -80,12 +209,23 @@
  	struct sk_buff *skb;
  	int num_free;
  	int num_remain;
@@ -4101,6 +4162,11 @@
 +	int prior_def = 0;
 +	int total_owed = 0;
 +	int base_req = 0;
++	int cur_hydrated = 0;
++	int rings_ready = 0;
++	int want_descs = 0;
++	bool desc_exhausted = false;
++	bool works_ready = false;
 +	bool is_main_rx = (rx_ring == &dp->rx_refill_buf_ring);
  	u32 cookie;
  	dma_addr_t paddr;
@@ -4113,30 +4179,67 @@
  
  	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
  
-@@ -94,10 +171,28 @@
+@@ -94,30 +234,116 @@
  	ath12k_hal_srng_access_begin(ab, srng);
  
  	num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
 -	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
 -		req_entries = num_free;
-+	if (is_main_rx) {
-+		int target;
- 
+-
 -	req_entries = min(num_free, req_entries);
++	if (is_main_rx) {
++		int ring_cap = max_t(int, (int)srng->num_entries - 1, 0);
++		int buf0_used = max_t(int, ring_cap - num_free, 0);
++		int buf2_used = (int)ath12k_u60_wdi3_rx_buf2_queued(dp);
++		int conserve_target = 0;
++		int spare_add = 0;
++
++		rings_ready = buf0_used + buf2_used;
++		works_ready = READ_ONCE(dp->u60_rx_works_ready);
 +		prior_def = atomic_xchg(&dp->u60_rx_refill_deficit, 0);
-+		if (!caller_req) {
-+			if ((!READ_ONCE(dp->u60_rx_works_ready) || !dp->u60_wdi3) &&
-+			    num_free > (rx_ring->bufs_max * 3) / 4)
++		cur_hydrated = max_t(int,
++				     atomic_read(&dp->u60_rx_hydrated) - caller_req,
++				     0);
++
++		if (!works_ready && !caller_req) {
++			if (num_free > (rx_ring->bufs_max * 3) / 4)
 +				base_req = num_free;
-+			total_owed = min(rx_ring->bufs_max, max(base_req, prior_def));
-+			target = min(num_free, total_owed);
++			total_owed = min(ring_cap, max(base_req, prior_def));
++			conserve_target = min(num_free, total_owed);
 +		} else {
 +			base_req = caller_req;
-+			total_owed = min(rx_ring->bufs_max, caller_req + prior_def);
-+			target = min(num_free,
-+				     caller_req + min(prior_def, U60_RX_CATCHUP_BATCH));
++			total_owed = min(ring_cap, caller_req + prior_def);
++			if (!caller_req)
++				conserve_target = min(num_free, prior_def);
++			else
++				conserve_target = min(num_free,
++						      caller_req +
++						      min(prior_def, U60_RX_CATCHUP_BATCH));
++
++			if (ab->hw_rev == ATH12K_HW_WCN7850_HW20) {
++				int proj_ready = rings_ready + conserve_target;
++				int low_trig = caller_req ?
++					       U60_RX_SPARE_LOW : U60_RX_SPARE_TARGET;
++
++				if (proj_ready < low_trig) {
++					int max_hyd = dp->u60_wdi3 ?
++						      U60_RX_WDI3_MAX_HYDRATED : 12288;
++					int hyd_room = max_t(int,
++							     max_hyd - (cur_hydrated +
++									conserve_target),
++							     0);
++					int batch_cap = caller_req ?
++							U60_RX_NAPI_TOPUP_BATCH :
++							U60_RX_HYDRATE_BATCH;
++					int want_extra = min3(U60_RX_SPARE_TARGET - proj_ready,
++							      hyd_room, batch_cap);
++
++					spare_add = clamp_t(int, want_extra, 0,
++							    num_free - conserve_target);
++				}
++			}
 +		}
-+		req_entries = target;
++		req_entries = conserve_target + spare_add;
 +	} else {
 +		if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
 +			req_entries = num_free;
@@ -4145,10 +4248,19 @@
  	num_remain = req_entries;
  
  	if (!num_remain)
-@@ -111,13 +206,36 @@
+ 		goto out;
+ 
+ 	/* Get the descriptor from free list */
++	want_descs = num_remain;
+ 	if (list_empty(used_list)) {
+ 		spin_lock_bh(&dp->rx_desc_lock);
+ 		req_entries = ath12k_dp_list_cut_nodes(used_list,
+ 						       &dp->rx_desc_free_list,
  						       num_remain);
  		spin_unlock_bh(&dp->rx_desc_lock);
- 		num_remain = req_entries;
++		if (req_entries < want_descs)
++			desc_exhausted = true;
++		num_remain = req_entries;
 +	} else if (is_main_rx && req_entries > caller_req) {
 +		LIST_HEAD(extra_list);
 +		size_t got;
@@ -4158,17 +4270,24 @@
 +					       &dp->rx_desc_free_list,
 +					       req_entries - caller_req);
 +		spin_unlock_bh(&dp->rx_desc_lock);
++		if ((int)got < (want_descs - caller_req))
++			desc_exhausted = true;
 +		if (got)
 +			list_splice_tail(&extra_list, used_list);
 +		req_entries = caller_req + (int)got;
-+		num_remain = req_entries;
+ 		num_remain = req_entries;
  	}
  
  	while (num_remain > 0) {
- 		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
- 				    DP_RX_BUFFER_ALIGN_SIZE);
--		if (!skb)
-+		if (unlikely(!skb) && is_main_rx && READ_ONCE(dp->u60_rx_works_ready)) {
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+-				    DP_RX_BUFFER_ALIGN_SIZE);
++		skb = NULL;
++		if (!caller_req && is_main_rx && works_ready)
++			skb = skb_dequeue(&dp->u60_rx_skb_pool);
+ 		if (!skb)
++			skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
++					    DP_RX_BUFFER_ALIGN_SIZE);
++		if (unlikely(!skb) && is_main_rx && works_ready) {
 +			skb = skb_dequeue(&dp->u60_rx_skb_pool);
 +			if (skb)
 +				atomic64_inc(&ath12k_u60_rx_pool_hits);
@@ -4176,14 +4295,14 @@
 +				schedule_work(&dp->u60_rx_pool_work);
 +		}
 +		if (!skb) {
-+			if (is_main_rx && READ_ONCE(dp->u60_rx_works_ready))
++			if (is_main_rx && works_ready)
 +				schedule_work(&dp->u60_rx_pool_work);
  			break;
 +		}
  
  		if (!IS_ALIGNED((unsigned long)skb->data,
  				DP_RX_BUFFER_ALIGN_SIZE)) {
-@@ -132,6 +250,14 @@
+@@ -132,6 +358,14 @@
  		if (dma_mapping_error(dp->dev, paddr))
  			goto fail_free_skb;
  
@@ -4198,7 +4317,7 @@
  		rx_desc = list_first_entry_or_null(used_list,
  						   struct ath12k_rx_desc_info,
  						   list);
-@@ -157,6 +283,11 @@
+@@ -157,6 +391,11 @@
  	goto out;
  
  fail_dma_unmap:
@@ -4210,34 +4329,54 @@
  	dma_unmap_single(dp->dev, paddr, skb->len + skb_tailroom(skb),
  			 DMA_FROM_DEVICE);
  fail_free_skb:
-@@ -167,6 +298,26 @@
+@@ -167,6 +406,46 @@
  	if (!list_empty(used_list))
  		ath12k_dp_rx_enqueue_free(dp, used_list);
  
 +	/* U60_DP_RX_CONSERVATION_OUT */
++	/* U60_DP_RX_JOINT_SPARE_OUT */
 +	if (is_main_rx) {
 +		int filled = req_entries - num_remain;
-+		int rem_owed = total_owed - filled;
++		int new_hydrated = cur_hydrated + filled;
++		int rem_owed = max_t(int, total_owed - filled, 0);
 +
++		atomic_set(&dp->u60_rx_hydrated, new_hydrated);
++		if (works_ready && filled > total_owed)
++			atomic64_add(filled - total_owed, &ath12k_u60_rx_spare_added);
 +		if (prior_def > 0 && filled > base_req)
-+			atomic64_add(filled - base_req, &ath12k_u60_rx_deficit_healed);
++			atomic64_add(min(prior_def, filled - base_req),
++				     &ath12k_u60_rx_deficit_healed);
 +		if (rem_owed > 0) {
 +			atomic_add(rem_owed, &dp->u60_rx_refill_deficit);
 +			if (rem_owed > prior_def)
 +				atomic64_inc(&ath12k_u60_rx_deficit_events);
-+			if (READ_ONCE(dp->u60_rx_works_ready) &&
++			if (works_ready &&
 +			    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
 +				schedule_work(&dp->u60_rx_pool_work);
 +				mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
 +						 msecs_to_jiffies(2));
 +			}
++		} else if (works_ready &&
++			   ab->hw_rev == ATH12K_HW_WCN7850_HW20 &&
++			   !desc_exhausted &&
++			   !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
++			int max_hyd = dp->u60_wdi3 ?
++				      U60_RX_WDI3_MAX_HYDRATED : 12288;
++			int low_trig = caller_req ?
++				       U60_RX_SPARE_LOW : U60_RX_SPARE_TARGET;
++
++			if ((rings_ready + filled) < low_trig &&
++			    new_hydrated < max_hyd &&
++			    (num_free - filled) > 0)
++				mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
++						 msecs_to_jiffies(2));
 +		}
 +	}
 +
  	spin_unlock_bh(&srng->lock);
  
  	return req_entries - num_remain;
-@@ -298,6 +449,8 @@
+@@ -298,6 +577,8 @@
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
  	int i;
  
@@ -4246,7 +4385,7 @@
  	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
  		ath12k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
  }
-@@ -364,6 +517,16 @@
+@@ -364,6 +645,16 @@
  }
  EXPORT_SYMBOL(ath12k_dp_init_rx_tid_rxq);
  
@@ -4263,7 +4402,7 @@
  static void ath12k_dp_rx_tid_cleanup(struct ath12k_base *ab,
  				     struct ath12k_reoq_buf *tid_qbuf)
  {
-@@ -375,6 +538,83 @@
+@@ -375,6 +666,83 @@
  	}
  }
  
@@ -4347,7 +4486,7 @@
  void ath12k_dp_rx_reo_cmd_list_cleanup(struct ath12k_base *ab)
  {
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
-@@ -405,6 +645,8 @@
+@@ -405,6 +773,8 @@
  		kfree(cmd);
  	}
  	spin_unlock_bh(&dp->reo_cmd_lock);
@@ -4356,7 +4495,7 @@
  }
  
  void ath12k_dp_reo_cmd_free(struct ath12k_dp *dp, void *ctx,
-@@ -416,7 +658,7 @@
+@@ -416,7 +786,7 @@
  		ath12k_warn(dp->ab, "failed to flush rx tid hw desc, tid %d status %d\n",
  			    rx_tid->tid, status);
  
@@ -4365,7 +4504,7 @@
  }
  EXPORT_SYMBOL(ath12k_dp_reo_cmd_free);
  
-@@ -457,13 +699,13 @@
+@@ -457,13 +827,13 @@
  	struct ath12k_dp_rx_tid_rxq *rx_tid = ctx;
  	struct ath12k_dp_rx_reo_cache_flush_elem *elem, *tmp;
  
@@ -4381,7 +4520,7 @@
  	}
  
  	/* Retry the HAL_REO_CMD_UPDATE_RX_QUEUE command for entries
-@@ -511,7 +753,8 @@
+@@ -511,7 +881,8 @@
  
  	return;
  free_desc:
@@ -4391,7 +4530,7 @@
  }
  EXPORT_SYMBOL(ath12k_dp_rx_tid_del_func);
  
-@@ -1190,6 +1433,18 @@
+@@ -1190,6 +1561,18 @@
  		rx_info->rx_status->flag |= RX_FLAG_8023;
  		break;
  	case DP_RX_DECAP_TYPE_8023:
@@ -4410,11 +4549,17 @@
  		/*
  		 * Note that ethernet decap format indicates that the decapped
  		 * packet is either Ethernet 2 (DIX)  or 802.3 (uses SNAP/LLC).
-@@ -1596,6 +1851,16 @@
+@@ -1596,6 +1979,22 @@
  	struct dp_srng *srng;
  	int i;
  
 +	/* U60_DP_RX_WORKS_STOP */
++	/* U60_DP_RX_HYDRATE_LIFECYCLE_STOP */
++	spin_lock_bh(&ath12k_u60_stats_dp_lock);
++	if (ath12k_u60_primary_dp == dp)
++		ath12k_u60_primary_dp = NULL;
++	spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++	atomic_set(&dp->u60_rx_hydrated, 0);
 +	if (READ_ONCE(dp->u60_rx_works_ready)) {
 +		WRITE_ONCE(dp->u60_rx_works_ready, false);
 +		cancel_work_sync(&dp->u60_rx_pool_work);
@@ -4427,7 +4572,7 @@
  	ath12k_dp_srng_cleanup(ab, &dp->rx_refill_buf_ring.refill_buf_ring);
  
  	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
-@@ -1691,6 +1956,11 @@
+@@ -1691,6 +2090,18 @@
  		return ret;
  	}
  
@@ -4436,14 +4581,23 @@
 +	if (ret)
 +		return ret;
 +
++	/* U60_DP_RX_HTT_SETUP_HYDRATE */
++	if (ab->hw_rev == ATH12K_HW_WCN7850_HW20 &&
++	    READ_ONCE(dp->u60_rx_works_ready) &&
++	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++		mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
++				 msecs_to_jiffies(10));
++
  	return 0;
  }
  
-@@ -1705,6 +1975,18 @@
+@@ -1705,6 +2116,20 @@
  	idr_init(&dp->rxdma_mon_buf_ring.bufs_idr);
  	spin_lock_init(&dp->rxdma_mon_buf_ring.idr_lock);
  
 +	/* U60_DP_RX_WORKS_AND_QUAR_INIT */
++	/* U60_DP_RX_HYDRATE_LIFECYCLE_INIT */
++	atomic_set(&dp->u60_rx_hydrated, 0);
 +	atomic_set(&dp->u60_rx_refill_deficit, 0);
 +	skb_queue_head_init(&dp->u60_rx_skb_pool);
 +	INIT_WORK(&dp->u60_rx_pool_work, ath12k_u60_rx_pool_work_fn);
@@ -4458,11 +4612,17 @@
  	ret = ath12k_dp_srng_setup(ab,
  				   &dp->rx_refill_buf_ring.refill_buf_ring,
  				   HAL_RXDMA_BUF, 0, 0,
-@@ -1772,6 +2054,13 @@
+@@ -1772,6 +2197,19 @@
  		return ret;
  	}
  
 +	/* U60_DP_RX_WORKS_START */
++	/* U60_DP_RX_HYDRATE_LIFECYCLE_START */
++	if (ab->hw_rev == ATH12K_HW_WCN7850_HW20) {
++		spin_lock_bh(&ath12k_u60_stats_dp_lock);
++		ath12k_u60_primary_dp = dp;
++		spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++	}
 +	WRITE_ONCE(dp->u60_rx_works_ready, true);
 +	schedule_work(&dp->u60_rx_pool_work);
 +	if (atomic_read(&dp->u60_rx_refill_deficit) > 0)
