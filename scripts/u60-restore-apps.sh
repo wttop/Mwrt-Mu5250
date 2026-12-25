@@ -57,20 +57,28 @@ chmod 700 "$TS_STATE_DIR"
 ln -sfn /usr/share/v2ray/geoip.dat "$HONK_DATA/geoip.dat"
 ln -sfn /usr/share/v2ray/geosite.dat "$HONK_DATA/geosite.dat"
 
-# 默认直接使用持久化配置文件 /data/openwrt-custom/honk-data/config.dae（file 模式）
-if [ ! -s "$HONK_DATA/config.dae" ] && [ -s /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ]; then
-    cp -pf /etc/honk/config.dae "$HONK_DATA/config.dae"
+# 将 eMMC 持久化目录 /data/openwrt-custom/honk-etc 绑定挂载到 /etc/honk（满足 LuCI 路径校验且重启/刷机不丢）
+HONK_ETC="/data/openwrt-custom/honk-etc"
+mkdir -p "$HONK_ETC" /etc/honk
+if [ ! -s "$HONK_ETC/config.dae" ]; then
+    if [ -s "$HONK_DATA/config.dae" ] && [ ! -L "$HONK_DATA/config.dae" ]; then
+        cp -pf "$HONK_DATA/config.dae" "$HONK_ETC/config.dae"
+    elif [ -s /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ]; then
+        cp -pf /etc/honk/config.dae "$HONK_ETC/config.dae"
+    fi
 fi
-if [ -s "$HONK_DATA/config.dae" ]; then
-    sed -i "s|data_dir:.*|data_dir: '$HONK_DATA'|g" "$HONK_DATA/config.dae" || true
-    chmod 600 "$HONK_DATA/config.dae"
-    ln -sfn "$HONK_DATA/config.dae" /etc/honk/config.dae
-    ln -sfn "$HONK_DATA/config.dae" "$ROOT/etc/honk/config.dae"
+if [ -s "$HONK_ETC/config.dae" ]; then
+    sed -i "s|data_dir:.*|data_dir: '$HONK_DATA'|g" "$HONK_ETC/config.dae" || true
+    chmod 600 "$HONK_ETC/config.dae"
 fi
+if ! grep -q ' /etc/honk ' /proc/mounts 2>/dev/null; then
+    mount --bind "$HONK_ETC" /etc/honk
+fi
+ln -sfn "$HONK_ETC/config.dae" "$HONK_DATA/config.dae"
 
 uci set honk.config.enabled='1'
 uci set honk.config.store='file'
-uci set honk.config.config_file="$HONK_DATA/config.dae"
+uci set honk.config.config_file='/etc/honk/config.dae'
 uci set honk.config.data_dir="$HONK_DATA"
 uci commit honk
 cp -pf /etc/config/honk "$ROOT/etc/config/honk"
