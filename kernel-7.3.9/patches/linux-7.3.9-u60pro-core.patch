@@ -3928,15 +3928,26 @@
  };
  
  struct ath12k_pdev_mon_stats {
-@@ -439,6 +440,7 @@
+@@ -439,6 +440,18 @@
  	/* protects the access and update of bank_profiles */
  	spinlock_t tx_bank_lock;
  	struct ath12k_dp_tx_bank_profile *bank_profiles;
 +	struct ath12k_u60_wdi3 *u60_wdi3; /* U60_DP_WDI3_HOOKS */
++	/* U60_DP_RX_REFILL_AND_REO_QUARANTINE */
++	atomic_t u60_rx_refill_deficit;
++	struct delayed_work u60_rx_refill_work;
++	struct sk_buff_head u60_rx_skb_pool;
++	struct work_struct u60_rx_pool_work;
++	bool u60_rx_works_ready;
++	spinlock_t u60_reo_quar_lock;
++	struct list_head u60_reo_quar_list;
++	u32 u60_reo_quar_cnt;
++	atomic_t u60_peer_del_inflight;
++	unsigned long u60_reo_hold_until;
  	enum ath12k_htc_ep_id eid;
  	struct completion htt_tgt_version_received;
  	u8 htt_tgt_ver_major;
-@@ -749,4 +751,25 @@
+@@ -749,4 +762,25 @@
  struct ath12k_tx_desc_info *ath12k_dp_get_tx_desc(struct ath12k_dp *dp,
  						  u32 desc_id);
  void ath12k_dp_reoq_lut_addr_reset(struct ath12k_dp *dp);
@@ -3997,7 +4008,182 @@
  	spin_unlock_bh(&dp->dp_lock);
 --- a/drivers/net/wireless/ath/ath12k/dp_rx.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
-@@ -132,6 +132,14 @@
+@@ -7,6 +7,7 @@
+ #include <linux/fips.h>
+ #include <linux/ieee80211.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h> /* U60_DP_RX_MODPARAM_INC */
+ #include <linux/skbuff.h>
+ #include "core.h"
+ #include "debug.h"
+@@ -68,6 +69,76 @@
+ 	spin_unlock_bh(&dp->rx_desc_lock);
+ }
+ 
++/* U60_DP_RX_CONSERVATION_REPLENISH */
++#define U60_RX_SKB_POOL_TARGET	128
++#define U60_RX_SKB_POOL_LOW	64
++#define U60_RX_CATCHUP_BATCH	64
++
++static atomic64_t ath12k_u60_rx_pool_hits = ATOMIC64_INIT(0);
++static atomic64_t ath12k_u60_rx_pool_alloc_fail = ATOMIC64_INIT(0);
++static atomic64_t ath12k_u60_rx_deficit_events = ATOMIC64_INIT(0);
++static atomic64_t ath12k_u60_rx_deficit_healed = ATOMIC64_INIT(0);
++static atomic64_t ath12k_u60_reo_quar_queued = ATOMIC64_INIT(0);
++static atomic64_t ath12k_u60_reo_quar_freed = ATOMIC64_INIT(0);
++
++static int ath12k_u60_rx_stats_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf,
++			  "pool_hits=%lld pool_alloc_fail=%lld deficit_events=%lld deficit_healed=%lld reo_quar_queued=%lld reo_quar_freed=%lld\n",
++			  (long long)atomic64_read(&ath12k_u60_rx_pool_hits),
++			  (long long)atomic64_read(&ath12k_u60_rx_pool_alloc_fail),
++			  (long long)atomic64_read(&ath12k_u60_rx_deficit_events),
++			  (long long)atomic64_read(&ath12k_u60_rx_deficit_healed),
++			  (long long)atomic64_read(&ath12k_u60_reo_quar_queued),
++			  (long long)atomic64_read(&ath12k_u60_reo_quar_freed));
++}
++
++static const struct kernel_param_ops ath12k_u60_rx_stats_ops = {
++	.get = ath12k_u60_rx_stats_get,
++};
++module_param_cb(u60_rx_stats, &ath12k_u60_rx_stats_ops, NULL, 0444);
++
++static void ath12k_u60_rx_pool_work_fn(struct work_struct *work)
++{
++	struct ath12k_dp *dp = container_of(work, struct ath12k_dp, u60_rx_pool_work);
++	struct ath12k_base *ab = dp->ab;
++
++	while (READ_ONCE(dp->u60_rx_works_ready) &&
++	       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
++	       skb_queue_len(&dp->u60_rx_skb_pool) < U60_RX_SKB_POOL_TARGET) {
++		struct sk_buff *skb;
++
++		skb = __netdev_alloc_skb(NULL,
++					 DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE,
++					 GFP_KERNEL);
++		if (!skb) {
++			atomic64_inc(&ath12k_u60_rx_pool_alloc_fail);
++			break;
++		}
++		skb_queue_tail(&dp->u60_rx_skb_pool, skb);
++	}
++
++	if (READ_ONCE(dp->u60_rx_works_ready) &&
++	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
++	    atomic_read(&dp->u60_rx_refill_deficit) > 0)
++		mod_delayed_work(system_wq, &dp->u60_rx_refill_work, 0);
++}
++
++static void ath12k_u60_rx_refill_work_fn(struct work_struct *work)
++{
++	struct ath12k_dp *dp = container_of(to_delayed_work(work),
++					    struct ath12k_dp,
++					    u60_rx_refill_work);
++	struct ath12k_base *ab = dp->ab;
++	LIST_HEAD(list);
++
++	if (!READ_ONCE(dp->u60_rx_works_ready) ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
++		return;
++
++	ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &list, 0);
++}
++
+ /* Returns number of Rx buffers replenished */
+ int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
+ 				struct dp_rxdma_ring *rx_ring,
+@@ -80,12 +151,18 @@
+ 	struct sk_buff *skb;
+ 	int num_free;
+ 	int num_remain;
++	int caller_req;
++	int prior_def = 0;
++	int total_owed = 0;
++	int base_req = 0;
++	bool is_main_rx = (rx_ring == &dp->rx_refill_buf_ring);
+ 	u32 cookie;
+ 	dma_addr_t paddr;
+ 	struct ath12k_rx_desc_info *rx_desc;
+ 	enum hal_rx_buf_return_buf_manager mgr = dp->hal->hal_params->rx_buf_rbm;
+ 
+-	req_entries = min(req_entries, rx_ring->bufs_max);
++	caller_req = clamp_t(int, req_entries, 0, rx_ring->bufs_max);
++	req_entries = caller_req;
+ 
+ 	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
+ 
+@@ -94,10 +171,28 @@
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+ 	num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
+-	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
+-		req_entries = num_free;
++	if (is_main_rx) {
++		int target;
+ 
+-	req_entries = min(num_free, req_entries);
++		prior_def = atomic_xchg(&dp->u60_rx_refill_deficit, 0);
++		if (!caller_req) {
++			if ((!READ_ONCE(dp->u60_rx_works_ready) || !dp->u60_wdi3) &&
++			    num_free > (rx_ring->bufs_max * 3) / 4)
++				base_req = num_free;
++			total_owed = min(rx_ring->bufs_max, max(base_req, prior_def));
++			target = min(num_free, total_owed);
++		} else {
++			base_req = caller_req;
++			total_owed = min(rx_ring->bufs_max, caller_req + prior_def);
++			target = min(num_free,
++				     caller_req + min(prior_def, U60_RX_CATCHUP_BATCH));
++		}
++		req_entries = target;
++	} else {
++		if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
++			req_entries = num_free;
++		req_entries = min(num_free, req_entries);
++	}
+ 	num_remain = req_entries;
+ 
+ 	if (!num_remain)
+@@ -111,13 +206,36 @@
+ 						       num_remain);
+ 		spin_unlock_bh(&dp->rx_desc_lock);
+ 		num_remain = req_entries;
++	} else if (is_main_rx && req_entries > caller_req) {
++		LIST_HEAD(extra_list);
++		size_t got;
++
++		spin_lock_bh(&dp->rx_desc_lock);
++		got = ath12k_dp_list_cut_nodes(&extra_list,
++					       &dp->rx_desc_free_list,
++					       req_entries - caller_req);
++		spin_unlock_bh(&dp->rx_desc_lock);
++		if (got)
++			list_splice_tail(&extra_list, used_list);
++		req_entries = caller_req + (int)got;
++		num_remain = req_entries;
+ 	}
+ 
+ 	while (num_remain > 0) {
+ 		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+ 				    DP_RX_BUFFER_ALIGN_SIZE);
+-		if (!skb)
++		if (unlikely(!skb) && is_main_rx && READ_ONCE(dp->u60_rx_works_ready)) {
++			skb = skb_dequeue(&dp->u60_rx_skb_pool);
++			if (skb)
++				atomic64_inc(&ath12k_u60_rx_pool_hits);
++			if (skb_queue_len(&dp->u60_rx_skb_pool) < U60_RX_SKB_POOL_LOW)
++				schedule_work(&dp->u60_rx_pool_work);
++		}
++		if (!skb) {
++			if (is_main_rx && READ_ONCE(dp->u60_rx_works_ready))
++				schedule_work(&dp->u60_rx_pool_work);
+ 			break;
++		}
+ 
+ 		if (!IS_ALIGNED((unsigned long)skb->data,
+ 				DP_RX_BUFFER_ALIGN_SIZE)) {
+@@ -132,6 +250,14 @@
  		if (dma_mapping_error(dp->dev, paddr))
  			goto fail_free_skb;
  
@@ -4012,7 +4198,7 @@
  		rx_desc = list_first_entry_or_null(used_list,
  						   struct ath12k_rx_desc_info,
  						   list);
-@@ -157,6 +165,11 @@
+@@ -157,6 +283,11 @@
  	goto out;
  
  fail_dma_unmap:
@@ -4024,7 +4210,34 @@
  	dma_unmap_single(dp->dev, paddr, skb->len + skb_tailroom(skb),
  			 DMA_FROM_DEVICE);
  fail_free_skb:
-@@ -298,6 +311,8 @@
+@@ -167,6 +298,26 @@
+ 	if (!list_empty(used_list))
+ 		ath12k_dp_rx_enqueue_free(dp, used_list);
+ 
++	/* U60_DP_RX_CONSERVATION_OUT */
++	if (is_main_rx) {
++		int filled = req_entries - num_remain;
++		int rem_owed = total_owed - filled;
++
++		if (prior_def > 0 && filled > base_req)
++			atomic64_add(filled - base_req, &ath12k_u60_rx_deficit_healed);
++		if (rem_owed > 0) {
++			atomic_add(rem_owed, &dp->u60_rx_refill_deficit);
++			if (rem_owed > prior_def)
++				atomic64_inc(&ath12k_u60_rx_deficit_events);
++			if (READ_ONCE(dp->u60_rx_works_ready) &&
++			    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
++				schedule_work(&dp->u60_rx_pool_work);
++				mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
++						 msecs_to_jiffies(2));
++			}
++		}
++	}
++
+ 	spin_unlock_bh(&srng->lock);
+ 
+ 	return req_entries - num_remain;
+@@ -298,6 +449,8 @@
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
  	int i;
  
@@ -4033,7 +4246,152 @@
  	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
  		ath12k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
  }
-@@ -1190,6 +1205,18 @@
+@@ -364,6 +517,16 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_init_rx_tid_rxq);
+ 
++/* U60_DP_RX_REO_SMMU_QUARANTINE */
++#define U60_REO_QUAR_HOLD_MS		15000
++#define U60_REO_QUAR_MAX_ENTRIES	256
++
++struct ath12k_u60_reo_quar_elem {
++	struct list_head list;
++	struct ath12k_reoq_buf qbuf;
++	unsigned long free_after;
++};
++
+ static void ath12k_dp_rx_tid_cleanup(struct ath12k_base *ab,
+ 				     struct ath12k_reoq_buf *tid_qbuf)
+ {
+@@ -375,6 +538,83 @@
+ 	}
+ }
+ 
++static void ath12k_u60_reo_quarantine_drain(struct ath12k_base *ab, bool force)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct ath12k_u60_reo_quar_elem *q, *tmp;
++	LIST_HEAD(to_free);
++	bool hold_active;
++
++	if (!dp || !dp->u60_reo_quar_list.next)
++		return;
++
++	hold_active = !force &&
++		      (atomic_read(&dp->u60_peer_del_inflight) > 0 ||
++		       (READ_ONCE(dp->u60_reo_hold_until) &&
++			time_before(jiffies, READ_ONCE(dp->u60_reo_hold_until))));
++
++	spin_lock_bh(&dp->u60_reo_quar_lock);
++	list_for_each_entry_safe(q, tmp, &dp->u60_reo_quar_list, list) {
++		if (!force &&
++		    dp->u60_reo_quar_cnt <= U60_REO_QUAR_MAX_ENTRIES &&
++		    (hold_active || time_before(jiffies, q->free_after)))
++			continue;
++		list_move_tail(&q->list, &to_free);
++		if (dp->u60_reo_quar_cnt)
++			dp->u60_reo_quar_cnt--;
++	}
++	spin_unlock_bh(&dp->u60_reo_quar_lock);
++
++	list_for_each_entry_safe(q, tmp, &to_free, list) {
++		list_del(&q->list);
++		ath12k_dp_rx_tid_cleanup(ab, &q->qbuf);
++		kfree(q);
++		atomic64_inc(&ath12k_u60_reo_quar_freed);
++	}
++}
++
++static void ath12k_u60_reo_tid_defer_cleanup(struct ath12k_base *ab,
++					     struct ath12k_reoq_buf *tid_qbuf)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct ath12k_u60_reo_quar_elem *q;
++
++	if (!tid_qbuf || !tid_qbuf->vaddr)
++		return;
++
++	/* Zero VLD=0 and all BA queue words in DDR before any unmap or quarantine */
++	memset(tid_qbuf->vaddr, 0, tid_qbuf->size);
++	dma_sync_single_for_device(ab->dev, tid_qbuf->paddr_aligned,
++				   tid_qbuf->size, DMA_TO_DEVICE);
++
++	if (ab->hw_params->reoq_lut_support ||
++	    !dp || !READ_ONCE(dp->u60_rx_works_ready) ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
++		ath12k_dp_rx_tid_cleanup(ab, tid_qbuf);
++		return;
++	}
++
++	ath12k_u60_reo_quarantine_drain(ab, false);
++
++	q = kzalloc(sizeof(*q), GFP_ATOMIC);
++	if (!q) {
++		ath12k_dp_rx_tid_cleanup(ab, tid_qbuf);
++		return;
++	}
++
++	q->qbuf = *tid_qbuf;
++	tid_qbuf->vaddr = NULL;
++	q->free_after = jiffies + msecs_to_jiffies(U60_REO_QUAR_HOLD_MS);
++
++	spin_lock_bh(&dp->u60_reo_quar_lock);
++	list_add_tail(&q->list, &dp->u60_reo_quar_list);
++	dp->u60_reo_quar_cnt++;
++	spin_unlock_bh(&dp->u60_reo_quar_lock);
++	atomic64_inc(&ath12k_u60_reo_quar_queued);
++
++	ath12k_u60_reo_quarantine_drain(ab, false);
++}
++
+ void ath12k_dp_rx_reo_cmd_list_cleanup(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+@@ -405,6 +645,8 @@
+ 		kfree(cmd);
+ 	}
+ 	spin_unlock_bh(&dp->reo_cmd_lock);
++
++	ath12k_u60_reo_quarantine_drain(ab, true);
+ }
+ 
+ void ath12k_dp_reo_cmd_free(struct ath12k_dp *dp, void *ctx,
+@@ -416,7 +658,7 @@
+ 		ath12k_warn(dp->ab, "failed to flush rx tid hw desc, tid %d status %d\n",
+ 			    rx_tid->tid, status);
+ 
+-	ath12k_dp_rx_tid_cleanup(dp->ab, &rx_tid->qbuf);
++	ath12k_u60_reo_tid_defer_cleanup(dp->ab, &rx_tid->qbuf);
+ }
+ EXPORT_SYMBOL(ath12k_dp_reo_cmd_free);
+ 
+@@ -457,13 +699,13 @@
+ 	struct ath12k_dp_rx_tid_rxq *rx_tid = ctx;
+ 	struct ath12k_dp_rx_reo_cache_flush_elem *elem, *tmp;
+ 
++	/* U60_DP_RX_TID_DEL_FUNC_QUAR */
+ 	if (status == HAL_REO_CMD_DRAIN) {
+ 		goto free_desc;
+ 	} else if (status != HAL_REO_CMD_SUCCESS) {
+-		/* Shouldn't happen! Cleanup in case of other failure? */
+ 		ath12k_warn(ab, "failed to delete rx tid %d hw descriptor %d\n",
+ 			    rx_tid->tid, status);
+-		return;
++		goto free_desc;
+ 	}
+ 
+ 	/* Retry the HAL_REO_CMD_UPDATE_RX_QUEUE command for entries
+@@ -511,7 +753,8 @@
+ 
+ 	return;
+ free_desc:
+-	ath12k_dp_rx_tid_cleanup(ab, &rx_tid->qbuf);
++	/* U60_DP_RX_TID_DEL_FREE_DESC_QUAR */
++	ath12k_u60_reo_tid_defer_cleanup(ab, &rx_tid->qbuf);
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_tid_del_func);
+ 
+@@ -1190,6 +1433,18 @@
  		rx_info->rx_status->flag |= RX_FLAG_8023;
  		break;
  	case DP_RX_DECAP_TYPE_8023:
@@ -4052,7 +4410,24 @@
  		/*
  		 * Note that ethernet decap format indicates that the decapped
  		 * packet is either Ethernet 2 (DIX)  or 802.3 (uses SNAP/LLC).
-@@ -1691,6 +1718,11 @@
+@@ -1596,6 +1851,16 @@
+ 	struct dp_srng *srng;
+ 	int i;
+ 
++	/* U60_DP_RX_WORKS_STOP */
++	if (READ_ONCE(dp->u60_rx_works_ready)) {
++		WRITE_ONCE(dp->u60_rx_works_ready, false);
++		cancel_work_sync(&dp->u60_rx_pool_work);
++		cancel_delayed_work_sync(&dp->u60_rx_refill_work);
++	}
++	if (dp->u60_rx_skb_pool.next)
++		skb_queue_purge(&dp->u60_rx_skb_pool);
++	ath12k_u60_reo_quarantine_drain(ab, true);
++
+ 	ath12k_dp_srng_cleanup(ab, &dp->rx_refill_buf_ring.refill_buf_ring);
+ 
+ 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
+@@ -1691,6 +1956,11 @@
  		return ret;
  	}
  
@@ -4064,6 +4439,51 @@
  	return 0;
  }
  
+@@ -1705,6 +1975,18 @@
+ 	idr_init(&dp->rxdma_mon_buf_ring.bufs_idr);
+ 	spin_lock_init(&dp->rxdma_mon_buf_ring.idr_lock);
+ 
++	/* U60_DP_RX_WORKS_AND_QUAR_INIT */
++	atomic_set(&dp->u60_rx_refill_deficit, 0);
++	skb_queue_head_init(&dp->u60_rx_skb_pool);
++	INIT_WORK(&dp->u60_rx_pool_work, ath12k_u60_rx_pool_work_fn);
++	INIT_DELAYED_WORK(&dp->u60_rx_refill_work, ath12k_u60_rx_refill_work_fn);
++	spin_lock_init(&dp->u60_reo_quar_lock);
++	INIT_LIST_HEAD(&dp->u60_reo_quar_list);
++	dp->u60_reo_quar_cnt = 0;
++	atomic_set(&dp->u60_peer_del_inflight, 0);
++	dp->u60_reo_hold_until = 0;
++	WRITE_ONCE(dp->u60_rx_works_ready, false);
++
+ 	ret = ath12k_dp_srng_setup(ab,
+ 				   &dp->rx_refill_buf_ring.refill_buf_ring,
+ 				   HAL_RXDMA_BUF, 0, 0,
+@@ -1772,6 +2054,13 @@
+ 		return ret;
+ 	}
+ 
++	/* U60_DP_RX_WORKS_START */
++	WRITE_ONCE(dp->u60_rx_works_ready, true);
++	schedule_work(&dp->u60_rx_pool_work);
++	if (atomic_read(&dp->u60_rx_refill_deficit) > 0)
++		mod_delayed_work(system_wq, &dp->u60_rx_refill_work,
++				 msecs_to_jiffies(2));
++
+ 	return 0;
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -66,7 +66,8 @@
+ #define ATH12K_DP_RX_FRAGMENT_TIMEOUT_MS (2 * HZ)
+ 
+ #define ATH12K_DP_RX_REO_DESC_FREE_THRES  64
+-#define ATH12K_DP_RX_REO_DESC_FREE_TIMEOUT_MS 1000
++/* U60_ATH12K_REO_DESC_FREE_TIMEOUT_4S */
++#define ATH12K_DP_RX_REO_DESC_FREE_TIMEOUT_MS 4000
+ 
+ enum ath12k_dp_rx_decap_type {
+ 	DP_RX_DECAP_TYPE_RAW,
 --- a/drivers/net/wireless/ath/ath12k/dp_tx.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
 @@ -35,6 +35,11 @@
@@ -4160,7 +4580,54 @@
  {
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -6749,6 +6749,8 @@
+@@ -5525,12 +5525,22 @@
+ 
+ 	ar = arvif->ar;
+ 	ab = ar->ab;
+-	if (ah->state != ATH12K_HW_STATE_ON)
++	/* U60_TXPOWER_WMI_BACKOFF */
++	if (ah->state != ATH12K_HW_STATE_ON ||
++	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
++	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+ 		goto err_fallback;
+ 
+ 	if (test_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags))
+ 		return -EAGAIN;
+ 
++	if (ar->last_tx_power_update &&
++	    time_before(jiffies, ar->last_tx_power_update)) {
++		if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID)
++			goto send_tx_power;
++		goto err_fallback;
++	}
++
+ 	/* Limit the requests to Firmware for fetching the tx power */
+ 	if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID &&
+ 	    time_before(jiffies,
+@@ -5538,12 +5548,22 @@
+ 					 ar->last_tx_power_update))
+ 		goto send_tx_power;
+ 
++	if (ar->wmi &&
++	    READ_ONCE(ab->htc.endpoint[ar->wmi->eid].tx_credits) < 1) {
++		if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID)
++			goto send_tx_power;
++		goto err_fallback;
++	}
++
+ 	params.pdev_id = ath12k_mac_get_target_pdev_id(ar);
+ 	params.vdev_id = arvif->vdev_id;
+ 	params.stats_id = WMI_REQUEST_PDEV_STAT;
+ 	ret = ath12k_mac_get_fw_stats(ar, &params);
+ 	if (ret) {
++		ar->last_tx_power_update = jiffies + msecs_to_jiffies(30000);
+ 		ath12k_warn(ab, "failed to request fw pdev stats: %d\n", ret);
++		if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID)
++			goto send_tx_power;
+ 		goto err_fallback;
+ 	}
+ 
+@@ -6749,6 +6769,8 @@
  	lockdep_assert_wiphy(wiphy);
  
  	arsta = container_of(wk, struct ath12k_link_sta, update_wk);
@@ -4169,7 +4636,7 @@
  	sta = ath12k_ahsta_to_sta(arsta->ahsta);
  	arvif = arsta->arvif;
  	vif = ath12k_ahvif_to_vif(arvif->ahvif);
-@@ -6992,7 +6994,9 @@
+@@ -6992,7 +7014,9 @@
  	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA && !sta->tdls)
  		return;
  
@@ -4180,7 +4647,7 @@
  
  	if (arvif->num_stations) {
  		arvif->num_stations--;
-@@ -7017,7 +7021,8 @@
+@@ -7017,7 +7041,8 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4190,7 +4657,7 @@
  
  	spin_lock_bh(&dp->dp_lock);
  
-@@ -7105,6 +7110,62 @@
+@@ -7105,6 +7130,62 @@
  	return 0;
  }
  
@@ -4253,7 +4720,7 @@
  static int ath12k_mac_station_remove(struct ath12k *ar,
  				     struct ath12k_link_vif *arvif,
  				     struct ath12k_link_sta *arsta)
-@@ -7129,6 +7190,9 @@
+@@ -7129,6 +7210,9 @@
  	if (sta->mlo)
  		return ret;
  
@@ -4263,7 +4730,7 @@
  	ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
  
  	ret = ath12k_peer_delete(ar, arvif->vdev_id, arsta->addr);
-@@ -7139,13 +7203,14 @@
+@@ -7139,13 +7223,14 @@
  		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "Removed peer: %pM for VDEV: %d\n",
  			   arsta->addr, arvif->vdev_id);
  
@@ -4280,7 +4747,7 @@
  		ath12k_link_sta_rhash_delete(ar->ab, arsta);
  
  	spin_unlock_bh(&ar->ab->base_lock);
-@@ -7170,6 +7235,9 @@
+@@ -7170,6 +7255,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4290,7 +4757,7 @@
  	ret = ath12k_mac_inc_num_stations(arvif, arsta);
  	if (ret) {
  		ath12k_warn(ab, "refusing to associate station: too many connected already (%d)\n",
-@@ -7361,6 +7429,10 @@
+@@ -7361,6 +7449,10 @@
  	ath12k_dbg(ab, ATH12K_DBG_MAC, "mac handle link %u sta %pM state %d -> %d\n",
  		   arsta->link_id, arsta->addr, old_state, new_state);
  
@@ -4301,7 +4768,7 @@
  	/* IEEE80211_STA_NONE -> IEEE80211_STA_NOTEXIST: Remove the station
  	 * from driver
  	 */
-@@ -7422,7 +7494,8 @@
+@@ -7422,7 +7514,8 @@
  	 */
  	} else if (old_state == IEEE80211_STA_AUTHORIZED &&
  		   new_state == IEEE80211_STA_ASSOC) {
@@ -4311,7 +4778,7 @@
  
  	/* IEEE80211_STA_ASSOC -> IEEE80211_STA_AUTH: disassoc peer connected to
  	 * AP/mesh/ADHOC vif type.
-@@ -7763,6 +7836,41 @@
+@@ -7763,6 +7856,41 @@
  	return 0;
  }
  
@@ -4353,7 +4820,7 @@
  int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
  			    struct ieee80211_vif *vif,
  			    struct ieee80211_sta *sta,
-@@ -7894,29 +8002,41 @@
+@@ -7894,29 +8022,41 @@
  	}
  
  	/* Handle all the other state transitions in generic way */
@@ -4413,7 +4880,7 @@
  		}
  	}
  
-@@ -7951,6 +8071,9 @@
+@@ -7951,6 +8091,9 @@
  		ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
  	}
  
@@ -4423,7 +4890,7 @@
  	ret = 0;
  	goto exit;
  
-@@ -8221,29 +8344,37 @@
+@@ -8221,29 +8364,37 @@
  	if (WARN_ON(ahsta->links_map == 0))
  		return -EINVAL;
  
@@ -4480,7 +4947,7 @@
  		}
  	}
  
-@@ -9619,6 +9750,18 @@
+@@ -9619,6 +9770,18 @@
  		if (link != IEEE80211_LINK_UNSPECIFIED)
  			return link;
  
@@ -4499,7 +4966,7 @@
  		return ahvif->deflink.link_id;
  	}
  
-@@ -9934,6 +10077,10 @@
+@@ -9934,6 +10097,10 @@
  		return -EINVAL;
  	}
  
@@ -4510,7 +4977,7 @@
  	for_each_ar(ah, ar, i) {
  		ret = ath12k_mac_start(ar);
  		if (ret) {
-@@ -10085,6 +10232,12 @@
+@@ -10085,6 +10252,12 @@
  	for_each_ar(ah, ar, i)
  		ath12k_mac_stop(ar);
  
@@ -4523,7 +4990,7 @@
  	mutex_unlock(&ah->hw_mutex);
  }
  EXPORT_SYMBOL(ath12k_mac_op_stop);
-@@ -10205,12 +10358,33 @@
+@@ -10205,12 +10378,33 @@
  	return 0;
  }
  
@@ -4558,7 +5025,7 @@
  	u32 param_id, param_value;
  	int ret;
  
-@@ -10221,6 +10395,23 @@
+@@ -10221,6 +10415,23 @@
  					IEEE80211_OFFLOAD_DECAP_ENABLED |
  					IEEE80211_OFFLOAD_ENCAP_MCAST |
  					IEEE80211_OFFLOAD_ENCAP_4ADDR);
@@ -4582,7 +5049,7 @@
  
  	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
  		ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
-@@ -10256,6 +10447,9 @@
+@@ -10256,6 +10467,9 @@
  			    arvif->vdev_id, ret);
  		vif->offload_flags &= ~IEEE80211_OFFLOAD_DECAP_ENABLED;
  	}
@@ -4592,7 +5059,7 @@
  }
  
  void ath12k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
-@@ -10268,7 +10462,10 @@
+@@ -10268,7 +10482,10 @@
  
  	lockdep_assert_wiphy(hw->wiphy);
  
@@ -4603,7 +5070,7 @@
  		links = vif->valid_links;
  		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
  			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
-@@ -10276,9 +10473,11 @@
+@@ -10276,9 +10493,11 @@
  				continue;
  
  			ath12k_mac_update_vif_offload(arvif);
@@ -4616,7 +5083,7 @@
  	}
  
  	ath12k_mac_update_vif_offload(&ahvif->deflink);
-@@ -10899,6 +11098,8 @@
+@@ -10899,6 +11118,8 @@
  	vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD;
  
  	ath12k_mac_determine_vdev_type(vif, ahvif);
@@ -4625,7 +5092,7 @@
  
  	for_each_ar(ah, ar, i) {
  		if (!ath12k_wmi_supports_6ghz_cc_ext(ar))
-@@ -10956,6 +11157,9 @@
+@@ -10956,6 +11177,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4635,7 +5102,7 @@
  	reinit_completion(&ar->vdev_delete_done);
  
  	ret = ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
-@@ -11146,9 +11350,15 @@
+@@ -11146,9 +11370,15 @@
  	case IEEE80211_AMPDU_RX_START:
  		ret = ath12k_dp_rx_ampdu_start(ar, params, link_id);
  		break;
@@ -4652,7 +5119,7 @@
  	case IEEE80211_AMPDU_TX_START:
  	case IEEE80211_AMPDU_TX_STOP_CONT:
  	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-@@ -11510,6 +11720,9 @@
+@@ -11510,6 +11740,9 @@
  		ath12k_warn(ab, "failed to set txbf conf for vdev %d: %d\n",
  			    arvif->vdev_id, ret);
  
@@ -4662,7 +5129,7 @@
  	return 0;
  }
  
-@@ -14633,7 +14846,7 @@
+@@ -14633,7 +14866,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -4671,7 +5138,7 @@
  		}
  
  		goto out;
-@@ -14924,7 +15137,9 @@
+@@ -14924,7 +15157,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -4891,6 +5358,99 @@
  };
  
  struct ath12k_pci_ops {
+--- a/drivers/net/wireless/ath/ath12k/peer.c
++++ b/drivers/net/wireless/ath/ath12k/peer.c
+@@ -75,7 +75,7 @@
+ 
+ 				(mapped == expect_mapped ||
+ 				 test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags));
+-				}), 3 * HZ);
++				}), 6 * HZ); /* U60_PEER_MAP_WAIT_6S */
+ 
+ 	if (ret <= 0)
+ 		return -ETIMEDOUT;
+@@ -123,7 +123,7 @@
+ 		return ret;
+ 	}
+ 
+-	time_left = wait_for_completion_timeout(&wait->done, 3 * HZ);
++	time_left = wait_for_completion_timeout(&wait->done, 6 * HZ); /* U60_PEER_DEL_WAIT_6S */
+ 	if (time_left == 0) {
+ 		ath12k_warn(ar->ab, "Timeout in receiving peer delete response\n");
+ 		return -ETIMEDOUT;
+@@ -152,12 +152,17 @@
+ 
+ int ath12k_peer_delete(struct ath12k *ar, u32 vdev_id, u8 *addr)
+ {
++	/* U60_PEER_DEL_REO_HOLD */
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
+ 	struct ath12k_peer_delete_wait wait;
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+-	ath12k_dp_link_peer_unassign(ath12k_ab_to_dp(ar->ab),
++	atomic_inc(&dp->u60_peer_del_inflight);
++	WRITE_ONCE(dp->u60_reo_hold_until, jiffies + 8 * HZ);
++
++	ath12k_dp_link_peer_unassign(dp,
+ 				     &(ath12k_ar_to_ah(ar)->dp_hw), vdev_id,
+ 				     addr, ar->hw_link_id);
+ 
+@@ -179,6 +184,9 @@
+ 
+ out:
+ 	ath12k_peer_delete_wait_unregister(ar, &wait);
++	WRITE_ONCE(dp->u60_reo_hold_until,
++		   jiffies + (ret ? 30 * HZ : 5 * HZ));
++	atomic_dec(&dp->u60_peer_del_inflight);
+ 	return ret;
+ }
+ 
+@@ -417,16 +425,22 @@
+ 		ath12k_peer_delete_wait_register(ar, &waits[link_id],
+ 						 arvif->vdev_id, arsta->addr);
+ 
++		/* U60_ML_PEER_DEL_REO_HOLD */
++		WRITE_ONCE(ath12k_ab_to_dp(ar->ab)->u60_reo_hold_until,
++			   jiffies + 8 * HZ);
+ 		ret = ath12k_peer_delete_send(ar, arvif->vdev_id, arsta->addr);
+ 		if (ret) {
+ 			ath12k_warn(ar->ab,
+ 				    "failed to delete peer vdev_id %d addr %pM ret %d\n",
+ 				    arvif->vdev_id, arsta->addr, ret);
+ 			err_ret = ret;
++			WRITE_ONCE(ath12k_ab_to_dp(ar->ab)->u60_reo_hold_until,
++				   jiffies + 30 * HZ);
+ 			ath12k_peer_delete_wait_unregister(ar, &waits[link_id]);
+ 			continue;
+ 		}
+ 
++		atomic_inc(&ath12k_ab_to_dp(ar->ab)->u60_peer_del_inflight);
+ 		set_bit(link_id, registered);
+ 	}
+ 
+@@ -436,14 +450,20 @@
+ 	 */
+ 	links = ahsta->links_map;
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct ath12k_dp *link_dp;
++
+ 		if (!test_bit(link_id, registered))
+ 			continue;
+ 
+ 		arvif = wiphy_dereference(ah->hw->wiphy, ahvif->link[link_id]);
+ 		ar = arvif->ar;
++		link_dp = ath12k_ab_to_dp(ar->ab);
+ 
+ 		ret = ath12k_wait_for_peer_delete_done(ar, &waits[link_id]);
+ 		ath12k_peer_delete_wait_unregister(ar, &waits[link_id]);
++		WRITE_ONCE(link_dp->u60_reo_hold_until,
++			   jiffies + (ret ? 30 * HZ : 5 * HZ));
++		atomic_dec(&link_dp->u60_peer_del_inflight);
+ 		if (ret) {
+ 			err_ret = ret;
+ 			continue;
 --- a/drivers/net/wireless/ath/ath12k/qmi.c
 +++ b/drivers/net/wireless/ath/ath12k/qmi.c
 @@ -64,6 +64,31 @@
@@ -5007,7 +5567,30 @@
  		dma_unmap_single(partner_dp->dev, rxcb->paddr,
  				 msdu->len + skb_tailroom(msdu),
  				 DMA_FROM_DEVICE);
-@@ -1318,6 +1327,8 @@
+@@ -789,9 +798,7 @@
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	if (!total_msdu_reaped)
+-		goto exit;
+-
++	/* U60_WIFI7_DPRX_ALWAYS_REPLENISH_REAPED */
+ 	for (device_id = 0; device_id < ATH12K_MAX_DEVICES; device_id++) {
+ 		if (!num_buffs_reaped[device_id])
+ 			continue;
+@@ -804,6 +811,11 @@
+ 					    num_buffs_reaped[device_id]);
+ 	}
+ 
++	if (!total_msdu_reaped) {
++		ath12k_dp_clean_up_skb_list(&msdu_list);
++		goto exit;
++	}
++
+ 	ath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,
+ 						    ring_id);
+ 
+@@ -1318,6 +1330,8 @@
  	list_add_tail(&desc_info->list, used_list);
  
  	rxcb = ATH12K_SKB_RXCB(msdu);
@@ -5016,7 +5599,7 @@
  	dma_unmap_single(dp->dev, rxcb->paddr,
  			 msdu->len + skb_tailroom(msdu),
  			 DMA_FROM_DEVICE);
-@@ -1399,6 +1410,8 @@
+@@ -1399,6 +1413,8 @@
  	desc_info->skb = NULL;
  	list_add_tail(&desc_info->list, list);
  	rxcb = ATH12K_SKB_RXCB(msdu);
@@ -5025,7 +5608,7 @@
  	dma_unmap_single(dp->dev, rxcb->paddr, msdu->len + skb_tailroom(msdu),
  			 DMA_FROM_DEVICE);
  	dev_kfree_skb_any(msdu);
-@@ -1961,7 +1974,15 @@
+@@ -1961,7 +1977,15 @@
  		device_id = desc_info->device_id;
  		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
  		if (unlikely(!partner_dp)) {
@@ -5042,7 +5625,7 @@
  
  			/* In any case continuation bit is set
  			 * in the previous record, cleanup scatter_msdu_list
-@@ -1973,6 +1994,8 @@
+@@ -1973,6 +1997,8 @@
  		list_add_tail(&desc_info->list, &rx_desc_used_list[device_id]);
  
  		rxcb = ATH12K_SKB_RXCB(msdu);
@@ -5051,6 +5634,16 @@
  		dma_unmap_single(partner_dp->dev, rxcb->paddr,
  				 msdu->len + skb_tailroom(msdu),
  				 DMA_FROM_DEVICE);
+@@ -2052,7 +2078,8 @@
+ 		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
+ 		rx_ring = &partner_dp->rx_refill_buf_ring;
+ 
+-		ath12k_dp_rx_bufs_replenish(dp, rx_ring,
++		/* U60_WIFI7_DPRX_WBM_ERR_PARTNER_DP */
++		ath12k_dp_rx_bufs_replenish(partner_dp, rx_ring,
+ 					    &rx_desc_used_list[device_id],
+ 					    num_buffs_reaped[device_id]);
+ 	}
 --- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.c
 @@ -9,6 +9,8 @@
