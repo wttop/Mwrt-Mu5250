@@ -57,22 +57,24 @@ chmod 700 "$TS_STATE_DIR"
 ln -sfn /usr/share/v2ray/geoip.dat "$HONK_DATA/geoip.dat"
 ln -sfn /usr/share/v2ray/geosite.dat "$HONK_DATA/geosite.dat"
 
-# 若 /data/openwrt-custom/honk-data/config.dae 存在则自动恢复你的自定义大鹅配置
-if [ -f "$HONK_DATA/config.dae" ]; then
-    cp -pf "$HONK_DATA/config.dae" /etc/honk/config.dae
-    chmod 600 /etc/honk/config.dae
-fi
-if [ -f /etc/honk/config.dae ]; then
-    sed -i "s|data_dir:.*|data_dir: '$HONK_DATA'|g" /etc/honk/config.dae || true
-    cp -pf /etc/honk/config.dae "$ROOT/etc/honk/config.dae"
+# 默认直接使用持久化配置文件 /data/openwrt-custom/honk-data/config.dae（file 模式）
+if [ ! -s "$HONK_DATA/config.dae" ] && [ -s /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ]; then
     cp -pf /etc/honk/config.dae "$HONK_DATA/config.dae"
-    chmod 600 /etc/honk/config.dae "$ROOT/etc/honk/config.dae" "$HONK_DATA/config.dae"
+fi
+if [ -s "$HONK_DATA/config.dae" ]; then
+    sed -i "s|data_dir:.*|data_dir: '$HONK_DATA'|g" "$HONK_DATA/config.dae" || true
+    chmod 600 "$HONK_DATA/config.dae"
+    ln -sfn "$HONK_DATA/config.dae" /etc/honk/config.dae
+    ln -sfn "$HONK_DATA/config.dae" "$ROOT/etc/honk/config.dae"
 fi
 
 uci set honk.config.enabled='1'
+uci set honk.config.store='file'
+uci set honk.config.config_file="$HONK_DATA/config.dae"
 uci set honk.config.data_dir="$HONK_DATA"
 uci commit honk
 cp -pf /etc/config/honk "$ROOT/etc/config/honk"
+cp -pf /etc/config/honk "$HONK_DATA/honk.uci"
 
 # Tailscale 持久化状态路径与关闭 accept_routes（避免与外网子网路由冲突）
 uci set tailscale.settings.state_file="$TS_STATE_DIR/tailscaled.state"

@@ -66,9 +66,15 @@ $SUDO "$APK_BIN" --root "$STAGE" --arch aarch64_generic --scripts=no add \
 $SUDO chown -R "$(id -u):$(id -g)" "$STAGE"
 
 echo "==> Configuring default persistent paths & boot symlinks ..."
-# 1. Honk default UCI config -> persistent /data/openwrt-custom/honk-data
+# 1. Honk default UCI config -> persistent /data/openwrt-custom/honk-data/config.dae (file mode)
 if [ -f "$STAGE/etc/config/honk" ]; then
     sed -i "s|option enabled .*|option enabled '1'|g" "$STAGE/etc/config/honk"
+    sed -i "s|option store .*|option store 'file'|g" "$STAGE/etc/config/honk"
+    grep -q "option store" "$STAGE/etc/config/honk" || \
+        printf "\toption store 'file'\n" >> "$STAGE/etc/config/honk"
+    sed -i "s|option config_file .*|option config_file '/data/openwrt-custom/honk-data/config.dae'|g" "$STAGE/etc/config/honk"
+    grep -q "option config_file" "$STAGE/etc/config/honk" || \
+        printf "\toption config_file '/data/openwrt-custom/honk-data/config.dae'\n" >> "$STAGE/etc/config/honk"
     sed -i "s|option data_dir .*|option data_dir '/data/openwrt-custom/honk-data'|g" "$STAGE/etc/config/honk"
     grep -q "option data_dir" "$STAGE/etc/config/honk" || \
         printf "\toption data_dir '/data/openwrt-custom/honk-data'\n" >> "$STAGE/etc/config/honk"
@@ -107,21 +113,26 @@ start() {
 	[ -f /usr/share/v2ray/geoip.dat ] && ln -sfn /usr/share/v2ray/geoip.dat "$HONK_DATA/geoip.dat"
 	[ -f /usr/share/v2ray/geosite.dat ] && ln -sfn /usr/share/v2ray/geosite.dat "$HONK_DATA/geosite.dat"
 
-	# Restore persisted honk UCI config (preserves store='db'/'file', enabled, data_dir across flashes)
+	# Ensure persistent config.dae exists on eMMC and symlink /etc/honk/config.dae to it
+	if [ ! -s "$HONK_DATA/config.dae" ] && [ -s /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ]; then
+		cp -pf /etc/honk/config.dae "$HONK_DATA/config.dae"
+		chmod 600 "$HONK_DATA/config.dae"
+	fi
+	if [ -s "$HONK_DATA/config.dae" ]; then
+		chmod 600 "$HONK_DATA/config.dae"
+		ln -sfn "$HONK_DATA/config.dae" /etc/honk/config.dae
+	fi
+
+	# Restore persisted honk UCI config, defaulting to file mode + /data/openwrt-custom/honk-data/config.dae
 	if [ -s "$HONK_DATA/honk.uci" ]; then
 		cp -pf "$HONK_DATA/honk.uci" /etc/config/honk
 		chmod 600 /etc/config/honk
-	elif [ -s "$HONK_DATA/state/honk.db" ]; then
-		uci set honk.config.store='db' 2>/dev/null || :
+	else
+		uci set honk.config.store='file' 2>/dev/null || :
+		uci set honk.config.config_file="$HONK_DATA/config.dae" 2>/dev/null || :
 		uci set honk.config.data_dir="$HONK_DATA" 2>/dev/null || :
 		uci set honk.config.enabled='1' 2>/dev/null || :
 		uci commit honk 2>/dev/null || :
-	fi
-
-	# Restore user's persisted honk config.dae if present on eMMC
-	if [ -s "$HONK_DATA/config.dae" ]; then
-		cp -pf "$HONK_DATA/config.dae" /etc/honk/config.dae
-		chmod 600 /etc/honk/config.dae
 	fi
 
 	# Restore persisted tailscale UCI config (preserves port, accept_routes, state_file, etc.)
