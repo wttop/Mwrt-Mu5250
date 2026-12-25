@@ -82,20 +82,21 @@ fi
 if [ -f "$STAGE/etc/config/tailscale" ]; then
     sed -i "s|option state_file .*|option state_file '/data/openwrt-custom/tailscale-state/tailscaled.state'|g" "$STAGE/etc/config/tailscale"
     grep -q "option state_file" "$STAGE/etc/config/tailscale" || \
-        printf "\toption state_file '/data/openwrt-custom/tailscale-state/tailscaled.state'\n" >> "$STAGE/etc/config/tailscale"
+        printf "\n\toption state_file '/data/openwrt-custom/tailscale-state/tailscaled.state'\n" >> "$STAGE/etc/config/tailscale"
     if grep -q "option accept_routes" "$STAGE/etc/config/tailscale"; then
         sed -i "s|option accept_routes .*|option accept_routes '0'|g" "$STAGE/etc/config/tailscale"
     else
-        printf "\toption accept_routes '0'\n" >> "$STAGE/etc/config/tailscale"
+        printf "\n\toption accept_routes '0'\n" >> "$STAGE/etc/config/tailscale"
     fi
 fi
 
-# 3. Boot-time persistence sync helper (restores /data/openwrt-custom/honk-data/config.dae,
+# 3. Boot-time persistence sync helper (restores honk & tailscale UCI + config.dae,
 #    symlinks geoip/geosite, ensures tailscale0 firewall zone & dnsmasq upstream DNS)
 mkdir -p "$STAGE/etc/init.d" "$STAGE/etc/rc.d"
 cat > "$STAGE/etc/init.d/u60-custom-apps" <<'INITEOF'
 #!/bin/sh /etc/rc.common
 START=19
+STOP=90
 
 start() {
 	HONK_DATA="/data/openwrt-custom/honk-data"
@@ -106,10 +107,27 @@ start() {
 	[ -f /usr/share/v2ray/geoip.dat ] && ln -sfn /usr/share/v2ray/geoip.dat "$HONK_DATA/geoip.dat"
 	[ -f /usr/share/v2ray/geosite.dat ] && ln -sfn /usr/share/v2ray/geosite.dat "$HONK_DATA/geosite.dat"
 
+	# Restore persisted honk UCI config (preserves store='db'/'file', enabled, data_dir across flashes)
+	if [ -s "$HONK_DATA/honk.uci" ]; then
+		cp -pf "$HONK_DATA/honk.uci" /etc/config/honk
+		chmod 600 /etc/config/honk
+	elif [ -s "$HONK_DATA/state/honk.db" ]; then
+		uci set honk.config.store='db' 2>/dev/null || :
+		uci set honk.config.data_dir="$HONK_DATA" 2>/dev/null || :
+		uci set honk.config.enabled='1' 2>/dev/null || :
+		uci commit honk 2>/dev/null || :
+	fi
+
 	# Restore user's persisted honk config.dae if present on eMMC
 	if [ -s "$HONK_DATA/config.dae" ]; then
 		cp -pf "$HONK_DATA/config.dae" /etc/honk/config.dae
 		chmod 600 /etc/honk/config.dae
+	fi
+
+	# Restore persisted tailscale UCI config (preserves port, accept_routes, state_file, etc.)
+	if [ -s "$TS_STATE/tailscale.uci" ]; then
+		cp -pf "$TS_STATE/tailscale.uci" /etc/config/tailscale
+		chmod 644 /etc/config/tailscale
 	fi
 
 	# Ensure tailscale0 firewall zone exists (in-place append compatible with bind-mounted firewall)
@@ -147,9 +165,16 @@ FWEOF
 		uci commit dhcp 2>/dev/null || :
 	fi
 }
+
+stop() {
+	# Snapshot live UCI configs back to eMMC before reboot/shutdown
+	[ -s /etc/config/honk ] && cp -pf /etc/config/honk /data/openwrt-custom/honk-data/honk.uci 2>/dev/null || :
+	[ -s /etc/config/tailscale ] && cp -pf /etc/config/tailscale /data/openwrt-custom/tailscale-state/tailscale.uci 2>/dev/null || :
+}
 INITEOF
 chmod 0755 "$STAGE/etc/init.d/u60-custom-apps"
 ln -sfn ../init.d/u60-custom-apps "$STAGE/etc/rc.d/S19u60-custom-apps"
+ln -sfn ../init.d/u60-custom-apps "$STAGE/etc/rc.d/K90u60-custom-apps"
 
 # 4. Enable honk & tailscale rc.d symlinks dynamically from their init.d START/STOP
 enable_init() {
