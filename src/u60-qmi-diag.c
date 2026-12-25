@@ -5855,7 +5855,7 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
     fprintf(fp, ",\"interleave\":%s", cap->sequential ? "false" : "true");
     if (!running && cap->trace) sig_trace_json(fp, cap->trace);
     fprintf(fp, ",\"capture_profile\":\"%s\",\"idle_wait_us\":%u,\"prewarm_count\":%u,\"prewarm_active\":%s",
-            cap->profile ? cap->profile : "eco", cap->profile ? cap->idle_us : 1500u,
+            cap->profile ? cap->profile : "performance", cap->profile ? cap->idle_us : 10u,
             atomic_load(&cap->prewarm_count), running && atomic_load(&cap->prewarm_active) ? "true" : "false");
     fprintf(fp, ",\"capture_ready\":%s,\"output_bytes\":%llu,",
             cap->ready && running ? "true" : "false", cap->output_bytes);
@@ -7435,10 +7435,10 @@ cleanup:
 }
 
 static bool sig_configure_poll(SigCapture *cap, const char *profile, const char *idle) {
-    if (!profile || !*profile) profile = "eco";
+    if (!profile || !*profile) profile = "performance";
     if (!strcmp(profile, "eco")) cap->idle_us = 1500;
     else if (!strcmp(profile, "balanced")) cap->idle_us = 750;
-    else if (!strcmp(profile, "performance")) cap->idle_us = 250;
+    else if (!strcmp(profile, "performance")) cap->idle_us = 10;
     else return false;
     cap->profile = profile;
     if (idle && *idle) {
