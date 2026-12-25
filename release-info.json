@@ -1,0 +1,11 @@
+{
+  "tag": "v7.3.9-20261225-2337-c3bb604",
+  "commit": "c3bb604e3c2f49c5ced40b2ef69d94cc9cf0eac9",
+  "built_at": "2026-12-25T23:40:25Z",
+  "package": "mwrt-u60pro-7.3.9-installer.tar.gz",
+  "sha256": "03d0bb7c288173e34e27a1a8692c34715b2509e836405da9a770c02e0fa215ce",
+  "size_bytes": 94837775,
+  "installer_url": "https://github.com/wttop/Mwrt-Mu5250/releases/download/v7.3.9-20261225-2337-c3bb604/u60-install.sh",
+  "package_url": "https://github.com/wttop/Mwrt-Mu5250/releases/download/v7.3.9-20261225-2337-c3bb604/mwrt-u60pro-7.3.9-installer.tar.gz",
+  "latest_installer_url": "https://raw.githubusercontent.com/wttop/Mwrt-Mu5250/release/u60-install.sh"
+}
