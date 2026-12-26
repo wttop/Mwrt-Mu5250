@@ -67,7 +67,7 @@ static int aw9523b_hw_init(struct aw9523b_bl *bl)
 	if (bl->pwr_gpiod && !bl->pwr_on) {
 		gpiod_set_value_cansleep(bl->pwr_gpiod, 1);
 		bl->pwr_on = true;
-		msleep(25);
+		usleep_range(3000, 4000);
 	}
 	/*
 	 * Only pulse AW9523B SHDN if chip is not already responding on I2C (e.g. cold
@@ -115,6 +115,21 @@ static int aw9523b_bl_set_Locked(struct aw9523b_bl *bl, u8 level)
 {
 	u8 dim = (level < 6) ? mu5250_low_lut[level] : level;
 	int i, ret;
+
+	if (level == 0) {
+		if (bl->chip_ready) {
+			for (i = 0; i < ARRAY_SIZE(mu5250_dim_regs); i++)
+				(void)aw9523b_write_reg(bl->client, mu5250_dim_regs[i], 0);
+		}
+		if (bl->shdn_gpiod)
+			gpiod_set_value_cansleep(bl->shdn_gpiod, 0);
+		if (bl->pwr_gpiod && bl->pwr_on) {
+			gpiod_set_value_cansleep(bl->pwr_gpiod, 0);
+			bl->pwr_on = false;
+		}
+		bl->chip_ready = false;
+		return 0;
+	}
 
 	if (!bl->chip_ready) {
 		ret = aw9523b_hw_init(bl);

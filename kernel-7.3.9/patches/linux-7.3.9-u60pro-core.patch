@@ -571,9 +571,11 @@
 +obj-y += aw9523b_bl.o
 --- a/drivers/mmc/host/sdhci-msm.c
 +++ b/drivers/mmc/host/sdhci-msm.c
-@@ -312,6 +312,26 @@
+@@ -311,7 +311,28 @@
+ 	u32 dll_config;
  	u32 ddr_config;
  	bool vqmmc_enabled;
++	bool vqmmc_lpm; /* U60_SDHCI_VQMMC_LPM_FIELD */
  	bool non_cqe_ice_init_done;
 +	/* U60_SDHCI_MSM_CX_COLLAPSE_RESTORE (matches Stock 5.15 qcom,restore-after-cx-collapse) */
 +	bool cx_regs_saved;
@@ -598,7 +600,7 @@
  };
  
  static const struct sdhci_msm_offset *sdhci_priv_msm_offset(struct sdhci_host *host)
-@@ -2556,6 +2576,7 @@
+@@ -2556,6 +2577,7 @@
  	{.compatible = "qcom,sdm670-sdhci", .data = &sdm845_sdhci_var},
  	{.compatible = "qcom,sdm845-sdhci", .data = &sdm845_sdhci_var},
  	{.compatible = "qcom,sc7180-sdhci", .data = &sdm845_sdhci_var},
@@ -606,7 +608,7 @@
  	{},
  };
  
-@@ -2929,6 +2950,94 @@
+@@ -2929,6 +2951,94 @@
  		clk_disable_unprepare(msm_host->bus_clk);
  }
  
@@ -701,7 +703,7 @@
  static int sdhci_msm_runtime_suspend(struct device *dev)
  {
  	struct sdhci_host *host = dev_get_drvdata(dev);
-@@ -2940,6 +3049,8 @@
+@@ -2940,11 +3050,20 @@
  	host->runtime_suspended = true;
  	spin_unlock_irqrestore(&host->lock, flags);
  
@@ -710,10 +712,29 @@
  	/* Drop the performance vote */
  	dev_pm_opp_set_rate(dev, 0);
  	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
-@@ -2956,10 +3067,16 @@
+ 				   msm_host->bulk_clks);
+ 
++	/* U60_SDHCI_VQMMC_LPM_SUSPEND */
++	if (host->mmc && !IS_ERR_OR_NULL(host->mmc->supply.vqmmc) &&
++	    !msm_host->vqmmc_lpm) {
++		if (!regulator_set_load(host->mmc->supply.vqmmc, 0))
++			msm_host->vqmmc_lpm = true;
++	}
++
+ 	return sdhci_msm_ice_suspend(msm_host);
+ }
+ 
+@@ -2956,10 +3075,23 @@
  	unsigned long flags;
  	int ret;
  
++	/* U60_SDHCI_VQMMC_LPM_RESUME */
++	if (msm_host->vqmmc_lpm && host->mmc &&
++	    !IS_ERR_OR_NULL(host->mmc->supply.vqmmc)) {
++		(void)regulator_set_load(host->mmc->supply.vqmmc, 325000);
++		msm_host->vqmmc_lpm = false;
++	}
++
 +	if (msm_host->clk_rate)
 +		dev_pm_opp_set_rate(dev, msm_host->clk_rate);
 +
@@ -727,7 +748,7 @@
  	/*
  	 * Whenever core-clock is gated dynamically, it's needed to
  	 * restore the SDR DLL settings when the clock is ungated.
-@@ -2970,8 +3087,6 @@
+@@ -2970,8 +3102,6 @@
  			return ret;
  	}
  
@@ -1103,7 +1124,7 @@
  
  	ret = gsi_reg_init(gsi, pdev);
  	if (ret)
-@@ -2396,6 +2455,234 @@
+@@ -2396,6 +2455,510 @@
  	return ret;
  }
  
@@ -1335,6 +1356,282 @@
 +	mutex_unlock(&gsi->mutex);
 +}
 +
++/* U60_GSI_XDCI_IMPL_V3 */
++#define GSI_U60_PROT_XDCI		0x03U
++
++static void gsi_u60_xdci_force_dealloc_locked(struct gsi *gsi, u32 ch_id)
++{
++	struct gsi_channel *channel = &gsi->channel[ch_id];
++	enum gsi_channel_state state;
++
++	channel->gsi = gsi;
++	state = gsi_channel_state(channel);
++	if (state == GSI_CHANNEL_STATE_NOT_ALLOCATED)
++		return;
++
++	if (state == GSI_CHANNEL_STATE_STARTED ||
++	    state == GSI_CHANNEL_STATE_FLOW_CONTROLLED)
++		(void)gsi_channel_stop_command(channel);
++
++	state = gsi_channel_state(channel);
++	if (state != GSI_CHANNEL_STATE_NOT_ALLOCATED &&
++	    state != GSI_CHANNEL_STATE_ALLOCATED) {
++		/*
++		 * Qualcomm gsim.ko gsi_reset_channel: when a peripheral (DWC3 XDCI)
++		 * disconnects mid-burst, CH_STOP transitions ch 28 (USB_CONS) to
++		 * STOP_IN_PROC (4). Upstream gsi_channel_reset_command() only accepts
++		 * STOPPED/ERROR, whereas GSI silicon explicitly exits STOP_IN_PROC (4)
++		 * and FLOW_CONTROLLED (5) back to ALLOCATED (1) via GSI_CH_RESET!
++		 */
++		usleep_range(USEC_PER_MSEC, 2 * USEC_PER_MSEC);
++		gsi_channel_command(channel, GSI_CH_RESET);
++	}
++
++	if (gsi_channel_state(channel) == GSI_CHANNEL_STATE_ALLOCATED)
++		gsi_channel_de_alloc_command(gsi, ch_id);
++}
++
++void gsi_u60_xdci_set_max_pkt_size(struct gsi *gsi, u16 max_pkt_size)
++{
++	const struct reg *reg;
++	u32 val;
++
++	if (!gsi)
++		return;
++	mutex_lock(&gsi->mutex);
++	reg = gsi_reg(gsi, CNTXT_SCRATCH_0);
++	val = ioread32(gsi->virt + reg_offset(reg));
++	if (max_pkt_size >= 1024U)
++		val |= BIT(15);
++	else
++		val &= ~BIT(15);
++	iowrite32(val, gsi->virt + reg_offset(reg));
++	mutex_unlock(&gsi->mutex);
++}
++
++int gsi_u60_xdci_channel_setup(struct gsi *gsi, u32 ch_id, bool toward_ipa,
++			       dma_addr_t trb_ring_iova, u32 xfer_ring_len,
++			       u16 last_trb_addr, u16 buf_len,
++			       u8 rsc_idx, u8 dep_epnum, u8 intr_num,
++			       u32 *out_evt_id, phys_addr_t *out_ch_db_pa)
++{
++	struct gsi_channel *channel;
++	const struct reg *reg;
++	u32 evt_id, val, ch_db_off;
++	int ret;
++
++	if (!gsi || ch_id >= GSI_CHANNEL_COUNT_MAX || xfer_ring_len < 32U ||
++	    !out_evt_id || !out_ch_db_pa)
++		return -EINVAL;
++
++	mutex_lock(&gsi->mutex);
++
++	evt_id = ffz(gsi->event_bitmap);
++	if (evt_id >= gsi->evt_ring_count) {
++		mutex_unlock(&gsi->mutex);
++		return -ENOSPC;
++	}
++	gsi->event_bitmap |= BIT(evt_id);
++
++	channel = &gsi->channel[ch_id];
++	channel->gsi = gsi;
++	channel->toward_ipa = toward_ipa;
++	channel->evt_ring_id = evt_id;
++
++	ret = gsi_evt_ring_alloc_command(gsi, evt_id);
++	if (ret) {
++		gsi->event_bitmap &= ~BIT(evt_id);
++		mutex_unlock(&gsi->mutex);
++		return ret;
++	}
++
++	/* Silicon-verified SDX75 XDCI Event Ring context (EV_INTYPE=0 MSI, R_LENGTH=xfer_len-16) */
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_0);
++	val = reg_encode(reg, EV_CHTYPE, GSI_U60_PROT_XDCI) |
++	      reg_encode(reg, EV_ELEMENT_SIZE, 16);
++	iowrite32(val, gsi->virt + reg_n_offset(reg, evt_id));
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_1);
++	val = reg_encode(reg, R_LENGTH, xfer_ring_len - 16U);
++	iowrite32(val, gsi->virt + reg_n_offset(reg, evt_id));
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_2);
++	iowrite32(lower_32_bits(trb_ring_iova), gsi->virt + reg_n_offset(reg, evt_id));
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_3);
++	iowrite32(upper_32_bits(trb_ring_iova), gsi->virt + reg_n_offset(reg, evt_id));
++
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_8);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_9);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_10);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_11);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_12);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++	reg = gsi_reg(gsi, EV_CH_E_CNTXT_13);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++
++	/* DWC3_GEVNTCOUNT(intr_num) @ 0x0a60c40c + intr_num * 0x10 (1:1 mapped in SID 0x420) */
++	reg = gsi_reg(gsi, EV_CH_E_SCRATCH_0);
++	iowrite32(0x0a60c40cU + ((u32)intr_num * 0x10U),
++		  gsi->virt + reg_n_offset(reg, evt_id));
++
++	reg = gsi_reg(gsi, EV_CH_E_SCRATCH_1);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, evt_id));
++
++	/*
++	 * gsim.ko gsi_alloc_evt_ring (0x493c, 0x4b24..0x4b38):
++	 * For GSI_CHAN_PROT_XDCI (3), CPU NEVER writes EV_CH_E_DOORBELL_0/1,
++	 * and BIT(evt_id) MUST remain disabled in CNTXT_SRC_IEOB_IRQ_MSK!
++	 */
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&gsi->ieob_lock, flags);
++		gsi->wdi3_msi_bitmap &= ~BIT(evt_id);
++		reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK);
++		iowrite32(gsi->ieob_enabled_bitmap | gsi->wdi3_msi_bitmap,
++			  gsi->virt + reg_offset(reg));
++		reg = gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_CLR);
++		iowrite32(BIT(evt_id), gsi->virt + reg_offset(reg));
++		spin_unlock_irqrestore(&gsi->ieob_lock, flags);
++	}
++
++	/* Self-heal any residual STOP_IN_PROC/ALLOCATED state before alloc */
++	gsi_u60_xdci_force_dealloc_locked(gsi, ch_id);
++
++	ret = gsi_channel_alloc_command(gsi, ch_id);
++	if (ret) {
++		gsi_evt_ring_de_alloc_command(gsi, evt_id);
++		gsi->event_bitmap &= ~BIT(evt_id);
++		mutex_unlock(&gsi->mutex);
++		return ret;
++	}
++
++	/* Silicon-verified SDX75 XDCI Channel context & scratch */
++	reg = gsi_reg(gsi, CH_C_CNTXT_0);
++	val = reg_encode(reg, CHTYPE_PROTOCOL, GSI_U60_PROT_XDCI) |
++	      reg_encode(reg, ELEMENT_SIZE, 16);
++	if (toward_ipa)
++		val |= reg_bit(reg, CHTYPE_DIR);
++	iowrite32(val, gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_1);
++	val = reg_encode(reg, CH_R_LENGTH, xfer_ring_len) |
++	      reg_encode(reg, CH_ERINDEX, evt_id);
++	iowrite32(val, gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_2);
++	iowrite32(lower_32_bits(trb_ring_iova), gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_CNTXT_3);
++	iowrite32(upper_32_bits(trb_ring_iova), gsi->virt + reg_n_offset(reg, ch_id));
++
++	/*
++	 * Silicon-verified SDX75 XDCI CH_C_QOS (ipam.ko + gsim.ko v3.0):
++	 *   DB_IN_BYTES = BIT(24) MUST be set so QSCRATCH & CPU CH_C_DOORBELL_0
++	 *   writes are interpreted as TRB byte IOVAs rather than element indices!
++	 *   OUT (ch 14, toward_ipa=true):  WRR=4, PREFETCH=1 (FREE),  EMPTY_THR=0 -> 0x01000404
++	 *   IN  (ch 28, toward_ipa=false): WRR=5, PREFETCH=2 (SMART), EMPTY_THR=3 -> 0x01030805
++	 */
++	reg = gsi_reg(gsi, CH_C_QOS);
++	val = toward_ipa ? 0x01000404U : 0x01030805U;
++	iowrite32(val, gsi->virt + reg_n_offset(reg, ch_id));
++
++	val = ((u32)last_trb_addr & 0xffffU) |
++	      (((u32)rsc_idx & 0x7fU) << 20) |
++	      ((((u32)buf_len >> 10) & 0x1fU) << 27);
++	reg = gsi_reg(gsi, CH_C_SCRATCH_0);
++	iowrite32(val, gsi->virt + reg_n_offset(reg, ch_id));
++
++	/* DWC3_DEPCMD(dep_epnum) @ 0x0a60c80c + (dep_epnum << 4) */
++	reg = gsi_reg(gsi, CH_C_SCRATCH_1);
++	iowrite32(0x0a60c80cU + (((u32)dep_epnum) << 4),
++		  gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_2);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_SCRATCH_3);
++	iowrite32(0, gsi->virt + reg_n_offset(reg, ch_id));
++
++	reg = gsi_reg(gsi, CH_C_DOORBELL_0);
++	ch_db_off = reg_n_offset(reg, ch_id);
++
++	*out_evt_id = evt_id;
++	*out_ch_db_pa = gsi->phys_addr + ch_db_off;
++	mutex_unlock(&gsi->mutex);
++	return 0;
++}
++
++int gsi_u60_xdci_channel_start(struct gsi *gsi, u32 ch_id,
++			       dma_addr_t trb_ring_iova)
++{
++	struct gsi_channel *channel;
++	const struct reg *reg;
++	int ret;
++
++	if (!gsi || ch_id >= GSI_CHANNEL_COUNT_MAX)
++		return -EINVAL;
++
++	mutex_lock(&gsi->mutex);
++	channel = &gsi->channel[ch_id];
++	channel->gsi = gsi;
++	ret = gsi_channel_start_command(channel);
++	if (!ret) {
++		/* gsim.ko gsi_start_channel (0xa314..0xa324): seed CH_C_DOORBELL_1 MSB */
++		reg = gsi_reg(gsi, CH_C_DOORBELL_0);
++		iowrite32(upper_32_bits(trb_ring_iova),
++			  gsi->virt + reg_n_offset(reg, ch_id) + 4U);
++	}
++	mutex_unlock(&gsi->mutex);
++	return ret;
++}
++
++void gsi_u60_xdci_ring_ch_doorbell(struct gsi *gsi, u32 ch_id, u64 db_iova)
++{
++	const struct reg *reg;
++	u32 off;
++
++	if (!gsi || ch_id >= GSI_CHANNEL_COUNT_MAX)
++		return;
++	reg = gsi_reg(gsi, CH_C_DOORBELL_0);
++	off = reg_n_offset(reg, ch_id);
++	iowrite32(upper_32_bits(db_iova), gsi->virt + off + 4U);
++	iowrite32(lower_32_bits(db_iova), gsi->virt + off);
++}
++
++void gsi_u60_xdci_channel_teardown(struct gsi *gsi, u32 ch_id, u32 evt_id)
++{
++	if (!gsi || ch_id >= GSI_CHANNEL_COUNT_MAX)
++		return;
++	mutex_lock(&gsi->mutex);
++	gsi_u60_xdci_force_dealloc_locked(gsi, ch_id);
++
++	if (evt_id < gsi->evt_ring_count &&
++	    gsi_evt_ring_state(gsi, evt_id) == GSI_EVT_RING_STATE_ALLOCATED) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&gsi->ieob_lock, flags);
++		gsi->wdi3_msi_bitmap &= ~BIT(evt_id);
++		iowrite32(gsi->ieob_enabled_bitmap | gsi->wdi3_msi_bitmap,
++			  gsi->virt + reg_offset(gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_MSK)));
++		iowrite32(BIT(evt_id),
++			  gsi->virt + reg_offset(gsi_reg(gsi, CNTXT_SRC_IEOB_IRQ_CLR)));
++		if (!(gsi->ieob_enabled_bitmap | gsi->wdi3_msi_bitmap))
++			__gsi_irq_type_update(gsi, gsi->type_enabled_bitmap & ~GSI_IEOB);
++		spin_unlock_irqrestore(&gsi->ieob_lock, flags);
++
++		gsi_evt_ring_reset_command(gsi, evt_id);
++		gsi_evt_ring_de_alloc_command(gsi, evt_id);
++		gsi->event_bitmap &= ~BIT(evt_id);
++	}
++	mutex_unlock(&gsi->mutex);
++}
++
  /* Inverse of gsi_init() */
  void gsi_exit(struct gsi *gsi)
  {
@@ -1364,7 +1661,15 @@
  
  	struct napi_struct napi;
  };
-@@ -146,6 +148,8 @@
+@@ -136,6 +138,7 @@
+ struct gsi {
+ 	struct device *dev;		/* Same as IPA device */
+ 	enum ipa_version version;
++	phys_addr_t phys_addr; /* U60_GSI_PHYS_ADDR */
+ 	void __iomem *virt;		/* I/O mapped registers */
+ 	const struct regs *regs;
+ 
+@@ -146,6 +149,8 @@
  	u32 modem_channel_bitmap;	/* modem channels to allocate */
  	u32 type_enabled_bitmap;	/* GSI IRQ types enabled */
  	u32 ieob_enabled_bitmap;	/* IEOB IRQ enabled (event rings) */
@@ -1373,7 +1678,7 @@
  	int result;			/* Negative errno (generic commands) */
  	struct completion completion;	/* Signals GSI command completion */
  	struct mutex mutex;		/* protects commands, programming */
-@@ -274,4 +278,15 @@
+@@ -274,4 +279,27 @@
   */
  void gsi_exit(struct gsi *gsi);
  
@@ -1388,6 +1693,18 @@
 +int gsi_u60_wdi3_channel_stop(struct gsi *gsi, u32 ch_id);
 +void gsi_u60_wdi3_channel_teardown(struct gsi *gsi, u32 ch_id, u32 evt_id);
 +
++/* U60_GSI_XDCI_API_V2 */
++void gsi_u60_xdci_set_max_pkt_size(struct gsi *gsi, u16 max_pkt_size);
++int gsi_u60_xdci_channel_setup(struct gsi *gsi, u32 ch_id, bool toward_ipa,
++			       dma_addr_t trb_ring_iova, u32 xfer_ring_len,
++			       u16 last_trb_addr, u16 buf_len,
++			       u8 rsc_idx, u8 dep_epnum, u8 intr_num,
++			       u32 *out_evt_id, phys_addr_t *out_ch_db_pa);
++int gsi_u60_xdci_channel_start(struct gsi *gsi, u32 ch_id,
++			       dma_addr_t trb_ring_iova);
++void gsi_u60_xdci_ring_ch_doorbell(struct gsi *gsi, u32 ch_id, u64 db_iova);
++void gsi_u60_xdci_channel_teardown(struct gsi *gsi, u32 ch_id, u32 evt_id);
++
  #endif /* _GSI_H_ */
 --- a/drivers/net/ipa/gsi_reg.c
 +++ b/drivers/net/ipa/gsi_reg.c
@@ -1399,6 +1716,14 @@
  		return &gsi_regs_v5_0;
  
  	default:
+@@ -145,6 +146,7 @@
+ 		return -EINVAL;
+ 	}
+ 
++	gsi->phys_addr = res->start; /* U60_GSI_SAVE_PHYS */
+ 	gsi->virt = ioremap(res->start, size);
+ 	if (!gsi->virt) {
+ 		dev_err(dev, "unable to remap \"gsi\" memory\n");
 --- a/drivers/net/ipa/gsi_trans.c
 +++ b/drivers/net/ipa/gsi_trans.c
 @@ -463,7 +463,8 @@
@@ -1779,7 +2104,15 @@
  #endif /* _IPA_DATA_H_ */
 --- a/drivers/net/ipa/ipa_endpoint.c
 +++ b/drivers/net/ipa/ipa_endpoint.c
-@@ -676,6 +676,10 @@
+@@ -9,6 +9,7 @@
+ #include <linux/device.h>
+ #include <linux/dma-direction.h>
+ #include <linux/if_rmnet.h>
++#include <linux/ipa_wdi3_u60.h> /* U60_IPA_USB_GSI_INC */
+ #include <linux/types.h>
+ 
+ #include "gsi.h"
+@@ -676,6 +677,10 @@
  	}
  	val |= reg_encode(reg, CS_OFFLOAD_EN, enabled);
  	/* CS_GEN_QMB_MASTER_SEL is 0 */
@@ -1790,7 +2123,7 @@
  
  	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
  }
-@@ -813,6 +817,13 @@
+@@ -813,6 +818,13 @@
  
  			val |= reg_bit(reg, HDR_OFST_PKT_SIZE_VALID);
  			val |= reg_encode(reg, HDR_OFST_PKT_SIZE, off);
@@ -1804,7 +2137,7 @@
  		}
  		/* For QMAP TX, metadata offset is 0 (modem assumes this) */
  		val |= reg_bit(reg, HDR_OFST_METADATA_VALID);
-@@ -846,7 +857,8 @@
+@@ -846,7 +858,8 @@
  		 * *not* pad packets it sends, however, so the pad field
  		 * (although 0) should be ignored.
  		 */
@@ -1814,7 +2147,7 @@
  			val |= reg_bit(reg, HDR_TOTAL_LEN_OR_PAD_VALID);
  			/* HDR_TOTAL_LEN_OR_PAD is 0 (pad, not total_len) */
  			val |= reg_bit(reg, HDR_PAYLOAD_LEN_INC_PADDING);
-@@ -857,6 +869,8 @@
+@@ -857,6 +870,8 @@
  	/* HDR_PAYLOAD_LEN_INC_PADDING is 0 */
  	if (!endpoint->toward_ipa)
  		val |= reg_encode(reg, HDR_PAD_TO_ALIGNMENT, pad_align);
@@ -1823,7 +2156,7 @@
  
  	/* IPA v4.5 adds some most-significant bits to a few fields,
  	 * two of which are defined in the HDR (not HDR_EXT) register.
-@@ -910,6 +924,7 @@
+@@ -910,6 +925,7 @@
  		return;		/* Register not valid for RX endpoints */
  
  	reg = ipa_reg(ipa, ENDP_INIT_MODE);
@@ -1831,7 +2164,7 @@
  	if (endpoint->config.dma_mode) {
  		enum ipa_endpoint_name name = endpoint->config.dma_endpoint;
  		u32 dma_endpoint_id = ipa->name_map[name]->endpoint_id;
-@@ -918,6 +933,12 @@
+@@ -918,6 +934,12 @@
  		val |= reg_encode(reg, DEST_PIPE_INDEX, dma_endpoint_id);
  	} else {
  		val = reg_encode(reg, ENDP_MODE, IPA_BASIC);
@@ -1844,7 +2177,7 @@
  	}
  	/* All other bits unspecified (and 0) */
  
-@@ -1224,6 +1245,18 @@
+@@ -1224,6 +1246,18 @@
  				  endpoint->config.tx.seq_rep_type);
  
  	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
@@ -1863,7 +2196,7 @@
  }
  
  /**
-@@ -1243,8 +1276,9 @@
+@@ -1243,8 +1277,9 @@
  	 * hold the linear portion of the skb and all its fragments.
  	 * If not, see if we can linearize it before giving up.
  	 */
@@ -1874,7 +2207,7 @@
  		if (skb_linearize(skb))
  			return -E2BIG;
  		nr_frags = 0;
-@@ -1287,11 +1321,13 @@
+@@ -1287,11 +1322,13 @@
  			status_endpoint_id = ipa->name_map[name]->endpoint_id;
  
  			val |= reg_encode(reg, STATUS_ENDP, status_endpoint_id);
@@ -1889,7 +2222,7 @@
  	}
  
  	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
-@@ -1312,8 +1348,9 @@
+@@ -1312,8 +1349,9 @@
  		return -ENOMEM;
  
  	/* Offset the buffer to make space for skb headroom */
@@ -1900,7 +2233,7 @@
  
  	ret = gsi_trans_page_add(trans, page, len, offset);
  	if (ret)
-@@ -1430,7 +1467,11 @@
+@@ -1430,7 +1468,11 @@
  	if (!endpoint->netdev)
  		return false;
  
@@ -1913,7 +2246,7 @@
  
  	skb = build_skb(page_address(page), buffer_size);
  	if (skb) {
-@@ -1487,8 +1528,9 @@
+@@ -1487,8 +1529,9 @@
  	struct ipa *ipa = endpoint->ipa;
  	u32 endpoint_id;
  
@@ -1924,31 +2257,38 @@
  		return false;	/* No valid tag */
  
  	/* The status contains a valid tag.  We know the packet was sent to
-@@ -1516,6 +1558,11 @@
+@@ -1516,6 +1559,15 @@
  	struct ipa *ipa = endpoint->ipa;
  	u32 rule;
  
++	/* U60_IPA_USB_GSI_EXC_DROP_ACCEPT */
 +	/* U60_IPA_WDI3_EXC_EARLY_ACCEPT */
-+	if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
-+	    ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT) == 1)
-+		return false;
++	if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]) {
++		u32 src_ep = ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT);
++
++		if (src_ep == 1 || src_ep == 0)
++			return false;
++	}
 +
  	/* If the status indicates a tagged transfer, we'll drop the packet */
  	if (ipa_endpoint_status_tag_valid(endpoint, data))
  		return true;
-@@ -1525,6 +1572,11 @@
+@@ -1525,6 +1577,14 @@
  	if (exception)
  		return exception == IPA_STATUS_EXCEPTION_DEAGGR;
  
 +	/* U60_IPA_WDI3_EXC_DROP_GUARD */
-+	if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
-+	    ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT) == 1)
-+		return false;
++	if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]) {
++		u32 src_ep = ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT);
++
++		if (src_ep == 1 || src_ep == 0)
++			return false;
++	}
 +
  	/* Drop the packet if it fails to match a routing rule; otherwise no */
  	rule = ipa_status_extract(ipa, data, STATUS_ROUTER_RULE_INDEX);
  
-@@ -1567,10 +1619,18 @@
+@@ -1567,10 +1627,18 @@
  		 * And if checksum offload is enabled a trailer containing
  		 * computed checksum information will be appended.
  		 */
@@ -1968,7 +2308,7 @@
  
  		if (!ipa_endpoint_status_drop(endpoint, data)) {
  			void *data2;
-@@ -1579,13 +1639,14 @@
+@@ -1579,13 +1647,18 @@
  			/* Client receives only packet data (no status) */
  			data2 = data + IPA_STATUS_SIZE;
  
@@ -1979,10 +2319,14 @@
 -			 */
 -			extra = DIV_ROUND_CLOSEST(unused * len, total_len);
 -			ipa_endpoint_skb_copy(endpoint, data2, length, extra);
++			/* U60_IPA_USB_GSI_EXC_PARSE */
 +			/* U60_IPA_WDI3_EXC_PARSE */
 +			if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
 +			    ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT) == 1) {
 +				ipa_u60_wdi3_rx_exception(endpoint, data2, length);
++			} else if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_RX] &&
++				   ipa_status_extract(ipa, data, STATUS_SRC_ENDPOINT) == 0) {
++				ipa_u60_usb_gsi_rx_exception(endpoint, data2, length);
 +			} else {
 +				extra = DIV_ROUND_CLOSEST(unused * len, total_len);
 +				ipa_endpoint_skb_copy(endpoint, data2, length, extra);
@@ -1990,7 +2334,26 @@
  		}
  
  		/* Consume status and the full packet it describes */
-@@ -1934,7 +1995,8 @@
+@@ -1909,6 +1982,9 @@
+ 	if (ipa->modem_netdev)
+ 		ipa_modem_suspend(ipa->modem_netdev);
+ 
++	/* U60_IPA_AP_LAN_TX_PM */
++	if (ipa->name_map[IPA_ENDPOINT_AP_LAN_TX])
++		ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_TX]);
+ 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+ 	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
+ }
+@@ -1920,6 +1996,8 @@
+ 
+ 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
+ 	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
++	if (ipa->name_map[IPA_ENDPOINT_AP_LAN_TX])
++		ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_TX]);
+ 
+ 	if (ipa->modem_netdev)
+ 		ipa_modem_resume(ipa->modem_netdev);
+@@ -1934,7 +2012,8 @@
  	if (endpoint->ee_id != GSI_EE_AP)
  		return;
  
@@ -2000,7 +2363,7 @@
  	if (!endpoint->toward_ipa) {
  		/* RX transactions require a single TRE, so the maximum
  		 * backlog is the same as the maximum outstanding TREs.
-@@ -2141,7 +2203,7 @@
+@@ -2141,7 +2220,7 @@
  		      const struct ipa_gsi_endpoint_data *data)
  {
  	enum ipa_endpoint_name name;
@@ -2009,7 +2372,7 @@
  
  	BUILD_BUG_ON(!IPA_REPLENISH_BATCH);
  
-@@ -2171,11 +2233,15 @@
+@@ -2171,11 +2250,15 @@
  		ipa_endpoint_init_one(ipa, name, data);
  
  		if (data->endpoint.filter_support)
@@ -2028,7 +2391,15 @@
  		ipa_endpoint_exit(ipa);
 --- a/drivers/net/ipa/ipa_endpoint.h
 +++ b/drivers/net/ipa/ipa_endpoint.h
-@@ -35,10 +35,12 @@
+@@ -26,6 +26,7 @@
+ 
+ enum ipa_endpoint_name {
+ 	IPA_ENDPOINT_AP_COMMAND_TX,
++	IPA_ENDPOINT_AP_LAN_TX,
+ 	IPA_ENDPOINT_AP_LAN_RX,
+ 	IPA_ENDPOINT_AP_MODEM_TX,
+ 	IPA_ENDPOINT_AP_MODEM_RX,
+@@ -35,10 +36,12 @@
  	IPA_ENDPOINT_MODEM_AP_TX,
  	IPA_ENDPOINT_MODEM_AP_RX,
  	IPA_ENDPOINT_MODEM_DL_NLO_TX,
@@ -2042,6 +2413,25 @@
  
  /**
   * struct ipa_endpoint_tx - Endpoint configuration for TX endpoints
+--- a/drivers/net/ipa/ipa_gsi.c
++++ b/drivers/net/ipa/ipa_gsi.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/types.h>
++#include <linux/ipa_wdi3_u60.h> /* U60_IPA_GSI_LAN_TX_WAKE */
+ 
+ #include "gsi_trans.h"
+ #include "ipa.h"
+@@ -47,6 +48,8 @@
+ 	endpoint = ipa->channel_map[channel_id];
+ 	if (endpoint->netdev)
+ 		netdev_completed_queue(endpoint->netdev, count, byte_count);
++	else if (endpoint == ipa->name_map[IPA_ENDPOINT_AP_LAN_TX])
++		ipa_u60_usb_gsi_notify_lan_tx_completed();
+ }
+ 
+ /* Indicate whether an endpoint config data entry is "empty" */
 --- a/drivers/net/ipa/ipa_main.c
 +++ b/drivers/net/ipa/ipa_main.c
 @@ -5,7 +5,9 @@
@@ -2054,7 +2444,15 @@
  #include <linux/io.h>
  #include <linux/module.h>
  #include <linux/of.h>
-@@ -108,6 +110,115 @@
+@@ -17,6 +19,7 @@
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/soc/qcom/mdt_loader.h>
+ 
++#include <linux/ipa_wdi3_u60.h> /* U60_IPA_MAIN_USB_GSI_INC */
+ #include "ipa.h"
+ #include "ipa_cmd.h"
+ #include "ipa_data.h"
+@@ -108,6 +111,115 @@
   * called from ipa_probe() after GSI firmware has been successfully
   * loaded, authenticated, and started by Trust Zone.
   */
@@ -2170,7 +2568,7 @@
  int ipa_setup(struct ipa *ipa)
  {
  	struct ipa_endpoint *exception_endpoint;
-@@ -154,6 +265,11 @@
+@@ -154,6 +266,11 @@
  
  	ipa->setup_complete = true;
  
@@ -2182,7 +2580,7 @@
  	dev_info(dev, "IPA driver setup completed successfully\n");
  
  	return 0;
-@@ -182,6 +298,9 @@
+@@ -182,6 +299,9 @@
  	/* We're going to tear everything down, as if setup never completed */
  	ipa->setup_complete = false;
  
@@ -2192,7 +2590,7 @@
  	ipa_qmi_teardown(ipa);
  	ipa_endpoint_default_route_clear(ipa);
  	exception_endpoint = ipa->name_map[IPA_ENDPOINT_AP_LAN_RX];
-@@ -680,6 +799,10 @@
+@@ -680,6 +800,10 @@
  		.compatible	= "qcom,sm8550-ipa",
  		.data		= &ipa_data_v5_5,
  	},
@@ -2203,7 +2601,7 @@
  	{ },
  };
  MODULE_DEVICE_TABLE(of, ipa_match);
-@@ -707,7 +830,7 @@
+@@ -707,7 +831,7 @@
  	BUILD_BUG_ON(!GSI_EVT_RING_COUNT_MAX);
  
  	/* GSI hardware design limits */
@@ -2212,6 +2610,28 @@
  	BUILD_BUG_ON(GSI_EVT_RING_COUNT_MAX > 31);
  
  	/* The number of TREs in a transaction is limited by the channel's
+@@ -1008,10 +1132,20 @@
+ 	NULL,
+ };
+ 
++/* U60_IPA_SAFE_SHUTDOWN */
++static void ipa_shutdown(struct platform_device *pdev)
++{
++	struct ipa *ipa = dev_get_drvdata(&pdev->dev);
++
++	ipa_u60_usb_gsi_quiesce_sync();
++	if (ipa)
++		ipa_smp2p_irq_disable_setup(ipa);
++}
++
+ static struct platform_driver ipa_driver = {
+ 	.probe		= ipa_probe,
+ 	.remove		= ipa_remove,
+-	.shutdown	= ipa_remove,
++	.shutdown	= ipa_shutdown,
+ 	.driver	= {
+ 		.name		= "ipa",
+ 		.pm		= &ipa_pm_ops,
 --- a/drivers/net/ipa/ipa_mem.c
 +++ b/drivers/net/ipa/ipa_mem.c
 @@ -547,6 +547,10 @@
@@ -3613,7 +4033,7 @@
  #include <linux/types.h>
  
  #include "gsi.h"
-@@ -244,18 +245,39 @@
+@@ -244,18 +245,44 @@
  		return -EBUSY;
  	}
  
@@ -3633,9 +4053,14 @@
 +
 +			ep_mask ^= BIT_ULL(endpoint_id);
 +
++			/* U60_IPA6_FLT_RESET_EP0_GUARD */
 +			/* U60_IPA6_FLT_RESET_UNDEF_MODEM_AND_EP1_GUARD */
 +			if (ipa->version == IPA_VERSION_6_0 && endpoint_id == 2) {
 +				ep_ee = GSI_EE_MODEM;
++			} else if (ipa->version == IPA_VERSION_6_0 && endpoint_id == 0) {
++				if (ipa_u60_usb_gsi_ep0_owned())
++					continue;
++				ep_ee = GSI_EE_AP;
 +			} else if (ipa->version == IPA_VERSION_6_0 && endpoint_id == 1) {
 +				if (ipa_u60_wdi3_ep1_owned())
 +					continue;
@@ -3661,7 +4086,7 @@
  	}
  
  	gsi_trans_commit_wait(trans);
-@@ -528,13 +550,24 @@
+@@ -528,13 +555,24 @@
  	if (!ipa_table_hash_support(ipa))
  		return;
  
@@ -4740,7 +5165,57 @@
  {
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -5525,12 +5525,22 @@
+@@ -3565,21 +3565,22 @@
+ 	    ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID)
+ 		return;
+ 
++	/* U60_WCN7850_AP_MLO_PEER_ASSOC */
++	bool host_link_idx = ah->host_alloc_ml_id ||
++			     ahsta->ahvif->vif->type != NL80211_IFTYPE_AP;
++
+ 	ml->enabled = true;
+ 	ml->assoc_link = arsta->is_assoc_link;
+ 
+-	/* For now considering the primary umac based on assoc link */
+-	ml->primary_umac = arsta->is_assoc_link;
+-	/*
+-	 * Only chips that allocate the MLD peer ID on the host send a valid
+-	 * ml_peer_id in WMI_PEER_ASSOC_CMDID. For chips where the firmware
+-	 * picks the ID, leave peer_id_valid false to avoid unexpected issues.
++	/* Match Stock WCN7850 wma_send_peer_assoc: leave primary_umac and
++	 * logical_link_idx_valid unset in AP mode when firmware allocates ML IDs.
+ 	 */
++	ml->primary_umac = host_link_idx ? arsta->is_assoc_link : false;
+ 	ml->peer_id_valid = ah->host_alloc_ml_id;
+-	ml->logical_link_idx_valid = true;
++	ml->logical_link_idx_valid = host_link_idx;
+ 
+ 	ether_addr_copy(ml->mld_addr, sta->addr);
+-	ml->logical_link_idx = arsta->link_idx;
++	ml->logical_link_idx = host_link_idx ? arsta->link_idx : 0;
+ 	/*
+ 	 * WMI_MLO_PEER_ASSOC_PARAMS expects the raw ML peer ID without
+ 	 * the host-side ATH12K_PEER_ML_ID_VALID bookkeeping bit. For chips
+@@ -3611,12 +3612,15 @@
+ 		if (!arvif->is_started)
+ 			continue;
+ 
++		/* U60_WCN7850_AP_MLO_PARTNER_ASSOC */
+ 		ml->partner_info[i].vdev_id = arvif->vdev_id;
+ 		ml->partner_info[i].hw_link_id = arvif->ar->pdev->hw_link_id;
+ 		ml->partner_info[i].assoc_link = arsta_p->is_assoc_link;
+-		ml->partner_info[i].primary_umac = arsta_p->is_assoc_link;
+-		ml->partner_info[i].logical_link_idx_valid = true;
+-		ml->partner_info[i].logical_link_idx = arsta_p->link_idx;
++		ml->partner_info[i].primary_umac = host_link_idx ?
++						   arsta_p->is_assoc_link : false;
++		ml->partner_info[i].logical_link_idx_valid = host_link_idx;
++		ml->partner_info[i].logical_link_idx = host_link_idx ?
++						       arsta_p->link_idx : 0;
+ 		ml->num_partner_links++;
+ 
+ 		i++;
+@@ -5525,12 +5529,22 @@
  
  	ar = arvif->ar;
  	ab = ar->ab;
@@ -4764,7 +5239,7 @@
  	/* Limit the requests to Firmware for fetching the tx power */
  	if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID &&
  	    time_before(jiffies,
-@@ -5538,12 +5548,22 @@
+@@ -5538,12 +5552,22 @@
  					 ar->last_tx_power_update))
  		goto send_tx_power;
  
@@ -4787,7 +5262,39 @@
  		goto err_fallback;
  	}
  
-@@ -6749,6 +6769,8 @@
+@@ -6265,8 +6289,30 @@
+ 		 * hence do set key for all link STAs which are active.
+ 		 */
+ 		if (sta->mlo) {
++			/* U60_ATH12K_MLO_SET_KEY_ASSOC_FIRST */
++			u8 ordered_links[IEEE80211_MLD_MAX_NUM_LINKS];
++			int n_links = 0, lidx;
++
+ 			links = ahsta->links_map;
+-			for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++			if (links & BIT(ahsta->assoc_link_id)) {
++				unsigned long partner_links =
++					links & ~BIT(ahsta->assoc_link_id);
++
++				if (cmd == SET_KEY)
++					ordered_links[n_links++] = ahsta->assoc_link_id;
++				for_each_set_bit(link_id, &partner_links,
++						 IEEE80211_MLD_MAX_NUM_LINKS)
++					ordered_links[n_links++] = link_id;
++				if (cmd != SET_KEY)
++					ordered_links[n_links++] = ahsta->assoc_link_id;
++			} else {
++				for_each_set_bit(link_id, &links,
++						 IEEE80211_MLD_MAX_NUM_LINKS)
++					ordered_links[n_links++] = link_id;
++			}
++
++			for (lidx = 0; lidx < n_links; lidx++) {
++				link_id = ordered_links[lidx];
+ 				arvif = wiphy_dereference(hw->wiphy,
+ 							  ahvif->link[link_id]);
+ 				arsta = wiphy_dereference(hw->wiphy,
+@@ -6749,6 +6795,8 @@
  	lockdep_assert_wiphy(wiphy);
  
  	arsta = container_of(wk, struct ath12k_link_sta, update_wk);
@@ -4796,7 +5303,7 @@
  	sta = ath12k_ahsta_to_sta(arsta->ahsta);
  	arvif = arsta->arvif;
  	vif = ath12k_ahvif_to_vif(arvif->ahvif);
-@@ -6992,7 +7014,9 @@
+@@ -6992,7 +7040,9 @@
  	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA && !sta->tdls)
  		return;
  
@@ -4807,7 +5314,7 @@
  
  	if (arvif->num_stations) {
  		arvif->num_stations--;
-@@ -7017,7 +7041,8 @@
+@@ -7017,7 +7067,8 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4817,7 +5324,7 @@
  
  	spin_lock_bh(&dp->dp_lock);
  
-@@ -7105,6 +7130,62 @@
+@@ -7105,6 +7156,62 @@
  	return 0;
  }
  
@@ -4880,7 +5387,7 @@
  static int ath12k_mac_station_remove(struct ath12k *ar,
  				     struct ath12k_link_vif *arvif,
  				     struct ath12k_link_sta *arsta)
-@@ -7129,6 +7210,9 @@
+@@ -7129,6 +7236,9 @@
  	if (sta->mlo)
  		return ret;
  
@@ -4890,7 +5397,7 @@
  	ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
  
  	ret = ath12k_peer_delete(ar, arvif->vdev_id, arsta->addr);
-@@ -7139,13 +7223,14 @@
+@@ -7139,13 +7249,14 @@
  		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "Removed peer: %pM for VDEV: %d\n",
  			   arsta->addr, arvif->vdev_id);
  
@@ -4907,7 +5414,7 @@
  		ath12k_link_sta_rhash_delete(ar->ab, arsta);
  
  	spin_unlock_bh(&ar->ab->base_lock);
-@@ -7170,6 +7255,9 @@
+@@ -7170,6 +7281,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -4917,7 +5424,7 @@
  	ret = ath12k_mac_inc_num_stations(arvif, arsta);
  	if (ret) {
  		ath12k_warn(ab, "refusing to associate station: too many connected already (%d)\n",
-@@ -7361,6 +7449,10 @@
+@@ -7361,6 +7475,10 @@
  	ath12k_dbg(ab, ATH12K_DBG_MAC, "mac handle link %u sta %pM state %d -> %d\n",
  		   arsta->link_id, arsta->addr, old_state, new_state);
  
@@ -4928,7 +5435,7 @@
  	/* IEEE80211_STA_NONE -> IEEE80211_STA_NOTEXIST: Remove the station
  	 * from driver
  	 */
-@@ -7422,7 +7514,8 @@
+@@ -7422,7 +7540,8 @@
  	 */
  	} else if (old_state == IEEE80211_STA_AUTHORIZED &&
  		   new_state == IEEE80211_STA_ASSOC) {
@@ -4938,7 +5445,7 @@
  
  	/* IEEE80211_STA_ASSOC -> IEEE80211_STA_AUTH: disassoc peer connected to
  	 * AP/mesh/ADHOC vif type.
-@@ -7763,6 +7856,41 @@
+@@ -7763,6 +7882,41 @@
  	return 0;
  }
  
@@ -4980,7 +5487,84 @@
  int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
  			    struct ieee80211_vif *vif,
  			    struct ieee80211_sta *sta,
-@@ -7894,29 +8022,41 @@
+@@ -7796,14 +7950,38 @@
+ 	 */
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE) {
++		/* U60_ATH12K_MLO_RECONFIG_STA_INIT */
++		u8 prev_assoc_link_id = ahsta->assoc_link_id;
++		bool had_prev_links = ahsta->links_map != 0;
++
++		if (had_prev_links) {
++			unsigned long old_map = ahsta->links_map;
++			u8 old_lid;
++
++			for_each_set_bit(old_lid, &old_map,
++					 IEEE80211_MLD_MAX_NUM_LINKS) {
++				struct ath12k_link_sta *old_arsta;
++
++				old_arsta = wiphy_dereference(hw->wiphy,
++							      ahsta->link[old_lid]);
++				if (!old_arsta)
++					continue;
++				wiphy_work_cancel(hw->wiphy, &old_arsta->update_wk);
++				if (old_arsta != &ahsta->deflink)
++					kfree(old_arsta);
++			}
++		}
++		if (sta->mlo && had_prev_links &&
++		    (sta->valid_links & BIT(prev_assoc_link_id)))
++			link_id = prev_assoc_link_id;
++
+ 		memset(ahsta, 0, sizeof(*ahsta));
+ 		ahsta->free_logical_link_idx_map = U16_MAX;
+ 
+ 		arsta = &ahsta->deflink;
+ 
+ 		/* ML sta */
+-		if (sta->mlo && !ahsta->links_map &&
+-		    (hweight16(sta->valid_links) == 1)) {
++		if (sta->mlo && !ahsta->links_map && sta->valid_links) {
+ 			if (ah->host_alloc_ml_id) {
+ 				ahsta->ml_peer_id = ath12k_peer_ml_alloc(ah);
+ 				if (ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID) {
+@@ -7861,6 +8039,35 @@
+ 
+ 			arsta->is_assoc_link = true;
+ 			ahsta->assoc_link_id = link_id;
++
++			/* U60_ATH12K_MLO_RECONFIG_PARTNER_ASSIGN */
++			if (hweight16(sta->valid_links) > 1) {
++				unsigned long extra_links = sta->valid_links & ~BIT(link_id);
++				u8 extra_lid;
++
++				for_each_set_bit(extra_lid, &extra_links,
++						 IEEE80211_MLD_MAX_NUM_LINKS) {
++					struct ath12k_link_vif *extra_arvif;
++					struct ath12k_link_sta *extra_arsta;
++
++					extra_arvif = wiphy_dereference(hw->wiphy,
++									ahvif->link[extra_lid]);
++					if (!extra_arvif || !extra_arvif->is_created)
++						continue;
++					extra_arsta = kmalloc_obj(*extra_arsta);
++					if (!extra_arsta) {
++						ret = -ENOMEM;
++						goto free_unassign_link;
++					}
++					ret = ath12k_mac_assign_link_sta(ah, ahsta,
++									 extra_arsta, ahvif,
++									 extra_lid);
++					if (ret) {
++						kfree(extra_arsta);
++						goto free_unassign_link;
++					}
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -7894,29 +8101,82 @@
  	}
  
  	/* Handle all the other state transitions in generic way */
@@ -4992,14 +5576,35 @@
 -		if (WARN_ON(!arvif || !arsta))
 -			continue;
 +	/* U60_ATH12K_STA_STATE_ROLLBACK_CALL */
++	/* U60_ATH12K_MLO_ASSOC_LINK_FIRST */
 +	{
++		u8 ordered_links[IEEE80211_MLD_MAX_NUM_LINKS];
 +		unsigned long added_links = 0;
++		int n_links = 0, lidx;
++
++		valid_links = ahsta->links_map;
++		if (sta->mlo && (valid_links & BIT(ahsta->assoc_link_id))) {
++			unsigned long partner_links =
++				valid_links & ~BIT(ahsta->assoc_link_id);
++
++			if (new_state >= old_state)
++				ordered_links[n_links++] = ahsta->assoc_link_id;
++			for_each_set_bit(link_id, &partner_links,
++					 IEEE80211_MLD_MAX_NUM_LINKS)
++				ordered_links[n_links++] = link_id;
++			if (new_state < old_state)
++				ordered_links[n_links++] = ahsta->assoc_link_id;
++		} else {
++			for_each_set_bit(link_id, &valid_links,
++					 IEEE80211_MLD_MAX_NUM_LINKS)
++				ordered_links[n_links++] = link_id;
++		}
  
 -		/* vdev might be in deleted */
 -		if (WARN_ON(!arvif->ar))
 -			continue;
-+		valid_links = ahsta->links_map;
-+		for_each_set_bit(link_id, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		for (lidx = 0; lidx < n_links; lidx++) {
++			link_id = ordered_links[lidx];
 +			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 +			arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
 +			/* some assumptions went wrong! */
@@ -5014,7 +5619,11 @@
 +			/* vdev might be in deleted */
 +			if (WARN_ON(!arvif->ar))
 +				continue;
-+
+ 
+-			if (old_state == IEEE80211_STA_NOTEXIST &&
+-			    new_state == IEEE80211_STA_NONE)
+-				goto free_unassign_link;
+-			else
 +			ret = ath12k_mac_handle_link_sta_state(hw, arvif, arsta,
 +							       old_state, new_state);
 +			if (ret) {
@@ -5026,21 +5635,38 @@
 +					ath12k_mac_u60_rollback_link_stas(ah, ahvif, ahsta,
 +									  added_links);
 +					goto free_unassign_link;
-+				} else {
-+					goto exit;
 +				}
++				if (old_state == IEEE80211_STA_AUTH &&
++				    new_state == IEEE80211_STA_ASSOC &&
++				    added_links &&
++				    (vif->type == NL80211_IFTYPE_AP ||
++				     vif->type == NL80211_IFTYPE_MESH_POINT ||
++				     vif->type == NL80211_IFTYPE_ADHOC)) {
++					u8 rb_lid;
++
++					for_each_set_bit(rb_lid, &added_links,
++							 IEEE80211_MLD_MAX_NUM_LINKS) {
++						struct ath12k_link_vif *rb_vif;
++						struct ath12k_link_sta *rb_sta;
++
++						rb_vif = wiphy_dereference(hw->wiphy,
++									   ahvif->link[rb_lid]);
++						rb_sta = wiphy_dereference(hw->wiphy,
++									   ahsta->link[rb_lid]);
++						if (rb_vif && rb_sta && rb_vif->ar)
++							ath12k_mac_station_disassoc(rb_vif->ar,
++										    rb_vif,
++										    rb_sta);
++					}
++				}
+ 				goto exit;
 +			}
- 
- 			if (old_state == IEEE80211_STA_NOTEXIST &&
- 			    new_state == IEEE80211_STA_NONE)
--				goto free_unassign_link;
--			else
--				goto exit;
-+				added_links |= BIT(link_id);
++
++			added_links |= BIT(link_id);
  		}
  	}
  
-@@ -7951,6 +8091,9 @@
+@@ -7951,11 +8211,17 @@
  		ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
  	}
  
@@ -5050,7 +5676,16 @@
  	ret = 0;
  	goto exit;
  
-@@ -8221,29 +8364,37 @@
+ free_unassign_link:
+-	ath12k_mac_free_unassign_link_sta(ah, ahsta, link_id);
++	/* U60_ATH12K_MLO_FREE_ALL_ASSIGNED_LINKS */
++	valid_links = ahsta->links_map;
++	for_each_set_bit(i, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS)
++		ath12k_mac_free_unassign_link_sta(ah, ahsta, i);
+ peer_delete:
+ 	ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
+ ml_peer_id_clear:
+@@ -8221,29 +8487,37 @@
  	if (WARN_ON(ahsta->links_map == 0))
  		return -EINVAL;
  
@@ -5107,7 +5742,7 @@
  		}
  	}
  
-@@ -9619,6 +9770,18 @@
+@@ -9619,6 +9893,18 @@
  		if (link != IEEE80211_LINK_UNSPECIFIED)
  			return link;
  
@@ -5126,7 +5761,7 @@
  		return ahvif->deflink.link_id;
  	}
  
-@@ -9934,6 +10097,10 @@
+@@ -9934,6 +10220,10 @@
  		return -EINVAL;
  	}
  
@@ -5137,7 +5772,7 @@
  	for_each_ar(ah, ar, i) {
  		ret = ath12k_mac_start(ar);
  		if (ret) {
-@@ -10085,6 +10252,12 @@
+@@ -10085,6 +10375,12 @@
  	for_each_ar(ah, ar, i)
  		ath12k_mac_stop(ar);
  
@@ -5150,7 +5785,7 @@
  	mutex_unlock(&ah->hw_mutex);
  }
  EXPORT_SYMBOL(ath12k_mac_op_stop);
-@@ -10205,12 +10378,33 @@
+@@ -10205,12 +10501,33 @@
  	return 0;
  }
  
@@ -5185,7 +5820,7 @@
  	u32 param_id, param_value;
  	int ret;
  
-@@ -10221,6 +10415,23 @@
+@@ -10221,6 +10538,23 @@
  					IEEE80211_OFFLOAD_DECAP_ENABLED |
  					IEEE80211_OFFLOAD_ENCAP_MCAST |
  					IEEE80211_OFFLOAD_ENCAP_4ADDR);
@@ -5209,7 +5844,7 @@
  
  	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
  		ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
-@@ -10256,6 +10467,9 @@
+@@ -10256,6 +10590,9 @@
  			    arvif->vdev_id, ret);
  		vif->offload_flags &= ~IEEE80211_OFFLOAD_DECAP_ENABLED;
  	}
@@ -5219,7 +5854,7 @@
  }
  
  void ath12k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
-@@ -10268,7 +10482,10 @@
+@@ -10268,7 +10605,10 @@
  
  	lockdep_assert_wiphy(hw->wiphy);
  
@@ -5230,7 +5865,7 @@
  		links = vif->valid_links;
  		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
  			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
-@@ -10276,9 +10493,11 @@
+@@ -10276,9 +10616,11 @@
  				continue;
  
  			ath12k_mac_update_vif_offload(arvif);
@@ -5243,7 +5878,7 @@
  	}
  
  	ath12k_mac_update_vif_offload(&ahvif->deflink);
-@@ -10899,6 +11118,8 @@
+@@ -10899,6 +11241,8 @@
  	vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD;
  
  	ath12k_mac_determine_vdev_type(vif, ahvif);
@@ -5252,7 +5887,7 @@
  
  	for_each_ar(ah, ar, i) {
  		if (!ath12k_wmi_supports_6ghz_cc_ext(ar))
-@@ -10956,6 +11177,9 @@
+@@ -10956,6 +11300,9 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -5262,7 +5897,7 @@
  	reinit_completion(&ar->vdev_delete_done);
  
  	ret = ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
-@@ -11146,9 +11370,15 @@
+@@ -11146,9 +11493,15 @@
  	case IEEE80211_AMPDU_RX_START:
  		ret = ath12k_dp_rx_ampdu_start(ar, params, link_id);
  		break;
@@ -5279,7 +5914,7 @@
  	case IEEE80211_AMPDU_TX_START:
  	case IEEE80211_AMPDU_TX_STOP_CONT:
  	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-@@ -11510,6 +11740,9 @@
+@@ -11510,6 +11863,9 @@
  		ath12k_warn(ab, "failed to set txbf conf for vdev %d: %d\n",
  			    arvif->vdev_id, ret);
  
@@ -5289,7 +5924,53 @@
  	return 0;
  }
  
-@@ -14633,7 +14866,7 @@
+@@ -13768,13 +14124,44 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* U60_ATH12K_MLO_STA_STATS_ACTIVE_LINK */
+ 	arsta = &ahsta->deflink;
++	if (sta->valid_links && ahsta->links_map) {
++		unsigned long lmap = ahsta->links_map;
++		struct ath12k_link_sta *cand;
++		u8 lid;
++
++		for_each_set_bit(lid, &lmap, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ath12k_dp_link_peer_rate_info cinfo = {};
++			struct ath12k *car;
++
++			cand = wiphy_dereference(hw->wiphy, ahsta->link[lid]);
++			if (!cand)
++				continue;
++			car = ath12k_get_ar_by_vif(hw, vif, cand->link_id);
++			if (!car)
++				continue;
++			ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(car->ab),
++								    cand->addr, &cinfo);
++			if ((cinfo.txrate.legacy || cinfo.txrate.nss) &&
++			    (!(rate_info.txrate.legacy || rate_info.txrate.nss) ||
++			     cand->link_id > arsta->link_id)) {
++				arsta = cand;
++				rate_info = cinfo;
++			} else if (!(rate_info.txrate.legacy || rate_info.txrate.nss) &&
++				   cinfo.rssi_comb && !rate_info.rssi_comb) {
++				arsta = cand;
++				rate_info = cinfo;
++			}
++		}
++	}
+ 	ar = ath12k_get_ar_by_vif(hw, vif, arsta->link_id);
+ 	if (!ar)
+ 		return;
+ 
+ 	dp = ath12k_ab_to_dp(ar->ab);
+-	ath12k_dp_link_peer_get_sta_rate_info_stats(dp, arsta->addr, &rate_info);
++	if (!(rate_info.txrate.legacy || rate_info.txrate.nss) && !rate_info.rssi_comb)
++		ath12k_dp_link_peer_get_sta_rate_info_stats(dp, arsta->addr, &rate_info);
+ 
+ 	db2dbm = test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
+ 			  ar->ab->wmi_ab.svc_map);
+@@ -14633,7 +15020,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -5298,7 +5979,7 @@
  		}
  
  		goto out;
-@@ -14924,7 +15157,9 @@
+@@ -14924,7 +15311,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -6114,6 +6795,44 @@
  	mhi_device_put(ab_pci->mhi_ctrl->mhi_dev);
  }
  
+--- a/drivers/net/wireless/ath/ath12k/wifi7/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/wmi.c
+@@ -61,9 +61,10 @@
+ void ath12k_wifi7_wmi_init_wcn7850(struct ath12k_base *ab,
+ 				   struct ath12k_wmi_resource_config_arg *config)
+ {
+-	config->num_vdevs = 4;
+-	config->num_peers = 16;
+-	config->num_tids = 32;
++	/* U60_WCN7850_AP_MLO_RSRC_CFG */
++	config->num_vdevs = 6;
++	config->num_peers = 72;
++	config->num_tids = 144;
+ 
+ 	config->num_offload_peers = 3;
+ 	config->num_offload_reorder_buffs = 3;
+@@ -88,9 +89,10 @@
+ 	config->dma_burst_size = 0;
+ 	config->rx_skip_defrag_timeout_dup_detection_check = 0;
+ 	config->vow_config = TARGET_VOW_CONFIG;
+-	config->gtk_offload_max_vdev = 2;
++	/* U60_WCN7850_AP_OFFLOAD_VDEVS */
++	config->gtk_offload_max_vdev = 4;
+ 	config->num_msdu_desc = 0x400;
+-	config->beacon_tx_offload_max_vdev = 2;
++	config->beacon_tx_offload_max_vdev = 4;
+ 	config->rx_batchmode = TARGET_RX_BATCHMODE;
+ 
+ 	config->peer_map_unmap_version = 0x1;
+@@ -98,7 +100,7 @@
+ 	config->max_frag_entries = 0xa;
+ 	config->num_tdls_vdevs = 0x1;
+ 	config->num_tdls_conn_table_entries = 8;
+-	config->beacon_tx_offload_max_vdev = 0x2;
++	config->beacon_tx_offload_max_vdev = 0x4;
+ 	config->num_multicast_filter_entries = 0x20;
+ 	config->num_wow_filters = 0x16;
+ 	config->num_keep_alive_pattern = 0;
 --- a/drivers/net/wireless/ath/ath12k/wmi.c
 +++ b/drivers/net/wireless/ath/ath12k/wmi.c
 @@ -14,6 +14,7 @@
@@ -6225,7 +6944,23 @@
 +int qcom_pcie_u60_set_ep_off(bool off);
 --- a/drivers/pci/controller/dwc/pcie-qcom.c
 +++ b/drivers/pci/controller/dwc/pcie-qcom.c
-@@ -311,6 +311,9 @@
+@@ -29,6 +29,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/pcie.h>
++#include <linux/pinctrl/consumer.h> /* U60_PCIE_PINCTRL_INC */
+ #include <linux/phy/phy.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+@@ -293,6 +294,7 @@
+ 	struct phy *phy;
+ 	u32 l1ss_t_power_on;
+ 	struct list_head perst;
++	bool phy_exited; /* U60_PCIE_PORT_PHY_EXITED */
+ };
+ 
+ struct qcom_pcie {
+@@ -311,6 +313,9 @@
  };
  
  #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -6235,7 +6970,28 @@
  static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
  				  struct pci_dev *pdev);
  
-@@ -1442,7 +1445,8 @@
+@@ -1432,6 +1437,20 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* U60_PCIE_PHY_REINIT_FROM_EXIT */
++	{
++		struct qcom_pcie_port *port;
++
++		list_for_each_entry(port, &pcie->ports, list) {
++			if (port->phy_exited) {
++				ret = phy_init(port->phy);
++				if (ret)
++					goto err_deinit;
++				port->phy_exited = false;
++			}
++		}
++	}
++
+ 	ret = qcom_pcie_phy_power_on(pcie);
+ 	if (ret)
+ 		goto err_deinit;
+@@ -1442,7 +1461,8 @@
  			goto err_disable_phy;
  	}
  
@@ -6245,7 +7001,7 @@
  		ret = pci_pwrctrl_power_on_devices(pci->dev);
  		if (ret)
  			goto err_pwrctrl_destroy;
-@@ -1460,7 +1464,8 @@
+@@ -1460,7 +1480,8 @@
  
  	qcom_pcie_configure_ports(pcie);
  
@@ -6255,7 +7011,7 @@
  
  	if (pcie->cfg->ops->config_sid) {
  		ret = pcie->cfg->ops->config_sid(pcie);
-@@ -1473,9 +1478,10 @@
+@@ -1473,9 +1494,10 @@
  	return 0;
  
  err_assert_reset:
@@ -6268,7 +7024,7 @@
  		pci_pwrctrl_power_off_devices(pci->dev);
  err_pwrctrl_destroy:
  	if (ret != -EPROBE_DEFER && !pci->suspended)
-@@ -1493,14 +1499,12 @@
+@@ -1493,17 +1515,26 @@
  	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
  	struct qcom_pcie *pcie = to_qcom_pcie(pci);
  
@@ -6288,7 +7044,21 @@
  	}
  
  	qcom_pcie_phy_power_off(pcie);
-@@ -1917,7 +1921,8 @@
++	/* U60_PCIE_PHY_EXIT_WHEN_EP_OFF */
++	if (pp->u60_ep_off) {
++		struct qcom_pcie_port *port;
++
++		list_for_each_entry(port, &pcie->ports, list) {
++			if (!port->phy_exited) {
++				phy_exit(port->phy);
++				port->phy_exited = true;
++			}
++		}
++	}
+ 	pcie->cfg->ops->deinit(pcie);
+ }
+ 
+@@ -1917,7 +1948,8 @@
  
  	writel_relaxed(status, pcie->parf + PARF_INT_ALL_CLEAR);
  
@@ -6298,7 +7068,7 @@
  		dev_dbg(dev, "Received Link down event\n");
  		for_each_pci_bridge(port, pp->bridge->bus) {
  			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
-@@ -2363,6 +2368,8 @@
+@@ -2363,6 +2395,8 @@
  	if (pcie->mhi)
  		qcom_pcie_init_debugfs(pcie);
  
@@ -6307,7 +7077,7 @@
  	return 0;
  
  err_host_deinit:
-@@ -2426,14 +2433,12 @@
+@@ -2426,14 +2460,12 @@
  		 * very late during S2RAM and a non-active CPU-PCIe
  		 * interconnect path may lead to NoC error.
  		 */
@@ -6326,7 +7096,7 @@
  		}
  	}
  	return ret;
-@@ -2477,25 +2482,20 @@
+@@ -2477,25 +2509,20 @@
  		if (ret && ret != -ENODEV && ret != -EIO)
  			goto disable_icc_mem;
  	} else {
@@ -6364,7 +7134,7 @@
  
  	return 0;
  disable_icc_mem:
-@@ -2506,6 +2506,94 @@
+@@ -2506,6 +2533,97 @@
  	return ret;
  }
  
@@ -6422,10 +7192,13 @@
 +			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
 +		if (!pp->skip_pwrctrl_off)
 +			pci_pwrctrl_power_off_devices(pci->dev);
++		/* U60_PCIE_EP_OFF_PINCTRL_SLEEP */
++		pinctrl_pm_select_sleep_state(pci->dev);
 +		if (pcie->icc_mem)
 +			icc_set_bw(pcie->icc_mem, 0, 0);
 +		dev_info(pci->dev, "u60_pcie: powered off WCN7850 endpoint & zeroed ICC for idle-sleep\n");
 +	} else {
++		pinctrl_pm_select_default_state(pci->dev);
 +		if (pcie->icc_mem)
 +			icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(1));
 +		if (!pp->skip_pwrctrl_off) {
@@ -6459,7 +7232,7 @@
  static const struct of_device_id qcom_pcie_match[] = {
  	{ .compatible = "qcom,hawi-pcie", .data = &cfg_1_9_0 },
  	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
-@@ -2528,6 +2616,7 @@
+@@ -2528,6 +2646,7 @@
  	{ .compatible = "qcom,pcie-sc8280xp", .data = &cfg_sc8280xp },
  	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
  	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
@@ -6804,6 +7577,18 @@
  
  	return ret;
  }
+--- a/drivers/power/reset/reboot-mode.c
++++ b/drivers/power/reset/reboot-mode.c
+@@ -108,6 +108,9 @@
+ 	unsigned int magic;
+ 
+ 	reboot = container_of(this, struct reboot_mode_driver, reboot_notifier);
++	/* U60_REBOOT_MODE_POWEROFF_MAGIC */
++	if ((mode == SYS_POWER_OFF || mode == SYS_HALT) && !cmd)
++		cmd = (void *)"poweroff";
+ 	magic = get_reboot_mode_magic(reboot, cmd);
+ 	if (magic)
+ 		reboot->write(reboot, magic);
 --- a/drivers/power/supply/Makefile
 +++ b/drivers/power/supply/Makefile
 @@ -135,3 +135,4 @@
@@ -7003,7 +7788,24 @@
 +obj-y += mu5250_qmi_thermal.o
 --- a/drivers/usb/dwc3/core.c
 +++ b/drivers/usb/dwc3/core.c
-@@ -2567,6 +2567,16 @@
+@@ -36,6 +36,7 @@
+ #include <linux/usb/of.h>
+ #include <linux/usb/otg.h>
+ 
++#include <linux/ipa_wdi3_u60.h> /* U60_DWC3_CORE_GSI_INC */
+ #include "core.h"
+ #include "gadget.h"
+ #include "glue.h"
+@@ -195,6 +196,8 @@
+ 		dwc3_host_exit(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_DEVICE:
++		/* U60_DWC3_SET_MODE_GSI_QUIESCE */
++		ipa_u60_usb_gsi_quiesce_sync();
+ 		dwc3_gadget_exit(dwc);
+ 		dwc3_event_buffers_cleanup(dwc);
+ 		break;
+@@ -2567,6 +2570,16 @@
  		if (ret)
  			return ret;
  		synchronize_irq(dwc->irq_gadget);
@@ -7020,9 +7822,60 @@
  		dwc3_core_exit(dwc);
  		break;
  	case DWC3_GCTL_PRTCAP_HOST:
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -802,6 +802,9 @@
+ 	/* For isochronous START TRANSFER workaround only */
+ 	u8			combo_num;
+ 	int			start_cmd_status;
++	/* U60_DWC3_EP_GSI_FIELDS */
++	bool			u60_gsi;
++	u8			u60_gsi_intr;
+ };
+ 
+ enum dwc3_phy {
+@@ -1227,6 +1230,9 @@
+ 	struct resource		xhci_resources[DWC3_XHCI_RESOURCES_NUM];
+ 
+ 	struct dwc3_event_buffer *ev_buf;
++	/* U60_DWC3_GSI_EV_BUFS */
++	void			*u60_gsi_ev_virt[2];
++	dma_addr_t		u60_gsi_ev_dma[2];
+ 	struct dwc3_ep		*eps[DWC3_ENDPOINTS_NUM];
+ 
+ 	struct usb_gadget	*gadget;
 --- a/drivers/usb/dwc3/dwc3-qcom.c
 +++ b/drivers/usb/dwc3/dwc3-qcom.c
-@@ -113,6 +113,39 @@
+@@ -19,6 +19,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/usb.h>
++#include <linux/ipa_wdi3_u60.h> /* U60_DWC3_QCOM_GSI_INC */
+ #include "core.h"
+ #include "glue.h"
+ 
+@@ -42,6 +43,20 @@
+ #define SDM845_QSCRATCH_SIZE			0x400
+ #define SDM845_DWC3_CORE_SIZE			0xcd00
+ 
++/* U60_DWC3_QCOM_GSI_QSCRATCH_HELPERS */
++/* SDX75 qcom,gsi-reg-offset = <0xfc 0x208 0x224 0x240 0x25c 0x1a4> */
++#define U60_QSCRATCH_GSI_GENERAL_CFG		0x0fc
++#define U60_GSI_EN				BIT(0)
++#define U60_BLOCK_GSI_WR_GO			BIT(1)
++#define U60_GSI_CLK_EN				BIT(12)
++#define U60_GSI_RESTART_DBL_PNTR		BIT(20)
++#define U60_QSCRATCH_GSI_IF_STS			0x1a4
++#define U60_GSI_WR_CTRL_STATE			BIT(15)
++#define U60_QSCRATCH_GSI_DBL_ADDR_L(k)		(0x208 + ((k) - 1) * 4)
++#define U60_QSCRATCH_GSI_DBL_ADDR_H(k)		(0x224 + ((k) - 1) * 4)
++#define U60_QSCRATCH_GSI_RING_BASE_L(k)		(0x240 + ((k) - 1) * 4)
++#define U60_QSCRATCH_GSI_RING_BASE_H(k)		(0x25c + ((k) - 1) * 4)
++
+ /* Interconnect path bandwidths in MBps */
+ #define USB_MEMORY_AVG_HS_BW MBps_to_icc(240)
+ #define USB_MEMORY_PEAK_HS_BW MBps_to_icc(700)
+@@ -113,6 +128,142 @@
  	readl(base + offset);
  }
  
@@ -7059,10 +7912,113 @@
 +	return mu5250_usb_sink_vbus_present();
 +}
 +
++/* U60_DWC3_QCOM_GSI_QSCRATCH_API_V2 */
++void dwc3_qcom_u60_gsi_block_doorbell_atomic(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom;
++	u32 val = 0;
++
++	if (!dwc)
++		return;
++	qcom = to_dwc3_qcom(dwc);
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++
++	if (!(readl(qcom->qscratch_base + U60_QSCRATCH_GSI_GENERAL_CFG) & U60_GSI_EN))
++		return;
++
++	dwc3_qcom_setbits(qcom->qscratch_base, U60_QSCRATCH_GSI_GENERAL_CFG,
++			  U60_BLOCK_GSI_WR_GO);
++	(void)readl_poll_timeout_atomic(qcom->qscratch_base + U60_QSCRATCH_GSI_IF_STS,
++					val, !(val & U60_GSI_WR_CTRL_STATE), 2, 100);
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_u60_gsi_block_doorbell_atomic);
++
++void dwc3_qcom_u60_gsi_clear_qscratch_atomic(struct dwc3 *dwc)
++{
++	struct dwc3_qcom *qcom;
++
++	if (!dwc)
++		return;
++	qcom = to_dwc3_qcom(dwc);
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++
++	dwc3_qcom_u60_gsi_block_doorbell_atomic(dwc);
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_DBL_ADDR_L(1));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_DBL_ADDR_H(1));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_DBL_ADDR_L(2));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_DBL_ADDR_H(2));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_RING_BASE_L(1));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_RING_BASE_H(1));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_RING_BASE_L(2));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_RING_BASE_H(2));
++	writel(0, qcom->qscratch_base + U60_QSCRATCH_GSI_GENERAL_CFG);
++	(void)readl(qcom->qscratch_base + U60_QSCRATCH_GSI_GENERAL_CFG);
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_u60_gsi_clear_qscratch_atomic);
++
++void dwc3_qcom_u60_gsi_set_dummy_dbl_atomic(struct dwc3 *dwc,
++					    dma_addr_t dummy_in_iova,
++					    dma_addr_t dummy_out_iova)
++{
++	struct dwc3_qcom *qcom;
++	void __iomem *qs;
++
++	if (!dwc)
++		return;
++	qcom = to_dwc3_qcom(dwc);
++	if (!qcom || !qcom->qscratch_base || qcom->is_suspended)
++		return;
++	qs = qcom->qscratch_base;
++	writel(lower_32_bits(dummy_in_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_L(1));
++	writel(upper_32_bits(dummy_in_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_H(1));
++	writel(lower_32_bits(dummy_out_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_L(2));
++	writel(upper_32_bits(dummy_out_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_H(2));
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_u60_gsi_set_dummy_dbl_atomic);
++
++void dwc3_qcom_u60_gsi_program_qscratch(struct dwc3 *dwc,
++					dma_addr_t in_trb_iova,
++					dma_addr_t out_trb_iova,
++					dma_addr_t in_db_iova,
++					dma_addr_t out_db_iova)
++{
++	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	void __iomem *qs = qcom->qscratch_base;
++	u32 cfg;
++
++	writel(lower_32_bits(in_trb_iova), qs + U60_QSCRATCH_GSI_RING_BASE_L(1));
++	writel(upper_32_bits(in_trb_iova), qs + U60_QSCRATCH_GSI_RING_BASE_H(1));
++	writel(lower_32_bits(out_trb_iova), qs + U60_QSCRATCH_GSI_RING_BASE_L(2));
++	writel(upper_32_bits(out_trb_iova), qs + U60_QSCRATCH_GSI_RING_BASE_H(2));
++
++	writel(lower_32_bits(in_db_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_L(1));
++	writel(upper_32_bits(in_db_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_H(1));
++	writel(lower_32_bits(out_db_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_L(2));
++	writel(upper_32_bits(out_db_iova), qs + U60_QSCRATCH_GSI_DBL_ADDR_H(2));
++
++	/* stock_515_Image ENABLE_GSI (0xb76060..0xb76104): CLK_EN -> pulse RESTART_DBL_PNTR -> GSI_EN & ~BLOCK */
++	cfg = readl(qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	cfg |= U60_GSI_CLK_EN;
++	writel(cfg, qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	(void)readl(qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++
++	writel(cfg | U60_GSI_RESTART_DBL_PNTR, qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	(void)readl(qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	writel(cfg & ~U60_GSI_RESTART_DBL_PNTR, qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	cfg = readl(qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++
++	cfg = (cfg & ~U60_BLOCK_GSI_WR_GO) | U60_GSI_EN;
++	writel(cfg, qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++	(void)readl(qs + U60_QSCRATCH_GSI_GENERAL_CFG);
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_u60_gsi_program_qscratch);
++
  static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
  {
  	if (enable) {
-@@ -128,6 +161,68 @@
+@@ -128,6 +279,68 @@
  	}
  }
  
@@ -7131,7 +8087,7 @@
  static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
  {
  	int ret;
-@@ -343,10 +438,13 @@
+@@ -343,10 +556,13 @@
  	if (qcom->is_suspended)
  		return 0;
  
@@ -7149,7 +8105,7 @@
  	}
  	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
  
-@@ -384,6 +482,10 @@
+@@ -384,6 +600,10 @@
  	if (ret < 0)
  		return ret;
  
@@ -7160,7 +8116,7 @@
  	ret = dwc3_qcom_interconnect_enable(qcom);
  	if (ret)
  		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
-@@ -570,10 +672,13 @@
+@@ -570,10 +790,13 @@
  		return;
  	}
  
@@ -7178,7 +8134,7 @@
  
  	pm_runtime_mark_last_busy(qcom->dev);
  	pm_runtime_put_sync(qcom->dev);
-@@ -589,16 +694,11 @@
+@@ -589,16 +812,11 @@
  {
  	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
  
@@ -7197,7 +8153,7 @@
  	pm_runtime_mark_last_busy(qcom->dev);
  }
  
-@@ -691,11 +791,14 @@
+@@ -691,11 +909,14 @@
  		qcom->current_role = USB_ROLE_DEVICE;
  		dwc3_qcom_vbus_override_enable(qcom, true);
  	} else {
@@ -7214,7 +8170,7 @@
  	}
  
  	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
-@@ -719,6 +822,8 @@
+@@ -719,6 +940,8 @@
  	device_init_wakeup(&pdev->dev, wakeup_source);
  
  	qcom->is_suspended = false;
@@ -7223,7 +8179,7 @@
  
  	return 0;
  
-@@ -735,6 +840,9 @@
+@@ -735,6 +958,9 @@
  	struct dwc3 *dwc = platform_get_drvdata(pdev);
  	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
  
@@ -7233,10 +8189,13 @@
  	if (pm_runtime_resume_and_get(qcom->dev) < 0)
  		return;
  
-@@ -752,6 +860,12 @@
+@@ -752,6 +978,15 @@
  	bool wakeup = device_may_wakeup(dev);
  	int ret;
  
++	/* U60_DWC3_QCOM_GSI_PM_QUIESCE */
++	ipa_u60_usb_gsi_quiesce_sync();
++
 +	if (!qcom->is_suspended &&
 +	    !dwc3_qcom_u60_want_vbus(qcom, qcom->current_role)) {
 +		dwc3_qcom_vbus_override_enable(qcom, false);
@@ -7246,6 +8205,778 @@
  	ret = dwc3_pm_suspend(&qcom->dwc);
  	if (ret)
  		return ret;
+@@ -805,6 +1040,14 @@
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 	int ret;
+ 
++	/* U60_DWC3_QCOM_GSI_RPM_QUIESCE_V2 */
++	if ((qcom->dwc.current_dr_role == DWC3_GCTL_PRTCAP_DEVICE && qcom->dwc.connected) ||
++	    (qcom->current_role == USB_ROLE_DEVICE &&
++	     dwc3_qcom_u60_want_vbus(qcom, qcom->current_role)))
++		return -EBUSY;
++
++	ipa_u60_usb_gsi_quiesce_sync();
++
+ 	ret = dwc3_runtime_suspend(&qcom->dwc);
+ 	if (ret)
+ 		return ret;
+@@ -844,10 +1087,23 @@
+ };
+ MODULE_DEVICE_TABLE(of, dwc3_qcom_of_match);
+ 
++/* U60_DWC3_QCOM_SAFE_SHUTDOWN */
++static void dwc3_qcom_shutdown(struct platform_device *pdev)
++{
++	struct dwc3 *dwc = platform_get_drvdata(pdev);
++	struct dwc3_qcom *qcom = dwc ? to_dwc3_qcom(dwc) : NULL;
++
++	ipa_u60_usb_gsi_quiesce_sync();
++	if (READ_ONCE(g_u60_dwc3_qcom) == qcom)
++		WRITE_ONCE(g_u60_dwc3_qcom, NULL);
++	if (qcom && !qcom->is_suspended)
++		dwc3_qcom_vbus_override_enable(qcom, false);
++}
++
+ static struct platform_driver dwc3_qcom_driver = {
+ 	.probe		= dwc3_qcom_probe,
+ 	.remove		= dwc3_qcom_remove,
+-	.shutdown	= dwc3_qcom_remove,
++	.shutdown	= dwc3_qcom_shutdown,
+ 	.driver		= {
+ 		.name	= "dwc3-qcom",
+ 		.pm	= pm_ptr(&dwc3_qcom_dev_pm_ops),
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -21,6 +21,7 @@
+ 
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/gadget.h>
++#include <linux/ipa_wdi3_u60.h> /* U60_DWC3_GADGET_GSI_INC */
+ 
+ #include "debug.h"
+ #include "core.h"
+@@ -623,6 +624,22 @@
+ 	if (!usb_endpoint_xfer_control(desc))
+ 		params.param1 |= DWC3_DEPCFG_XFER_IN_PROGRESS_EN;
+ 
++	/* U60_DWC3_DEPCFG_GSI_V3 */
++	/*
++	 * stock_515_Image dwc3_gadget_ep_get_params (0xb79070..0xb79088, ep_type==2 USB_EP_GSI):
++	 * Standard TRB mode (NO param0 BIT(15) EBC! EBC is ep_type==3 DBM only!) with
++	 * param1 |= INT_NUM(k) | 0x0b00 (XFER_COMPLETE_EN | XFER_IN_PROGRESS_EN | FIFO_ERROR_EN)
++	 * and XFER_NOT_READY_EN cleared!
++	 */
++	if (dep->u60_gsi && dep->u60_gsi_intr) {
++		params.param1 &= ~DWC3_DEPCFG_XFER_NOT_READY_EN;
++		params.param1 |= DWC3_DEPCFG_INT_NUM(dep->u60_gsi_intr) |
++				 DWC3_DEPCFG_XFER_COMPLETE_EN |
++				 DWC3_DEPCFG_XFER_IN_PROGRESS_EN |
++				 DWC3_DEPCFG_FIFO_ERROR_EN;
++	}
++
++
+ 	/*
+ 	 * We are doing 1:1 mapping for endpoints, meaning
+ 	 * Physical Endpoints 2 maps to Logical Endpoint 2 and
+@@ -1093,6 +1110,18 @@
+ 	if (dep->flags & DWC3_EP_STALL)
+ 		__dwc3_gadget_ep_set_halt(dep, 0, false);
+ 
++	/* U60_DWC3_EP_DISABLE_GSI_BLOCK */
++	if (dep->u60_gsi) {
++		dwc3_qcom_u60_gsi_block_doorbell_atomic(dwc);
++		if (dep->flags & DWC3_EP_TRANSFER_STARTED)
++			dwc3_stop_active_transfer(dep, true, false);
++		dep->flags &= ~(DWC3_EP_TRANSFER_STARTED |
++				DWC3_EP_END_TRANSFER_PENDING |
++				DWC3_EP_DELAY_STOP);
++		dep->u60_gsi = false;
++		dep->u60_gsi_intr = 0;
++	}
++
+ 	reg = dwc3_readl(dwc, DWC3_DALEPENA);
+ 	reg &= ~DWC3_DALEPENA_EP(dep->number);
+ 	dwc3_writel(dwc, DWC3_DALEPENA, reg);
+@@ -2862,6 +2891,8 @@
+ 	 * halted/stopped during runtime suspend.
+ 	 */
+ 	if (!is_on) {
++		/* U60_DWC3_PULLUP_GSI_QUIESCE */
++		ipa_u60_usb_gsi_quiesce_sync();
+ 		pm_runtime_barrier(dwc->dev);
+ 		if (pm_runtime_suspended(dwc->dev))
+ 			return 0;
+@@ -4205,6 +4236,8 @@
+ 	dwc3_gadget_dctl_write_safe(dwc, reg);
+ 
+ 	dwc->connected = false;
++	/* U60_DWC3_DISCONNECT_GSI_BLOCK */
++	dwc3_qcom_u60_gsi_block_doorbell_atomic(dwc);
+ 
+ 	dwc3_disconnect_gadget(dwc);
+ 
+@@ -4242,6 +4275,8 @@
+ 	 * transfers here, and avoid allowing of request queuing.
+ 	 */
+ 	dwc->connected = false;
++	/* U60_DWC3_RESET_GSI_NOTIFY */
++	ipa_u60_usb_gsi_notify_bus_reset_atomic(dwc);
+ 
+ 	/*
+ 	 * WORKAROUND: DWC3 revisions <1.88a have an issue which
+@@ -5065,3 +5100,270 @@
+ 
+ 	return dwc3_gadget_soft_connect(dwc);
+ }
++
++
++/* U60_DWC3_GSI_OPS_IMPL_V4 */
++void dwc3_u60_gsi_mark_ep(struct usb_ep *ep, bool enable, u8 intr_num)
++{
++	struct dwc3_ep *dep;
++
++	if (!ep)
++		return;
++	dep = to_dwc3_ep(ep);
++	dep->u60_gsi = enable;
++	dep->u60_gsi_intr = enable ? intr_num : 0;
++}
++EXPORT_SYMBOL_GPL(dwc3_u60_gsi_mark_ep);
++
++struct device *dwc3_u60_gsi_get_sysdev(struct usb_gadget *gadget)
++{
++	struct dwc3 *dwc;
++
++	if (!gadget)
++		return NULL;
++	dwc = gadget_to_dwc(gadget);
++	return dwc ? dwc->sysdev : NULL;
++}
++EXPORT_SYMBOL_GPL(dwc3_u60_gsi_get_sysdev);
++
++int dwc3_u60_gsi_start_transfers(struct usb_gadget *gadget,
++				 struct usb_ep *in_ep,
++				 struct usb_ep *out_ep,
++				 dma_addr_t in_trb_iova,
++				 dma_addr_t out_trb_iova,
++				 void *gevnt1_cpu, dma_addr_t gevnt1_iova,
++				 void *gevnt2_cpu, dma_addr_t gevnt2_iova,
++				 bool (*check_valid)(void *ctx),
++				 void *check_ctx,
++				 struct dwc3_u60_gsi_ep_info *out_info)
++{
++	struct dwc3 *dwc;
++	struct dwc3_ep *in_dep, *out_dep;
++	struct dwc3_gadget_ep_cmd_params params;
++	dma_addr_t ev_iovas[2] = { gevnt1_iova, gevnt2_iova };
++	unsigned long flags;
++	int k, ret;
++
++	if (!gadget || !in_ep || !out_ep || !gevnt1_cpu || !gevnt2_cpu || !out_info)
++		return -EINVAL;
++
++	dwc = gadget_to_dwc(gadget);
++	in_dep = to_dwc3_ep(in_ep);
++	out_dep = to_dwc3_ep(out_ep);
++
++	dwc->u60_gsi_ev_virt[0] = gevnt1_cpu;
++	dwc->u60_gsi_ev_dma[0] = gevnt1_iova;
++	dwc->u60_gsi_ev_virt[1] = gevnt2_cpu;
++	dwc->u60_gsi_ev_dma[1] = gevnt2_iova;
++
++	memset(gevnt1_cpu, 0, 4096);
++	memset(gevnt2_cpu, 0, 4096);
++	dma_wmb();
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if ((check_valid && !check_valid(check_ctx)) ||
++	    !(in_dep->flags & DWC3_EP_ENABLED) ||
++	    !(out_dep->flags & DWC3_EP_ENABLED) ||
++	    !in_dep->endpoint.desc || !out_dep->endpoint.desc) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return -ECANCELED;
++	}
++
++	dwc3_qcom_u60_gsi_clear_qscratch_atomic(dwc);
++	/* stock_515_Image EP_CONFIG (0xb75dfc..0xb75e30): seed 32-bit dummy coherent DBL_ADDR */
++	dwc3_qcom_u60_gsi_set_dummy_dbl_atomic(dwc,
++					       gevnt1_iova + 4092U,
++					       gevnt2_iova + 4092U);
++
++	/*
++	 * stock_515_Image dwc3_msm_gevnt_init (0xb77fb8..0xb7800c):
++	 * Program 32-bit GEVNT(1..2) in exact ADRLO -> ADRHI -> SIZ -> COUNT order!
++	 */
++	for (k = 1; k <= 2; k++) {
++		dma_addr_t ev_dma = ev_iovas[k - 1];
++		u32 adr_hi = ((u32)upper_32_bits(ev_dma) & 0xffffU) |
++			     ((u32)k << 16) | 0x00c00000U;
++		u32 stale = dwc3_readl(dwc, DWC3_GEVNTCOUNT(k));
++
++		if (stale)
++			dwc3_writel(dwc, DWC3_GEVNTCOUNT(k), stale);
++		dwc3_writel(dwc, DWC3_GEVNTADRLO(k), lower_32_bits(ev_dma));
++		dwc3_writel(dwc, DWC3_GEVNTADRHI(k), adr_hi);
++		dwc3_writel(dwc, DWC3_GEVNTSIZ(k), DWC3_GEVNTSIZ_INTMASK | 4096U);
++		dwc3_writel(dwc, DWC3_GEVNTCOUNT(k), 0);
++	}
++
++	/* Ensure any stale transfer on IN or OUT is stopped before GSI STARTTRANSFER */
++	if (in_dep->flags & DWC3_EP_TRANSFER_STARTED)
++		dwc3_stop_active_transfer(in_dep, true, false);
++	if (out_dep->flags & DWC3_EP_TRANSFER_STARTED)
++		dwc3_stop_active_transfer(out_dep, true, false);
++
++	in_dep->resource_index = 0;
++	out_dep->resource_index = 0;
++	in_dep->u60_gsi = true;
++	in_dep->u60_gsi_intr = 1;
++	out_dep->u60_gsi = true;
++	out_dep->u60_gsi_intr = 2;
++
++	/* Re-apply SETEPCONFIG (ACTION_MODIFY) now that GEVNT(1..2) & dummy DBL_ADDR are live */
++	ret = dwc3_gadget_set_ep_config(in_dep, DWC3_DEPCFG_ACTION_MODIFY);
++	if (ret < 0) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return ret;
++	}
++	ret = dwc3_gadget_set_ep_config(out_dep, DWC3_DEPCFG_ACTION_MODIFY);
++	if (ret < 0) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return ret;
++	}
++
++	/* STARTTRANSFER on IN (k = 1) with QSCRATCH snoop tag 0x00a10000 */
++	memset(&params, 0, sizeof(params));
++	params.param0 = ((u32)upper_32_bits(in_trb_iova) & 0xffffU) |
++			(1U << 16) | 0x00a00000U;
++	params.param1 = lower_32_bits(in_trb_iova);
++	ret = dwc3_send_gadget_ep_cmd(in_dep, DWC3_DEPCMD_STARTTRANSFER, &params);
++	if (ret < 0) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return ret;
++	}
++	in_dep->flags |= DWC3_EP_TRANSFER_STARTED;
++
++	/* STARTTRANSFER on OUT (k = 2) with QSCRATCH snoop tag 0x00a20000 */
++	memset(&params, 0, sizeof(params));
++	params.param0 = ((u32)upper_32_bits(out_trb_iova) & 0xffffU) |
++			(2U << 16) | 0x00a00000U;
++	params.param1 = lower_32_bits(out_trb_iova);
++	ret = dwc3_send_gadget_ep_cmd(out_dep, DWC3_DEPCMD_STARTTRANSFER, &params);
++	if (ret < 0) {
++		dwc3_stop_active_transfer(in_dep, true, false);
++		in_dep->flags &= ~DWC3_EP_TRANSFER_STARTED;
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return ret;
++	}
++	out_dep->flags |= DWC3_EP_TRANSFER_STARTED;
++
++	out_info->sysdev = dwc->sysdev;
++	out_info->in_epnum = in_dep->number;
++	out_info->out_epnum = out_dep->number;
++	out_info->in_rsc_idx = in_dep->resource_index;
++	out_info->out_rsc_idx = out_dep->resource_index;
++	out_info->max_pkt_size = usb_endpoint_maxp(in_dep->endpoint.desc);
++	out_info->speed = gadget->speed;
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dwc3_u60_gsi_start_transfers);
++
++int dwc3_u60_gsi_enable_and_kick(struct usb_gadget *gadget,
++				 struct usb_ep *in_ep,
++				 struct usb_ep *out_ep,
++				 dma_addr_t in_trb_iova,
++				 dma_addr_t out_trb_iova,
++				 dma_addr_t in_db_iova,
++				 dma_addr_t out_db_iova,
++				 bool (*check_valid)(void *ctx),
++				 void *check_ctx)
++{
++	struct dwc3 *dwc;
++	struct dwc3_ep *in_dep, *out_dep;
++	unsigned long flags;
++
++	if (!gadget || !in_ep || !out_ep)
++		return -EINVAL;
++
++	dwc = gadget_to_dwc(gadget);
++	in_dep = to_dwc3_ep(in_ep);
++	out_dep = to_dwc3_ep(out_ep);
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if ((check_valid && !check_valid(check_ctx)) ||
++	    !(in_dep->flags & DWC3_EP_ENABLED) ||
++	    !(out_dep->flags & DWC3_EP_ENABLED)) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return -ECANCELED;
++	}
++
++	/*
++	 * stock_515_Image STORE_DBL_INFO + ENABLE_GSI (0xb75f9c..0xb76104):
++	 * Program QSCRATCH only! CPU must NOT touch out_trbs.HWO or send
++	 * UPDATETRANSFER; GSI XDCI microcode owns TRB HWO + DEPCMD_UPDATETRANSFER
++	 * via CH_C_SCRATCH_1 (0x0a60c80c + (epnum << 4)) once CH_C_DOORBELL_0 fires!
++	 */
++	dwc3_qcom_u60_gsi_program_qscratch(dwc, in_trb_iova, out_trb_iova,
++					   in_db_iova, out_db_iova);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dwc3_u60_gsi_enable_and_kick);
++
++void dwc3_u60_gsi_stop_transfers_atomic(struct usb_gadget *gadget,
++					struct usb_ep *in_ep,
++					struct usb_ep *out_ep,
++					bool skip_endxfer)
++{
++	struct dwc3 *dwc;
++	unsigned long flags;
++	int k;
++
++	if (!gadget)
++		return;
++	dwc = gadget_to_dwc(gadget);
++	if (!dwc)
++		return;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	dwc3_qcom_u60_gsi_block_doorbell_atomic(dwc);
++
++	if (in_ep) {
++		struct dwc3_ep *in_dep = to_dwc3_ep(in_ep);
++
++		if (!skip_endxfer && (in_dep->flags & DWC3_EP_TRANSFER_STARTED))
++			dwc3_stop_active_transfer(in_dep, true, false);
++		in_dep->flags &= ~(DWC3_EP_TRANSFER_STARTED |
++				   DWC3_EP_END_TRANSFER_PENDING |
++				   DWC3_EP_DELAY_STOP);
++		in_dep->u60_gsi = false;
++		in_dep->u60_gsi_intr = 0;
++	}
++	if (out_ep) {
++		struct dwc3_ep *out_dep = to_dwc3_ep(out_ep);
++
++		if (!skip_endxfer && (out_dep->flags & DWC3_EP_TRANSFER_STARTED))
++			dwc3_stop_active_transfer(out_dep, true, false);
++		out_dep->flags &= ~(DWC3_EP_TRANSFER_STARTED |
++				    DWC3_EP_END_TRANSFER_PENDING |
++				    DWC3_EP_DELAY_STOP);
++		out_dep->u60_gsi = false;
++		out_dep->u60_gsi_intr = 0;
++	}
++
++	dwc3_qcom_u60_gsi_clear_qscratch_atomic(dwc);
++	/*
++	 * Synopsys DWC3 Databook: GEVNTCOUNT(n) is write-to-subtract, and the
++	 * controller refuses to set DSTS.DEVCTRLHLT while any GEVNTCOUNT(1..2) > 0!
++	 * Acknowledge & drain all in-flight XFER_IN_PROGRESS + ENDTRANSFER events
++	 * before clearing GEVNTADRLO/HI(1..2).
++	 */
++	for (k = 1; k <= 2; k++) {
++		u32 cnt;
++
++		dwc3_writel(dwc, DWC3_GEVNTSIZ(k), DWC3_GEVNTSIZ_INTMASK);
++		cnt = dwc3_readl(dwc, DWC3_GEVNTCOUNT(k));
++		if (cnt)
++			dwc3_writel(dwc, DWC3_GEVNTCOUNT(k), cnt);
++	}
++	udelay(20);
++	for (k = 1; k <= 2; k++) {
++		u32 cnt = dwc3_readl(dwc, DWC3_GEVNTCOUNT(k));
++
++		if (cnt)
++			dwc3_writel(dwc, DWC3_GEVNTCOUNT(k), cnt);
++		dwc3_writel(dwc, DWC3_GEVNTADRLO(k), 0);
++		dwc3_writel(dwc, DWC3_GEVNTADRHI(k), 0);
++	}
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++EXPORT_SYMBOL_GPL(dwc3_u60_gsi_stop_transfers_atomic);
+--- a/drivers/usb/gadget/function/f_ecm.c
++++ b/drivers/usb/gadget/function/f_ecm.c
+@@ -20,8 +20,16 @@
+ 
+ #include "u_ether.h"
+ #include "u_ether_configfs.h"
++#include <linux/ipa_wdi3_u60.h> /* U60_FECM_GSI_INC */
+ #include "u_ecm.h"
+ 
++static struct net_device *g_u60_ecm_shared_net;
++struct net_device *u60_ecm_get_shared_netdev(void)
++{
++	return READ_ONCE(g_u60_ecm_shared_net);
++}
++EXPORT_SYMBOL_GPL(u60_ecm_get_shared_netdev);
++
+ 
+ /*
+  * This function is a "CDC Ethernet Networking Control Model" (CDC ECM)
+@@ -316,8 +324,8 @@
+ 	.bLength =		sizeof ss_ecm_bulk_comp_desc,
+ 	.bDescriptorType =	USB_DT_SS_ENDPOINT_COMP,
+ 
+-	/* the following 2 values can be tweaked if necessary */
+-	/* .bMaxBurst =		0, */
++	/* U60_FECM_SS_MAXBURST */
++	.bMaxBurst =		14,
+ 	/* .bmAttributes =	0, */
+ };
+ 
+@@ -484,6 +492,9 @@
+ 		 * another CPU; or that if it does, this write is atomic...
+ 		 */
+ 		ecm->port.cdc_filter = w_value;
++		/* U60_FECM_SETUP_GSI_FILTER */
++		if (ecm->port.u60_gsi_mode && ecm->port.ioport)
++			ipa_u60_usb_gsi_set_cdc_filter(container_of(f->fi, struct f_ecm_opts, func_inst)->net, w_value);
+ 		value = 0;
+ 		break;
+ 
+@@ -548,6 +559,9 @@
+ 
+ 		if (ecm->port.in_ep->enabled) {
+ 			DBG(cdev, "reset ecm\n");
++			/* U60_FECM_SET_ALT_GSI */
++			if (ecm->port.u60_gsi_mode)
++				ipa_u60_usb_gsi_disconnect_atomic(cdev->gadget);
+ 			gether_disconnect(&ecm->port);
+ 		}
+ 
+@@ -577,9 +591,24 @@
+ 				gadget_is_zlp_supported(cdev->gadget);
+ 			ecm->port.cdc_filter = DEFAULT_FILTER;
+ 			DBG(cdev, "activate ecm\n");
++			/* U60_FECM_ACTIVATE_GSI */
++			ecm->port.u60_gsi_mode = ipa_u60_usb_gsi_enabled();
++			if (ecm->port.u60_gsi_mode) {
++				dwc3_u60_gsi_mark_ep(ecm->port.in_ep, true, 1);
++				dwc3_u60_gsi_mark_ep(ecm->port.out_ep, true, 2);
++			}
+ 			net = gether_connect(&ecm->port);
+-			if (IS_ERR(net))
++			if (IS_ERR(net)) {
++				dwc3_u60_gsi_mark_ep(ecm->port.in_ep, false, 0);
++				dwc3_u60_gsi_mark_ep(ecm->port.out_ep, false, 0);
++				ecm->port.u60_gsi_mode = false;
+ 				return PTR_ERR(net);
++			}
++			if (ecm->port.u60_gsi_mode)
++				ipa_u60_usb_gsi_connect_atomic(
++					cdev->gadget, ecm->port.in_ep,
++					ecm->port.out_ep, net,
++					IPA_U60_USB_GSI_ECM, ecm->port.cdc_filter);
+ 		}
+ 
+ 		/* NOTE this can be a minor disagreement with the ECM spec,
+@@ -617,6 +646,9 @@
+ 	DBG(cdev, "ecm deactivated\n");
+ 
+ 	if (ecm->port.in_ep->enabled) {
++		/* U60_FECM_DISABLE_GSI */
++		if (ecm->port.u60_gsi_mode)
++			ipa_u60_usb_gsi_disconnect_atomic(cdev->gadget);
+ 		gether_disconnect(&ecm->port);
+ 	} else {
+ 		ecm->port.in_ep->desc = NULL;
+@@ -840,6 +872,9 @@
+ 	struct f_ecm_opts *opts;
+ 
+ 	opts = container_of(f, struct f_ecm_opts, func_inst);
++	/* U60_FECM_SHARED_NET_TRACK */
++	if (READ_ONCE(g_u60_ecm_shared_net) == opts->net)
++		WRITE_ONCE(g_u60_ecm_shared_net, NULL);
+ 	if (device_is_registered(&opts->net->dev))
+ 		gether_cleanup(netdev_priv(opts->net));
+ 	else
+@@ -863,6 +898,8 @@
+ 		return ERR_CAST(net);
+ 	}
+ 
++	/* U60_FECM_SHARED_NET_SET */
++	WRITE_ONCE(g_u60_ecm_shared_net, opts->net);
+ 	config_group_init_type_name(&opts->func_inst.group, "", &ecm_func_type);
+ 
+ 	return &opts->func_inst;
+--- a/drivers/usb/gadget/function/f_rndis.c
++++ b/drivers/usb/gadget/function/f_rndis.c
+@@ -26,8 +26,11 @@
+ #include "u_ether_configfs.h"
+ #include "u_rndis.h"
+ #include "rndis.h"
++#include <linux/ipa_wdi3_u60.h> /* U60_FRNDIS_GSI_INC */
+ #include "configfs.h"
+ 
++extern struct net_device *u60_ecm_get_shared_netdev(void);
++
+ /*
+  * This function is an RNDIS Ethernet port -- a Microsoft protocol that's
+  * been promoted instead of the standard CDC Ethernet.  The published RNDIS
+@@ -310,8 +313,8 @@
+ 	.bLength =		sizeof ss_bulk_comp_desc,
+ 	.bDescriptorType =	USB_DT_SS_ENDPOINT_COMP,
+ 
+-	/* the following 2 values can be tweaked if necessary */
+-	/* .bMaxBurst =		0, */
++	/* U60_FRNDIS_SS_MAXBURST */
++	.bMaxBurst =		14,
+ 	/* .bmAttributes =	0, */
+ };
+ 
+@@ -549,6 +552,9 @@
+ 
+ 		if (rndis->port.in_ep->enabled) {
+ 			DBG(cdev, "reset rndis\n");
++			/* U60_FRNDIS_SET_ALT_GSI */
++			if (rndis->port.u60_gsi_mode)
++				ipa_u60_usb_gsi_disconnect_atomic(cdev->gadget);
+ 			gether_disconnect(&rndis->port);
+ 		}
+ 
+@@ -582,12 +588,27 @@
+ 		rndis->port.cdc_filter = 0;
+ 
+ 		DBG(cdev, "RNDIS RX/TX early activation ... \n");
++		/* U60_FRNDIS_ACTIVATE_GSI */
++		rndis->port.u60_gsi_mode = ipa_u60_usb_gsi_enabled();
++		if (rndis->port.u60_gsi_mode) {
++			dwc3_u60_gsi_mark_ep(rndis->port.in_ep, true, 1);
++			dwc3_u60_gsi_mark_ep(rndis->port.out_ep, true, 2);
++		}
+ 		net = gether_connect(&rndis->port);
+-		if (IS_ERR(net))
++		if (IS_ERR(net)) {
++			dwc3_u60_gsi_mark_ep(rndis->port.in_ep, false, 0);
++			dwc3_u60_gsi_mark_ep(rndis->port.out_ep, false, 0);
++			rndis->port.u60_gsi_mode = false;
+ 			return PTR_ERR(net);
++		}
+ 
+ 		rndis_set_param_dev(rndis->params, net,
+ 				&rndis->port.cdc_filter);
++		if (rndis->port.u60_gsi_mode)
++			ipa_u60_usb_gsi_connect_atomic(
++				cdev->gadget, rndis->port.in_ep,
++				rndis->port.out_ep, net,
++				IPA_U60_USB_GSI_RNDIS, 0);
+ 	} else
+ 		goto fail;
+ 
+@@ -607,6 +628,9 @@
+ 	DBG(cdev, "rndis deactivated\n");
+ 
+ 	rndis_uninit(rndis->params);
++	/* U60_FRNDIS_DISABLE_GSI */
++	if (rndis->port.u60_gsi_mode)
++		ipa_u60_usb_gsi_disconnect_atomic(cdev->gadget);
+ 	gether_disconnect(&rndis->port);
+ 
+ 	usb_ep_disable(rndis->notify);
+@@ -852,6 +876,52 @@
+ /* f_rndis_opts_protocol */
+ USB_ETHER_CONFIGFS_ITEM_ATTR_U8_RW(rndis, protocol);
+ 
++/* U60_FRNDIS_BORROW_ECM_NET_ATTR */
++static ssize_t rndis_opts_borrow_ecm_net_show(struct config_item *item, char *page)
++{
++	struct f_rndis_opts *opts = to_f_rndis_opts(item);
++	int ret;
++
++	mutex_lock(&opts->lock);
++	ret = sprintf(page, "%d\n", opts->borrowed_net ? 1 : 0);
++	mutex_unlock(&opts->lock);
++	return ret;
++}
++
++static ssize_t rndis_opts_borrow_ecm_net_store(struct config_item *item,
++					       const char *page, size_t len)
++{
++	struct f_rndis_opts *opts = to_f_rndis_opts(item);
++	struct net_device *shared_net;
++	u8 val = 0;
++	int ret;
++
++	ret = kstrtou8(page, 0, &val);
++	if (ret)
++		return ret;
++	if (!val)
++		return len;
++
++	mutex_lock(&opts->lock);
++	if (opts->borrowed_net) {
++		mutex_unlock(&opts->lock);
++		return len;
++	}
++	if (opts->refcnt || opts->bind_count) {
++		mutex_unlock(&opts->lock);
++		return -EBUSY;
++	}
++	shared_net = u60_ecm_get_shared_netdev();
++	if (!shared_net) {
++		mutex_unlock(&opts->lock);
++		return -ENODEV;
++	}
++	rndis_borrow_net(&opts->func_inst, shared_net);
++	mutex_unlock(&opts->lock);
++	return len;
++}
++CONFIGFS_ATTR(rndis_opts_, borrow_ecm_net);
++
+ static struct configfs_attribute *rndis_attrs[] = {
+ 	&rndis_opts_attr_dev_addr,
+ 	&rndis_opts_attr_host_addr,
+@@ -860,6 +930,7 @@
+ 	&rndis_opts_attr_class,
+ 	&rndis_opts_attr_subclass,
+ 	&rndis_opts_attr_protocol,
++	&rndis_opts_attr_borrow_ecm_net,
+ 	NULL,
+ };
+ 
+--- a/drivers/usb/gadget/function/rndis.c
++++ b/drivers/usb/gadget/function/rndis.c
+@@ -37,6 +37,7 @@
+ 
+ #undef	VERBOSE_DEBUG
+ 
++#include <linux/ipa_wdi3_u60.h> /* U60_RNDIS_GSI_INC */
+ #include "rndis.h"
+ 
+ 
+@@ -522,6 +523,8 @@
+ 		 * activating the CDC Ethernet altsetting.
+ 		 */
+ 		retval = 0;
++		/* U60_RNDIS_GSI_FILTER_SYNC */
++		ipa_u60_usb_gsi_set_cdc_filter(params->dev, *params->filter);
+ 		if (*params->filter) {
+ 			params->state = RNDIS_DATA_INITIALIZED;
+ 			netif_carrier_on(params->dev);
+@@ -574,13 +577,20 @@
+ 	resp->MinorVersion = cpu_to_le32(RNDIS_MINOR_VERSION);
+ 	resp->DeviceFlags = cpu_to_le32(RNDIS_DF_CONNECTIONLESS);
+ 	resp->Medium = cpu_to_le32(RNDIS_MEDIUM_802_3);
+-	resp->MaxPacketsPerTransfer = cpu_to_le32(1);
+-	resp->MaxTransferSize = cpu_to_le32(
+-		  params->dev->mtu
+-		+ sizeof(struct ethhdr)
+-		+ sizeof(struct rndis_packet_msg_type)
+-		+ 22);
+-	resp->PacketAlignmentFactor = cpu_to_le32(0);
++	/* U60_RNDIS_GSI_16KB_MULTI_PKT */
++	if (ipa_u60_usb_gsi_rndis_active(params->dev)) {
++		resp->MaxPacketsPerTransfer = cpu_to_le32(15);
++		resp->MaxTransferSize = cpu_to_le32(16384);
++		resp->PacketAlignmentFactor = cpu_to_le32(2);
++	} else {
++		resp->MaxPacketsPerTransfer = cpu_to_le32(1);
++		resp->MaxTransferSize = cpu_to_le32(
++			  params->dev->mtu
++			+ sizeof(struct ethhdr)
++			+ sizeof(struct rndis_packet_msg_type)
++			+ 22);
++		resp->PacketAlignmentFactor = cpu_to_le32(0);
++	}
+ 	resp->AFListOffset = cpu_to_le32(0);
+ 	resp->AFListSize = cpu_to_le32(0);
+ 
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -22,6 +22,7 @@
+ #include <linux/string_helpers.h>
+ #include <linux/usb/composite.h>
+ 
++#include <linux/ipa_wdi3_u60.h> /* U60_UETHER_GSI_INC */
+ #include "u_ether.h"
+ 
+ 
+@@ -84,6 +85,7 @@
+ 	bool			zlp;
+ 	bool			no_skb_reserve;
+ 	bool			ifname_set;
++	bool			u60_gsi_mode; /* U60_ETH_DEV_GSI_MODE */
+ 	u8			host_mac[ETH_ALEN];
+ 	u8			dev_mac[ETH_ALEN];
+ };
+@@ -379,6 +381,10 @@
+ 	struct usb_request	*req;
+ 	unsigned long		flags;
+ 
++	/* U60_UETHER_RX_FILL_GSI_SKIP */
++	if (READ_ONCE(dev->u60_gsi_mode))
++		return;
++
+ 	/* fill unused rxq slots with some skb */
+ 	spin_lock_irqsave(&dev->req_lock, flags);
+ 	while (!list_empty(&dev->rx_reqs)) {
+@@ -461,6 +467,10 @@
+ 					struct net_device *net)
+ {
+ 	struct eth_dev		*dev = netdev_priv(net);
++
++	/* U60_UETHER_XMIT_GSI_HOOK */
++	if (READ_ONCE(dev->u60_gsi_mode))
++		return ipa_u60_usb_gsi_start_xmit(skb, net);
+ 	int			length = 0;
+ 	int			retval;
+ 	struct usb_request	*req = NULL;
+@@ -657,6 +667,13 @@
+ 		if (link->close)
+ 			link->close(link);
+ 
++		/* U60_UETHER_STOP_GSI_GUARD */
++		/* Never bounce GSI hardware endpoints on ifdown */
++		if (READ_ONCE(dev->u60_gsi_mode)) {
++			spin_unlock_irqrestore(&dev->lock, flags);
++			return 0;
++		}
++
+ 		/* NOTE:  we have no abort-queue primitive we could use
+ 		 * to cancel all pending I/O.  Instead, we disable then
+ 		 * reenable the endpoints ... this idiom may leave toggle
+@@ -721,6 +738,8 @@
+ 	.ndo_start_xmit		= eth_start_xmit,
+ 	.ndo_set_mac_address 	= eth_mac_addr,
+ 	.ndo_validate_addr	= eth_validate_addr,
++	/* U60_UETHER_NDO_SETUP_TC */
++	.ndo_setup_tc		= ipa_u60_wdi3_net_setup_tc,
+ };
+ 
+ static const struct device_type gadget_type = {
+@@ -1164,7 +1183,9 @@
+ 		goto fail1;
+ 	}
+ 
+-	if (result == 0)
++	/* U60_GETHER_CONNECT_GSI_MODE */
++	WRITE_ONCE(dev->u60_gsi_mode, link->u60_gsi_mode);
++	if (result == 0 && !link->u60_gsi_mode)
+ 		result = alloc_requests(dev, link, qlen(dev->gadget,
+ 					dev->qmult));
+ 
+@@ -1267,6 +1288,10 @@
+ 	spin_unlock(&dev->req_lock);
+ 	link->out_ep->desc = NULL;
+ 
++	/* U60_GETHER_DISCONNECT_GSI_MODE */
++	WRITE_ONCE(dev->u60_gsi_mode, false);
++	link->u60_gsi_mode = false;
++
+ 	/* finish forgetting about this USB link episode */
+ 	dev->header_len = 0;
+ 	dev->unwrap = NULL;
+--- a/drivers/usb/gadget/function/u_ether.h
++++ b/drivers/usb/gadget/function/u_ether.h
+@@ -80,6 +80,7 @@
+ 	void				(*open)(struct gether *);
+ 	void				(*close)(struct gether *);
+ 	bool				is_suspend;
++	bool				u60_gsi_mode; /* U60_GETHER_GSI_MODE */
+ };
+ 
+ #define	DEFAULT_FILTER	(USB_CDC_PACKET_TYPE_BROADCAST \
 --- a/drivers/usb/typec/ucsi/ucsi.c
 +++ b/drivers/usb/typec/ucsi/ucsi.c
 @@ -37,6 +37,12 @@
@@ -7548,15 +9279,67 @@
  #include <linux/qrtr.h>
  #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
  #include <linux/spinlock.h>
-@@ -142,6 +143,7 @@
+@@ -142,8 +143,59 @@
  	struct sk_buff_head rx_queue;
  	struct list_head item;
  	struct delayed_work say_hello;
-+	struct wakeup_source *ws; /* U60_QRTR_WAKEUP_FIELD */
++	struct wakeup_source *ws; /* U60_QRTR_WAKEUP_FIELD_V3 */
++	struct {
++		u32 port;
++		u32 service;
++	} u60_wake_ports[16];
  };
  
++static void u60_qrtr_track_wake_server(struct qrtr_node *node, u32 svc, u32 port, bool add)
++{
++	int i, free_idx = -1;
++
++	if (!node || !port)
++		return;
++
++	if (add && svc != 0x01 && svc != 0x05 && svc != 0x09 && svc != 0x0b)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(node->u60_wake_ports); i++) {
++		u32 cur = READ_ONCE(node->u60_wake_ports[i].port);
++
++		if (cur == port) {
++			if (add) {
++				WRITE_ONCE(node->u60_wake_ports[i].service, svc);
++			} else {
++				WRITE_ONCE(node->u60_wake_ports[i].service, 0);
++				WRITE_ONCE(node->u60_wake_ports[i].port, 0);
++			}
++			return;
++		}
++		if (add && free_idx < 0 && cur == 0)
++			free_idx = i;
++	}
++
++	if (add && free_idx >= 0) {
++		WRITE_ONCE(node->u60_wake_ports[free_idx].service, svc);
++		WRITE_ONCE(node->u60_wake_ports[free_idx].port, port);
++	}
++}
++
++static u32 u60_qrtr_lookup_wake_svc(const struct qrtr_node *node, u32 port)
++{
++	int i;
++
++	if (!node || !port)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(node->u60_wake_ports); i++) {
++		if (READ_ONCE(node->u60_wake_ports[i].port) == port)
++			return READ_ONCE(node->u60_wake_ports[i].service);
++	}
++	return 0;
++}
++
  /**
-@@ -197,6 +199,7 @@
+  * struct qrtr_tx_flow - tx flow control
+  * @resume_tx: waiters for a resume tx from the remote
+@@ -197,6 +249,7 @@
  
  	cancel_delayed_work_sync(&node->say_hello);
  
@@ -7564,33 +9347,57 @@
  	skb_queue_purge(&node->rx_queue);
  
  	/* Free tx flow counters */
-@@ -555,9 +558,35 @@
+@@ -535,12 +588,20 @@
+ 
+ 	qrtr_node_assign(node, cb->src_node);
+ 
++	/* U60_QRTR_TRACK_WAKE_SRV */
+ 	if (cb->type == QRTR_TYPE_NEW_SERVER) {
+ 		/* Remote node endpoint can bridge other distant nodes */
+ 		const struct qrtr_ctrl_pkt *pkt;
+ 
+ 		pkt = data + hdrlen;
+ 		qrtr_node_assign(node, le32_to_cpu(pkt->server.node));
++		u60_qrtr_track_wake_server(node, le32_to_cpu(pkt->server.service),
++					   le32_to_cpu(pkt->server.port), true);
++	} else if (cb->type == QRTR_TYPE_DEL_SERVER && size >= sizeof(struct qrtr_ctrl_pkt)) {
++		const struct qrtr_ctrl_pkt *pkt = data + hdrlen;
++
++		u60_qrtr_track_wake_server(node, le32_to_cpu(pkt->server.service),
++					   le32_to_cpu(pkt->server.port), false);
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_HELLO) {
+@@ -555,9 +616,38 @@
  		if (!ipc)
  			goto err;
  
 -		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
 -			qrtr_port_put(ipc);
 -			goto err;
-+		/* U60_QRTR_WAKEUP_EVENT_V2 */
++		/* U60_QRTR_WAKEUP_EVENT_V3 */
 +		{
 +			bool do_qrtr_wake = false;
 +
++			/*
++			 * Wake s2idle strictly on genuine QMI Indications (0x04) from
++			 * actionable services: VOICE (0x09), WMS SMS (0x05: 0x0001),
++			 * UIM SIM hotplug (0x0b: 0x0032), and WDS bearer (0x01: 0x0022).
++			 * Never wake on QMI Responses (0x02), NAS/DSD RF telemetry, or
++			 * non-QMI QRTR streams (diag-router / agm_server / csd_server).
++			 */
 +			if (node->nid != 7 && cb->type == QRTR_TYPE_DATA &&
-+			    cb->dst_port != QRTR_PORT_CTRL) {
-+				if (skb->len >= 5 && skb->data[0] == 0x04) {
-+					u16 qmi_msg = (u16)skb->data[3] |
-+						      ((u16)skb->data[4] << 8);
++			    cb->dst_port != QRTR_PORT_CTRL &&
++			    skb->len >= 5 && skb->data[0] == 0x04) {
++				u16 qmi_msg = (u16)skb->data[3] |
++					      ((u16)skb->data[4] << 8);
++				u32 svc = u60_qrtr_lookup_wake_svc(node, cb->src_port);
 +
-+					/* Only wake APSS on actionable QMI indications (SMS, WDS link, Voice, SIM) */
-+					if (qmi_msg == 0x0001 || qmi_msg == 0x0022 ||
-+					    qmi_msg == 0x002e || qmi_msg == 0x002f ||
-+					    qmi_msg == 0x0030 || qmi_msg == 0x0031 ||
-+					    qmi_msg == 0x0032 || qmi_msg == 0x0043 ||
-+					    qmi_msg == 0x008c)
-+						do_qrtr_wake = true;
-+				} else {
++				if (svc == 0x09 ||
++				    (svc == 0x05 && qmi_msg == 0x0001) ||
++				    (svc == 0x0b && qmi_msg == 0x0032) ||
++				    (svc == 0x01 && qmi_msg == 0x0022))
 +					do_qrtr_wake = true;
-+				}
 +			}
 +
 +			if (sock_queue_rcv_skb(&ipc->sk, skb)) {
@@ -7599,11 +9406,11 @@
 +			}
 +
 +			if (do_qrtr_wake)
-+				pm_wakeup_ws_event(node->ws, 250, true);
++				pm_wakeup_ws_event(node->ws, 200, true);
  		}
  
  		qrtr_port_put(ipc);
-@@ -710,6 +739,7 @@
+@@ -710,6 +800,7 @@
  	list_add(&node->item, &qrtr_all_nodes);
  	mutex_unlock(&qrtr_node_lock);
  	ep->node = node;

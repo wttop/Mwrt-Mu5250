@@ -33,11 +33,21 @@ static inline uint32_t ms_deadline(uint32_t now, uint32_t delta_ms)
 }
 
 typedef struct {
-    char rat[12];
-    char band[12];
-    int  arfcn;
-    int  pci;
-    int  bw_mhz;
+    char   rat[12];
+    char   band[12];
+    int    arfcn;
+    int    pci;
+    int    bw_mhz;
+    int    state;
+    int    ul;
+    int    has_rsrp;
+    int    has_rsrq;
+    int    has_sinr;
+    int    has_rssi;
+    double rsrp;
+    double rsrq;
+    double sinr;
+    double rssi;
 } u60_carrier_t;
 
 typedef struct {
@@ -221,6 +231,10 @@ typedef struct {
     uint32_t chg_pol_pend_until;
     int      chg_pol_pend_val;
     uint32_t chg_pol_cmd_ms;
+    int  chg_limit;         /* protection threshold in % (50..95, default 80) */
+    uint32_t chg_lim_pend_until;
+    int      chg_lim_pend_val;
+    uint32_t chg_lim_cmd_ms;
     int  chg_suspend;
     int  temp_cpu, temp_mdm, temp_bat;
 
@@ -279,6 +293,7 @@ typedef struct {
     uint32_t wf_cfg_cmd_ms;
     int      wf_pend_txp;
     int      wf_pend_ch[3];
+    int      wf_pend_bw[3];
     char     wf_pend_cc[8];
 
     /* Wi-Fi Channel Spectrum Probe */
@@ -441,6 +456,10 @@ void state_save_prefs(const u60_state_t *s);
 void state_load_demo(u60_state_t *s);
 void state_wifi_band_qr(const u60_state_t *s, int band_idx, char *out, size_t cap);
 
+/* Subscribe before taking the initial LAN snapshot. The caller owns the fd. */
+int  state_lan_open(u60_state_t *s);
+int  state_lan_drain(u60_state_t *s, int fd);
+
 /* Fast periodic poll (called from main loop, time-gated internally) */
 int  state_poll(u60_state_t *s, uint32_t now_ms);
 int  state_force_poll(u60_state_t *s, uint32_t now_ms);
@@ -469,6 +488,7 @@ void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms);
 void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms);
 void state_act_wifi_chan_probe(u60_state_t *s, uint32_t now_ms);
 void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t now_ms);
+void state_act_wifi_set_bw(u60_state_t *s, int band_idx, int bw_mhz, uint32_t now_ms);
 void state_act_rep_scan(u60_state_t *s, uint32_t now_ms);
 void state_act_rep_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_rep_ap_band(u60_state_t *s, const char *ap_band, uint32_t now_ms);
@@ -489,6 +509,7 @@ void state_act_nbr_sweep(u60_state_t *s, uint32_t now_ms);
 void state_act_refresh_ambr(u60_state_t *s, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
+void state_act_chg_limit_set(u60_state_t *s, int lim, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);
 void state_act_data_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_airplane_toggle(u60_state_t *s, int enable, uint32_t now_ms);

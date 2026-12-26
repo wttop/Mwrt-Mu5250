@@ -5,8 +5,8 @@
 'require poll';
 'require ui';
 
-var LTE_BANDS = [ 1, 3, 5, 7, 8, 20, 28, 34, 38, 39, 40, 41 ];
-var NR_BANDS  = [ 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 ];
+var COMMON_LTE_BANDS = [ 1, 3, 5, 7, 8, 20, 28, 34, 38, 39, 40, 41 ];
+var COMMON_NR_BANDS  = [ 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 ];
 
 /* Use <div> / <span> instead of <button> or <h3> on custom cards & pills
  * so Argon Theme's global `button { height: ... }` and `.cbi-map h3` rules never clip or distort layout. */
@@ -33,6 +33,10 @@ var LOCKS_CSS = [
 	'.u60-band-pill.is-on { opacity:1; border-color:#2563eb; background:#2563eb; color:#ffffff !important; box-shadow:0 2px 6px rgba(37,99,235,0.22); }',
 	'.u60-band-dot { width:7px; height:7px; border-radius:50%; background:rgba(148,163,184,0.55); flex-shrink:0; transition:all 0.15s ease; }',
 	'.u60-band-pill.is-on .u60-band-dot { background:rgba(255,255,255,0.88); }',
+	'.u60-band-pill.is-partial { opacity:1; border:1.5px dashed #d97706; background:rgba(245,158,11,0.12); }',
+	'.u60-band-pill.is-partial .u60-band-dot { width:9px; height:3px; border-radius:2px; background:#d97706; }',
+	'.u60-band-part-tag { font-size:10.5px; font-weight:700; padding:1px 5px; border-radius:999px; background:rgba(217,119,6,0.18); color:#b45309; }',
+	'[data-darkmode="true"] .u60-band-part-tag { background:rgba(245,158,11,0.24); color:#fcd34d; }',
 	'.u60-band-pill.is-camped.is-on { border-color:#059669; background:#059669; box-shadow:0 2px 8px rgba(16,185,129,0.28); }',
 	'.u60-band-pill.is-camped .u60-band-dot { background:#a7f3d0; box-shadow:0 0 0 3px rgba(255,255,255,0.28); }',
 	'.u60-carrier-chip { display:inline-flex; align-items:center; gap:5px; padding:5px 12px; border-radius:999px; font-size:12px; font-weight:600; line-height:1.3; border:1px solid rgba(59,130,246,0.38); background:rgba(59,130,246,0.10); cursor:pointer; user-select:none; transition:all 0.15s ease; }',
@@ -185,6 +189,19 @@ function inferBandByRatArfcn(rat, arfcn) {
 	return 0;
 }
 
+function unionBandLists(baseArr, maps) {
+	var seen = {};
+	(baseArr || []).forEach(function(b) { if (b > 0) seen[b] = true; });
+	(maps || []).forEach(function(mp) {
+		if (!mp) return;
+		Object.keys(mp).forEach(function(k) {
+			var n = Number(k);
+			if (n > 0 && mp[k]) seen[n] = true;
+		});
+	});
+	return Object.keys(seen).map(function(k) { return Number(k); }).sort(function(a, b) { return a - b; });
+}
+
 return view.extend({
 	simPending: false,
 	simTarget: '',
@@ -203,8 +220,15 @@ return view.extend({
 		}).catch(function() { return {}; });
 	},
 
+	fetchBandCaps: function() {
+		return fs.exec('/usr/bin/u60-ctl', [ 'modem-bands' ]).then(function(res) {
+			try { return JSON.parse((res && res.stdout) || '{}') || {}; }
+			catch (e) { return {}; }
+		}).catch(function() { return {}; });
+	},
+
 	load: function() {
-		return Promise.all([ this.fetchState(), this.fetchApnCfg() ]);
+		return Promise.all([ this.fetchState(), this.fetchApnCfg(), this.fetchBandCaps() ]);
 	},
 
 	buildOperatorSection: function() {
@@ -709,6 +733,36 @@ return view.extend({
 		if (carrierHost) dom.content(carrierHost, this.buildCarrierQuickFill(m));
 	},
 
+	syncBandPillStates: function(activeLte, activeSa, activeNsa, camped) {
+		var hasLteBase = Object.keys(activeLte || {}).length > 0;
+		var hasSaBase  = Object.keys(activeSa || {}).length > 0;
+		var hasNsaBase = Object.keys(activeNsa || {}).length > 0;
+		document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+			var b = Number(el.getAttribute('data-band'));
+			var inSa  = hasSaBase ? !!activeSa[b] : false;
+			var inNsa = hasNsaBase ? !!activeNsa[b] : inSa;
+			var isPart = hasSaBase && hasNsaBase && (inSa !== inNsa);
+			var isOn   = !isPart && (hasSaBase ? (inSa && inNsa) : false);
+			el.classList.toggle('is-on', isOn);
+			el.classList.toggle('is-partial', isPart);
+			el.classList.remove('is-touched');
+			if (camped && camped.nr) el.classList.toggle('is-camped', !!camped.nr[b]);
+			var oldTag = el.querySelector('.u60-band-part-tag');
+			if (oldTag) oldTag.remove();
+			if (isPart) {
+				el.appendChild(E('span', { 'class': 'u60-band-part-tag' }, [ inSa ? '仅SA' : '仅NSA' ]));
+				el.setAttribute('title', '当前仅在 5G ' + (inSa ? 'SA' : 'NSA') + ' 掩码中启用 n' + b + '，点击切换为 SA+NSA 同时启用');
+			}
+		});
+		document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
+			var b = Number(el.getAttribute('data-band'));
+			var on = hasLteBase ? !!activeLte[b] : false;
+			el.classList.toggle('is-on', on);
+			el.classList.remove('is-touched');
+			if (camped && camped.lte) el.classList.toggle('is-camped', !!camped.lte[b]);
+		});
+	},
+
 	refreshAllFromState: function(syncBandSelection) {
 		var self = this;
 		return this.fetchState().then(function(st) {
@@ -721,18 +775,7 @@ return view.extend({
 				var activeNsa = parseBandNums(m.nr_nsa_bands || '');
 				self.bandBaseline = { lte: activeLte, sa: activeSa, nsa: activeNsa };
 				self.nrPresetApplied = false;
-				var hasLteBase = Object.keys(activeLte).length > 0;
-				var hasSaBase  = Object.keys(activeSa).length > 0;
-				document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
-					var b = Number(el.getAttribute('data-band'));
-					var on = hasSaBase ? !!activeSa[b] : false;
-					el.classList.toggle('is-on', on);
-				});
-				document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
-					var b = Number(el.getAttribute('data-band'));
-					var on = hasLteBase ? !!activeLte[b] : false;
-					el.classList.toggle('is-on', on);
-				});
+				self.syncBandPillStates(activeLte, activeSa, activeNsa, parseCampedBands(m));
 			}
 		});
 	},
@@ -741,8 +784,10 @@ return view.extend({
 		var self = this;
 		var st = Array.isArray(loadData) ? (loadData[0] || {}) : (loadData || {});
 		var apnCfg = Array.isArray(loadData) ? (loadData[1] || {}) : {};
+		var bandCaps = Array.isArray(loadData) ? (loadData[2] || {}) : {};
 		this.lastState = st;
 		this.apnHasPassword = !!apnCfg.has_password;
+		this.bandCaps = bandCaps;
 		var m = st.modem || {};
 		var cl = m.cell_lock || {};
 		var curMode = m.mode_pref || 'auto';
@@ -1079,34 +1124,67 @@ return view.extend({
 		]);
 		body.appendChild(apnSec);
 
-		// 2. Interactive Band Lock
-		var makeBandPills = function(bands, prefix, activeMap, campedMap, clsName) {
+		// 2. Interactive Band Lock (Dynamic QMI DMS Hardware Capabilities + SA/NSA Partial Indicator)
+		var lteCapMap = parseBandNums(m.lte_band_caps || bandCaps.lte_band_caps || '');
+		var nrCapMap  = parseBandNums(m.nr_band_caps  || bandCaps.nr_band_caps  || '');
+		var lteBands  = unionBandLists(COMMON_LTE_BANDS, [ lteCapMap, activeLte, camped.lte ]);
+		var nrBands   = unionBandLists(COMMON_NR_BANDS,  [ nrCapMap, activeSa, activeNsa, camped.nr ]);
+		var hasDmsCaps = (Object.keys(lteCapMap).length > 0 || Object.keys(nrCapMap).length > 0);
+
+		var makeBandPills = function(bands, prefix, saOrLteMap, nsaMap, campedMap, clsName) {
 			var box = E('div', { 'class': 'u60-band-group' });
-			var hasBase = Object.keys(activeMap).length > 0;
+			var hasBase = Object.keys(saOrLteMap).length > 0;
+			var hasNsa  = nsaMap != null && Object.keys(nsaMap).length > 0;
 			bands.forEach(function(b) {
-				var isOn = hasBase ? !!activeMap[b] : false;
-				var isCamp = !!campedMap[b];
+				var inPrimary = hasBase ? !!saOrLteMap[b] : false;
+				var inNsa     = (nsaMap != null) ? (hasNsa ? !!nsaMap[b] : inPrimary) : inPrimary;
+				var isPart    = (nsaMap != null) && hasBase && hasNsa && (inPrimary !== inNsa);
+				var isOn      = !isPart && (hasBase ? (inPrimary && inNsa) : false);
+				var isCamp    = !!campedMap[b];
+				var titleTxt  = isCamp
+					? ('当前正在驻留/聚合频段 ' + prefix + b)
+					: (isPart
+						? ('当前仅在 5G ' + (inPrimary ? 'SA' : 'NSA') + ' 掩码中启用 ' + prefix + b + '，点击切换为 SA+NSA 同时启用')
+						: ('点击启用或禁用 ' + prefix + b));
+				var children = [
+					E('span', { 'class': 'u60-band-dot' }),
+					E('span', {}, [ prefix + b ])
+				];
+				if (isPart)
+					children.push(E('span', { 'class': 'u60-band-part-tag' }, [ inPrimary ? '仅SA' : '仅NSA' ]));
 				var pill = E('span', {
 					'role': 'checkbox',
 					'tabindex': '0',
-					'class': 'u60-band-pill ' + clsName + (isOn ? ' is-on' : '') + (isCamp ? ' is-camped' : ''),
+					'class': 'u60-band-pill ' + clsName + (isOn ? ' is-on' : '') + (isPart ? ' is-partial' : '') + (isCamp ? ' is-camped' : ''),
 					'data-band': String(b),
-					'title': isCamp ? ('当前正在驻留/聚合频段 ' + prefix + b) : ('点击启用或禁用 ' + prefix + b),
+					'title': titleTxt,
 					'click': function() {
-						pill.classList.toggle('is-on');
+						if (pill.classList.contains('is-partial')) {
+							pill.classList.remove('is-partial');
+							pill.classList.add('is-on', 'is-touched');
+							var pTag = pill.querySelector('.u60-band-part-tag');
+							if (pTag) pTag.remove();
+						} else {
+							pill.classList.toggle('is-on');
+							pill.classList.add('is-touched');
+						}
 					}
-				}, [
-					E('span', { 'class': 'u60-band-dot' }),
-					E('span', {}, [ prefix + b ])
-				]);
+				}, children);
 				box.appendChild(pill);
 			});
 			return box;
 		};
 
 		var visLteMap = {}, visNrMap = {};
-		LTE_BANDS.forEach(function(b) { visLteMap[b] = true; });
-		NR_BANDS.forEach(function(b) { visNrMap[b] = true; });
+		lteBands.forEach(function(b) { visLteMap[b] = true; });
+		nrBands.forEach(function(b) { visNrMap[b] = true; });
+
+		var clearNrPartial = function(el) {
+			el.classList.remove('is-partial');
+			el.classList.add('is-touched');
+			var pTag = el.querySelector('.u60-band-part-tag');
+			if (pTag) pTag.remove();
+		};
 
 		var bandSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
 			E('div', { 'class': 'u60-lk-sec-hdr' }, [
@@ -1115,14 +1193,22 @@ return view.extend({
 					E('span', {}, [ '当前主载波：', E('b', { 'id': 'u60-lk-camp-meta' }, [ (m.band || '--') + ' (' + (m.bandwidth_mhz || 0) + ' MHz)' ]) ]),
 					E('span', { 'style': 'display:inline-flex;align-items:center;gap:5px;' }, [
 						E('span', { 'style': 'width:7px;height:7px;border-radius:50%;background:#10b981;display:inline-block;' }),
-						'绿框绿点代表当前驻留/聚合频段'
+						'绿框绿点为当前驻留/聚合频段'
+					]),
+					E('span', { 'style': 'display:inline-flex;align-items:center;gap:5px;' }, [
+						E('span', { 'style': 'width:8px;height:3px;border-radius:2px;background:#d97706;display:inline-block;' }),
+						'橙色虚线代表仅在 SA 或 NSA 单侧启用'
 					])
 				])
 			]),
-			E('div', { 'style': 'font-weight:700;font-size:13px;' }, [ '5G NR 频段（自动保留未展示频段与独立 NSA 偏好）' ]),
-			makeBandPills(NR_BANDS, 'n', activeSa, camped.nr, 'u60-nr-pill'),
-			E('div', { 'style': 'font-weight:700;font-size:13px;margin-top:4px;' }, [ '4G LTE 频段' ]),
-			makeBandPills(LTE_BANDS, 'B', activeLte, camped.lte, 'u60-lte-pill'),
+			E('div', { 'style': 'font-weight:700;font-size:13px;' }, [
+				'5G NR 频段（共 ' + nrBands.length + ' 个' + (hasDmsCaps ? '硬件支持频段' : '频段') + ' · 同步管理 SA 与 NSA 偏好）'
+			]),
+			makeBandPills(nrBands, 'n', activeSa, activeNsa, camped.nr, 'u60-nr-pill'),
+			E('div', { 'style': 'font-weight:700;font-size:13px;margin-top:4px;' }, [
+				'4G LTE 频段（共 ' + lteBands.length + ' 个' + (hasDmsCaps ? '硬件支持频段' : '频段') + '）'
+			]),
+			makeBandPills(lteBands, 'B', activeLte, null, camped.lte, 'u60-lte-pill'),
 			E('div', { 'style': 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:4px;' }, [
 				E('button', {
 					'type': 'button',
@@ -1137,72 +1223,54 @@ return view.extend({
 							return;
 						}
 
-						var selNrMap = {}, selLteMap = {};
-						document.querySelectorAll('.u60-nr-pill.is-on').forEach(function(el) {
-							var b = Number(el.getAttribute('data-band'));
-							if (b > 0) selNrMap[b] = true;
-						});
-						document.querySelectorAll('.u60-lte-pill.is-on').forEach(function(el) {
-							var b = Number(el.getAttribute('data-band'));
-							if (b > 0) selLteMap[b] = true;
-						});
-
-						var lteVisChanged = hasLteBase && LTE_BANDS.some(function(b) { return !!selLteMap[b] !== !!base.lte[b]; });
-						var nrVisChanged  = hasSaBase  && NR_BANDS.some(function(b) { return !!selNrMap[b] !== !!base.sa[b]; });
-
-						if ((!hasLteBase && Object.keys(selLteMap).length > 0) || (!hasSaBase && Object.keys(selNrMap).length > 0)) {
-							ui.addNotification(null, E('p', '部分频段列表基线缺漏，无法安全合并未展示频段，请刷新页面后再试。'), 'warning');
-							return;
-						}
-
-						if (!lteVisChanged && !nrVisChanged && !self.nrPresetApplied) {
-							toastInfo('频段勾选未发生变更，已保持基带现有 LTE / SA / NSA 频段偏好');
-							return;
-						}
-
 						var nextLteMap = {};
 						Object.keys(base.lte || {}).forEach(function(k) {
 							var b = Number(k);
 							if (b > 0 && !visLteMap[b]) nextLteMap[b] = true;
 						});
-						LTE_BANDS.forEach(function(b) { if (selLteMap[b]) nextLteMap[b] = true; });
+						document.querySelectorAll('.u60-lte-pill.is-on').forEach(function(el) {
+							var b = Number(el.getAttribute('data-band'));
+							if (b > 0) nextLteMap[b] = true;
+						});
 
-						var nextSaMap = {};
+						var nextSaMap = {}, nextNsaMap = {};
 						Object.keys(base.sa || {}).forEach(function(k) {
 							var b = Number(k);
 							if (b > 0 && !visNrMap[b]) nextSaMap[b] = true;
 						});
-						NR_BANDS.forEach(function(b) { if (selNrMap[b]) nextSaMap[b] = true; });
-
-						var nextNsaMap = {};
 						if (hasNsaBase) {
 							Object.keys(base.nsa).forEach(function(k) {
 								var b = Number(k);
-								if (b > 0 && (!visNrMap[b] || !self.nrPresetApplied))
-									nextNsaMap[b] = true;
+								if (b > 0 && !visNrMap[b]) nextNsaMap[b] = true;
 							});
-							NR_BANDS.forEach(function(b) {
-								if (self.nrPresetApplied) {
-									if (selNrMap[b]) nextNsaMap[b] = true;
-								} else if (!!selNrMap[b] !== !!base.sa[b]) {
-									if (selNrMap[b]) nextNsaMap[b] = true;
-									else delete nextNsaMap[b];
-								}
-							});
+						}
+						document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+							var b = Number(el.getAttribute('data-band'));
+							if (!(b > 0)) return;
+							if (el.classList.contains('is-partial')) {
+								if (base.sa && base.sa[b]) nextSaMap[b] = true;
+								if (hasNsaBase && base.nsa && base.nsa[b]) nextNsaMap[b] = true;
+							} else if (el.classList.contains('is-on')) {
+								nextSaMap[b] = true;
+								if (hasNsaBase) nextNsaMap[b] = true;
+							}
+						});
+
+						if ((!hasLteBase && Object.keys(nextLteMap).length > 0) || (!hasSaBase && Object.keys(nextSaMap).length > 0)) {
+							ui.addNotification(null, E('p', '部分频段列表基线缺漏，无法安全合并频段掩码，请刷新页面后再试。'), 'warning');
+							return;
 						}
 
 						var lteArg = (!bandMapsEqual(nextLteMap, base.lte)) ? bandMapToCsv(nextLteMap) : 'keep';
 						var saArg  = (!bandMapsEqual(nextSaMap, base.sa))   ? bandMapToCsv(nextSaMap)  : 'keep';
-						var nsaArg = (hasNsaBase && (nrVisChanged || self.nrPresetApplied) && !bandMapsEqual(nextNsaMap, base.nsa))
-							? bandMapToCsv(nextNsaMap)
-							: 'keep';
+						var nsaArg = (hasNsaBase && !bandMapsEqual(nextNsaMap, base.nsa)) ? bandMapToCsv(nextNsaMap) : 'keep';
 
 						if ((lteArg === '') || (saArg === '') || (nsaArg === '')) {
 							ui.addNotification(null, E('p', '每一类工作制式请至少保留一个可用频段（若只需纯 5G SA 或纯 4G，请在上方切换首选网络制式）'), 'warning');
 							return;
 						}
 						if (lteArg === 'keep' && saArg === 'keep' && nsaArg === 'keep') {
-							toastInfo('频段配置未发生变更，无需写入');
+							toastInfo('频段勾选未发生变更，已保持基带现有 LTE / SA / NSA 频段偏好');
 							return;
 						}
 
@@ -1214,6 +1282,7 @@ return view.extend({
 							if (nsaArg !== 'keep') base.nsa = nextNsaMap;
 							self.bandBaseline = base;
 							self.nrPresetApplied = false;
+							self.syncBandPillStates(base.lte, base.sa, base.nsa, parseCampedBands((self.lastState && self.lastState.modem) || {}));
 							toastInfo('频段配置已生效：LTE=[' + lteArg + '] · SA=[' + saArg + '] · NSA=[' + nsaArg + ']');
 							window.setTimeout(function() { self.refreshAllFromState(true); }, 1800);
 						}).catch(function(err) {
@@ -1226,9 +1295,27 @@ return view.extend({
 					'class': 'cbi-button cbi-button-neutral',
 					'click': function() {
 						self.nrPresetApplied = true;
-						document.querySelectorAll('.u60-nr-pill, .u60-lte-pill').forEach(function(el) { el.classList.add('is-on'); });
+						document.querySelectorAll('.u60-nr-pill').forEach(function(el) { clearNrPartial(el); el.classList.add('is-on'); });
+						document.querySelectorAll('.u60-lte-pill').forEach(function(el) { el.classList.add('is-on'); });
 					}
-				}, [ '全选常用频段' ]),
+				}, [ '全选支持频段' ]),
+				E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() {
+						self.nrPresetApplied = true;
+						var comNr = {}, comLte = {};
+						COMMON_NR_BANDS.forEach(function(b) { comNr[b] = 1; });
+						COMMON_LTE_BANDS.forEach(function(b) { comLte[b] = 1; });
+						document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+							clearNrPartial(el);
+							el.classList.toggle('is-on', !!comNr[Number(el.getAttribute('data-band'))]);
+						});
+						document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
+							el.classList.toggle('is-on', !!comLte[Number(el.getAttribute('data-band'))]);
+						});
+					}
+				}, [ '常用频段预设' ]),
 				E('button', {
 					'type': 'button',
 					'class': 'cbi-button cbi-button-neutral',
@@ -1237,6 +1324,7 @@ return view.extend({
 						var goldNr = { 1: 1, 28: 1, 41: 1, 78: 1 };
 						var goldLte = { 1: 1, 3: 1, 5: 1, 8: 1 };
 						document.querySelectorAll('.u60-nr-pill').forEach(function(el) {
+							clearNrPartial(el);
 							el.classList.toggle('is-on', !!goldNr[Number(el.getAttribute('data-band'))]);
 						});
 						document.querySelectorAll('.u60-lte-pill').forEach(function(el) {
@@ -1246,7 +1334,7 @@ return view.extend({
 				}, [ '国内主力频段预设' ])
 			]),
 			E('p', { 'class': 'u60-lk-sub' }, [
-				'仅展示国内常用频段并随 SIM 卡策略回显生效项；如需启用含海外漫游在内的全部硬件频段，请点击右上角「恢复默认全频段并解锁小区」。'
+				'自动读取 QMI DMS 硬件频段能力并展示本机支持的全部 4G LTE / 5G NR 频段（含海外漫游频段），同时按当前 SIM 卡回显 SA / NSA 实际掩码；亦可点击右上角「恢复默认全频段并解锁小区」一键还原出厂配置。'
 			])
 		]);
 		body.appendChild(bandSec);

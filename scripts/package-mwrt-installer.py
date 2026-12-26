@@ -14,6 +14,7 @@ import os
 import pathlib
 import stat
 import struct
+import subprocess
 import tarfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -81,6 +82,15 @@ def add_dir(tf: tarfile.TarFile, name: str, mode: int = 0o755) -> None:
     tf.addfile(ti)
 
 
+def read_boot_script(name: str) -> bytes:
+    path = BOOT_DUAL_DIR / name
+    data = path.read_bytes()
+    if not data.startswith(b"#!/bin/sh\n") or b"\r" in data:
+        raise ValueError(f"{path}: expected #!/bin/sh and LF only (no CRLF or BOM)")
+    subprocess.run(["sh", "-n"], input=data, check=True)
+    return data
+
+
 def main() -> None:
     default_base_tar = ROOT / "build" / "mwrt-base-rootfs.tar.gz"
     if not default_base_tar.is_file():
@@ -93,6 +103,12 @@ def main() -> None:
     ap.add_argument("--version", default="7.3.9-25.12.7")
     args = ap.parse_args()
 
+    # Validate the exact bytes before opening an existing release for writing.
+    bootctl = read_boot_script("u60-bootctl")
+    decide = read_boot_script("decide-boot.sh")
+    wrapper = read_boot_script("rc.common.wrapper")
+    inst_tpl = read_boot_script("u60-install.sh.in").decode("utf-8")
+
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pkg_name = "mwrt-u60pro-7.3.9-installer.tar.gz"
@@ -101,6 +117,9 @@ def main() -> None:
     # Collect overlay paths so base rootfs entries superseded by overlay are skipped cleanly
     overlay_rels = {}
     for r, dnames, fnames in os.walk(OVERLAY_DIR, followlinks=False):
+        # Local Python regression runs can populate the source overlay.
+        # Leave target bytecode from the OpenWrt base rootfs alone.
+        dnames[:] = [d for d in dnames if d != "__pycache__"]
         rp = pathlib.Path(r)
         for nm in dnames + fnames:
             sp = rp / nm
@@ -215,7 +234,7 @@ def main() -> None:
                     emitted.add(arc)
 
                 # 4. Top-level Dual-Slot & Fastboot tools + signed Mwrt 7.3.9 boot.img
-                add_bytes(tf, "bin/u60-bootctl", (BOOT_DUAL_DIR / "u60-bootctl").read_bytes(), 0o755)
+                add_bytes(tf, "bin/u60-bootctl", bootctl, 0o755)
                 for top_arc, top_bp in (
                     ("bin/unshare", BIN_DIR / "unshare"),
                     ("bin/u60-bootsplash", BIN_DIR / "u60-bootsplash"),
@@ -225,14 +244,13 @@ def main() -> None:
                     top_bytes = top_bp.read_bytes()
                     verify_aarch64_elf_bytes(str(top_bp), top_bytes)
                     add_bytes(tf, top_arc, top_bytes, 0o755)
-                add_bytes(tf, "boot/decide-boot.sh", (BOOT_DUAL_DIR / "decide-boot.sh").read_bytes(), 0o755)
-                add_bytes(tf, "boot/rc.common.wrapper", (BOOT_DUAL_DIR / "rc.common.wrapper").read_bytes(), 0o755)
+                add_bytes(tf, "boot/decide-boot.sh", decide, 0o755)
+                add_bytes(tf, "boot/rc.common.wrapper", wrapper, 0o755)
                 add_bytes(tf, "boot/mwrt-7.3.9-boot.img", pathlib.Path(args.boot_img).read_bytes(), 0o644)
 
     sha = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
     (out_dir / f"{pkg_name}.sha256").write_text(f"{sha}  {pkg_name}\n", encoding="utf-8")
 
-    inst_tpl = (BOOT_DUAL_DIR / "u60-install.sh.in").read_text("utf-8")
     inst = (
         inst_tpl
         .replace("__DEFAULT_BASE_URL__", args.base_url.rstrip("/"))
@@ -241,7 +259,7 @@ def main() -> None:
         .replace("__PKG_VERSION__", args.version)
     )
     inst_path = out_dir / "u60-install.sh"
-    inst_path.write_text(inst, encoding="utf-8")
+    inst_path.write_bytes(inst.encode("utf-8"))
     inst_path.chmod(0o755)
 
     print(f"[OK] Built {pkg_path} ({pkg_path.stat().st_size / (1024*1024):.2f} MiB)")

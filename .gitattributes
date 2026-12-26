@@ -1,0 +1,6 @@
+# Executed directly by /bin/sh, including the extensionless boot selector.
+boot-dual-slot/u60-bootctl text eol=lf
+boot-dual-slot/decide-boot.sh text eol=lf
+boot-dual-slot/rc.common.wrapper text eol=lf
+boot-dual-slot/u60-install.sh.in text eol=lf
+rootfs-overlay/etc/init.d/* text eol=lf

@@ -48,6 +48,7 @@ case "$_cap" in
 esac
 
 sysw /sys/class/leds/led:lcd/brightness 0
+sysw /sys/class/power_supply/usb/otg_powerbank 0
 case "$(uname -r 2>/dev/null || :)" in
 	5.15*)
 		/etc/init.d/u60-modemd stop >/dev/null 2>&1 || :
@@ -72,19 +73,28 @@ sysw /sys/class/qcom-battery/restrict_cur 1000000
 # Detect whether external USB/charger VBUS is attached at shutdown time:
 # On Qualcomm SDX75 + PMK8550, hardware VBUS PON immediately wakes the SoC into off-mode charging;
 # recording a one-shot sentinel ensures decide-boot.sh launches native blue off-mode charging UI.
+# Never treat Type-C [source] (e.g. C-C OTG / LAN-only connection to a phone) as external charger VBUS!
 _vbus_on=0
-for _f in /sys/class/power/zte_power/event_charger_connected \
-          /sys/class/power/zte_power/charger_zte/present_mbb \
-          /sys/class/power_supply/usb/online; do
-	if [ "$(tr -d ' \t\r\n' < "$_f" 2>/dev/null || echo 0)" = "1" ]; then
-		_vbus_on=1
-		break
-	fi
-done
-_vnow="$(tr -d ' \t\r\n' < /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)"
-case "$_vnow" in ''|*[!0-9-]*) _vnow=0 ;; esac
-[ "$_vnow" -ge 4000000 ] 2>/dev/null && _vbus_on=1
-[ -e /sys/class/typec/port0/port0-partner ] && _vbus_on=1
+_prole="$(cat /sys/class/typec/port0/power_role 2>/dev/null || :)"
+case "$_prole" in
+	*"[source]"*)
+		_vbus_on=0
+		;;
+	*)
+		for _f in /sys/class/power/zte_power/event_charger_connected \
+		          /sys/class/power/zte_power/charger_zte/present_mbb \
+		          /sys/class/power_supply/usb/online; do
+			if [ "$(tr -d ' \t\r\n' < "$_f" 2>/dev/null || echo 0)" = "1" ]; then
+				_vbus_on=1
+				break
+			fi
+		done
+		_vnow="$(tr -d ' \t\r\n' < /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)"
+		case "$_vnow" in ''|*[!0-9-]*) _vnow=0 ;; esac
+		[ "$_vnow" -ge 4000000 ] 2>/dev/null && _vbus_on=1
+		[ -e /sys/class/typec/port0/port0-partner ] && _vbus_on=1
+		;;
+esac
 
 if [ "$_vbus_on" = "1" ]; then
 	echo "1" > /data/openwrt-custom/state/poweroff_charger_once 2>/dev/null || :

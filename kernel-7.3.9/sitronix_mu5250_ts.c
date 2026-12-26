@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
 #include <linux/sysfs.h>
@@ -46,6 +47,9 @@ struct sitronix_mu5250_ts {
 	struct input_dev *input;
 	struct gpio_desc *rst_gpiod;
 	struct gpio_desc *irq_gpiod;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_default;
+	struct pinctrl_state *pins_sleep;
 	struct platform_device *compat_pdev;
 	struct kobject *attrs_kobj;
 
@@ -59,6 +63,7 @@ struct sitronix_mu5250_ts {
 
 	bool gesture_enabled;
 	bool suspended;
+	bool powered_down;
 	bool kernel_pm_suspended;
 	bool irq_disabled;
 	bool irq_wake_enabled;
@@ -111,7 +116,7 @@ static void sitronix_hw_reset(struct sitronix_mu5250_ts *ts)
 	gpiod_set_value_cansleep(ts->rst_gpiod, 0);
 	usleep_range(2000, 3000);
 	gpiod_set_value_cansleep(ts->rst_gpiod, 1);
-	msleep(100);
+	msleep(55);
 }
 
 static int sitronix_set_powerdown(struct sitronix_mu5250_ts *ts, bool powerdown)
@@ -347,17 +352,46 @@ static ssize_t ts_suspend_store(struct device *dev, struct device_attribute *att
 			sitronix_release_all_touches(ts);
 			if (ts->gesture_enabled) {
 				sitronix_set_smart_wake_up(ts, true);
+				device_set_wakeup_enable(&ts->client->dev, true);
 				if (!ts->irq_wake_enabled &&
 				    enable_irq_wake(ts->client->irq) == 0)
 					ts->irq_wake_enabled = true;
 			} else {
+				if (ts->irq_wake_enabled) {
+					disable_irq_wake(ts->client->irq);
+					ts->irq_wake_enabled = false;
+				}
+				device_set_wakeup_enable(&ts->client->dev, false);
 				if (!ts->irq_disabled) {
 					disable_irq_nosync(ts->client->irq);
 					ts->irq_disabled = true;
 				}
 				sitronix_set_powerdown(ts, true);
+				if (ts->pinctrl && ts->pins_sleep)
+					pinctrl_select_state(ts->pinctrl, ts->pins_sleep);
+				if (ts->rst_gpiod)
+					gpiod_set_value_cansleep(ts->rst_gpiod, 0);
+				irq_set_irqchip_state(ts->client->irq, IRQCHIP_STATE_PENDING, false);
+				ts->powered_down = true;
 			}
 			ts->suspended = true;
+		} else if (!ts->gesture_enabled && !ts->powered_down) {
+			if (ts->irq_wake_enabled) {
+				disable_irq_wake(ts->client->irq);
+				ts->irq_wake_enabled = false;
+			}
+			device_set_wakeup_enable(&ts->client->dev, false);
+			if (!ts->irq_disabled) {
+				disable_irq_nosync(ts->client->irq);
+				ts->irq_disabled = true;
+			}
+			sitronix_set_powerdown(ts, true);
+			if (ts->pinctrl && ts->pins_sleep)
+				pinctrl_select_state(ts->pinctrl, ts->pins_sleep);
+			if (ts->rst_gpiod)
+				gpiod_set_value_cansleep(ts->rst_gpiod, 0);
+			irq_set_irqchip_state(ts->client->irq, IRQCHIP_STATE_PENDING, false);
+			ts->powered_down = true;
 		}
 		mutex_unlock(&ts->lock);
 	} else if (buf[0] == '0') {
@@ -367,11 +401,18 @@ static ssize_t ts_suspend_store(struct device *dev, struct device_attribute *att
 				disable_irq_wake(ts->client->irq);
 				ts->irq_wake_enabled = false;
 			}
-			if (sitronix_set_smart_wake_up(ts, false) < 0 ||
-			    sitronix_set_powerdown(ts, false) < 0) {
+			device_set_wakeup_enable(&ts->client->dev, false);
+			if (ts->pinctrl && ts->pins_default)
+				pinctrl_select_state(ts->pinctrl, ts->pins_default);
+			if (ts->powered_down) {
+				sitronix_hw_reset(ts);
+				ts->powered_down = false;
+			} else if (sitronix_set_smart_wake_up(ts, false) < 0 ||
+				   sitronix_set_powerdown(ts, false) < 0) {
 				sitronix_hw_reset(ts);
 			}
 			sitronix_release_all_touches(ts);
+			irq_set_irqchip_state(ts->client->irq, IRQCHIP_STATE_PENDING, false);
 			if (ts->irq_disabled) {
 				enable_irq(ts->client->irq);
 				ts->irq_disabled = false;
@@ -538,6 +579,18 @@ static int sitronix_mu5250_probe(struct i2c_client *client)
 	if (IS_ERR(ts->irq_gpiod))
 		return dev_err_probe(dev, PTR_ERR(ts->irq_gpiod), "failed to get irq-gpio\n");
 
+	ts->pinctrl = devm_pinctrl_get(dev);
+	if (!IS_ERR(ts->pinctrl)) {
+		ts->pins_default = pinctrl_lookup_state(ts->pinctrl, PINCTRL_STATE_DEFAULT);
+		if (IS_ERR(ts->pins_default))
+			ts->pins_default = NULL;
+		ts->pins_sleep = pinctrl_lookup_state(ts->pinctrl, PINCTRL_STATE_SLEEP);
+		if (IS_ERR(ts->pins_sleep))
+			ts->pins_sleep = NULL;
+	} else {
+		ts->pinctrl = NULL;
+	}
+
 	irq = client->irq;
 	if (irq <= 0 && ts->irq_gpiod)
 		irq = gpiod_to_irq(ts->irq_gpiod);
@@ -577,7 +630,7 @@ static int sitronix_mu5250_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	device_init_wakeup(dev, true);
+	device_init_wakeup(dev, false);
 	g_sitronix_ts = ts;
 
 	/* Register sitronix_ts_i2c.0 child platform device for sysfs ABI parity */
@@ -600,7 +653,6 @@ static int sitronix_mu5250_probe(struct i2c_client *client)
 	}
 
 	sitronix_setup_platform_compat_links(dev);
-	devm_device_init_wakeup(dev);
 
 	ret = devm_request_threaded_irq(dev, client->irq, NULL, sitronix_irq_thread,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
@@ -662,10 +714,12 @@ static int sitronix_mu5250_pm_suspend(struct device *dev)
 		sitronix_release_all_touches(ts);
 		if (ts->gesture_enabled) {
 			sitronix_set_smart_wake_up(ts, true);
+			device_set_wakeup_enable(&client->dev, true);
 			if (!ts->irq_wake_enabled &&
 			    enable_irq_wake(client->irq) == 0)
 				ts->irq_wake_enabled = true;
 		} else {
+			device_set_wakeup_enable(&client->dev, false);
 			if (!ts->irq_disabled) {
 				disable_irq_nosync(client->irq);
 				ts->irq_disabled = true;
@@ -675,8 +729,16 @@ static int sitronix_mu5250_pm_suspend(struct device *dev)
 		ts->suspended = true;
 		ts->kernel_pm_suspended = true;
 	} else if (ts->gesture_enabled && !ts->irq_wake_enabled) {
+		device_set_wakeup_enable(&client->dev, true);
 		if (enable_irq_wake(client->irq) == 0)
 			ts->irq_wake_enabled = true;
+	} else if (!ts->gesture_enabled) {
+		if (ts->irq_wake_enabled) {
+			disable_irq_wake(client->irq);
+			ts->irq_wake_enabled = false;
+		}
+		device_set_wakeup_enable(&client->dev, false);
+		irq_set_irqchip_state(client->irq, IRQCHIP_STATE_PENDING, false);
 	}
 	mutex_unlock(&ts->lock);
 	return 0;

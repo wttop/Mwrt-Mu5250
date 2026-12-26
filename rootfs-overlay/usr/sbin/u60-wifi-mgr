@@ -2137,6 +2137,7 @@ function get_live_status(opts) {
 	let wifi_client_by_mac = {};
 	let wifi_sta_total = 0;
 	let oldest_sta_mono = mono_now;
+	let iw_sta_dump_cache = {};
 	let merge_or_push_wifi_client = function(item) {
 		let prev = wifi_client_by_mac[item.mac];
 		if (prev) {
@@ -2208,8 +2209,19 @@ function get_live_status(opts) {
 		                    int(cif.freq_mhz) == int(li.freq_mhz || 0) &&
 		                    type(cif.clients) == 'array' &&
 		                    length(cif.clients) == num_sta);
+		let has_zero_rate = false;
+		if (same_sta_cnt) {
+			for (let cc in cif.clients) {
+				if (cc && +(cc.tx_mbps ?? 0) <= 0 && +(cc.rx_mbps ?? 0) <= 0 && int(cc.rate_mbps ?? 0) <= 0) {
+					has_zero_rate = true;
+					break;
+				}
+			}
+		}
 		let rate_age = cif ? (mono_now - int(cif.ts_mono ?? -999999)) : 999999;
-		let need_query = force_sta || !same_sta_cnt || (ui_active && (rate_age < 0 || rate_age >= STA_RATE_TTL_SEC));
+		let need_query = force_sta || !same_sta_cnt ||
+		                 (has_zero_rate && (rate_age < 0 || rate_age >= 2)) ||
+		                 (ui_active && (rate_age < 0 || rate_age >= STA_RATE_TTL_SEC));
 
 		if (!need_query) {
 			// Zero-log fast path: reuse cached station RSSI/rates when count is unchanged, refreshing DHCP IP/hostname
@@ -2242,7 +2254,6 @@ function get_live_status(opts) {
 				if (!cur_c) return;
 				cur_c.rate_mbps = int(((cur_c.tx_mbps > cur_c.rx_mbps) ? cur_c.tx_mbps : cur_c.rx_mbps) + 0.5);
 				push(if_clients, cur_c);
-				merge_or_push_wifi_client({ ...cur_c });
 				cur_c = null;
 			};
 			for (let line in split(all_sta, '\n')) {
@@ -2264,32 +2275,106 @@ function get_live_status(opts) {
 			}
 			flush_sta();
 
-			// Fallback if a custom hostapd omits `all_sta` output while `num_sta > 0`
-			if (num_sta > 0 && length(if_clients) == 0) {
-				let sta_list = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ctrl_if} list_sta`);
-				let dump_parts = [];
-				for (let smac in split(sta_list, /\s+/)) {
-					smac = trim(smac);
-					if (match(smac, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)) {
-						let sinfo = sh(`iw dev ${net_if} station get ${smac}`);
-						if (sinfo) push(dump_parts, sinfo);
+			// Enrich MLO stations (where top-level NL80211_STA_INFO omits per-link bitrates -> tx_rate_info=0)
+			// or custom hostapd builds via a single cached `iw dev <net_if> station dump` pass across all MLO links
+			let need_iw_enrich = (num_sta > 0 && length(if_clients) == 0);
+			if (!need_iw_enrich && length(if_clients) > 0) {
+				for (let ic in if_clients) {
+					if (li.mlo || (ic.tx_mbps <= 0 && ic.rx_mbps <= 0)) {
+						need_iw_enrich = true;
+						break;
 					}
 				}
-				for (let line in split(join('\n', dump_parts), '\n')) {
-					let m;
-					if ((m = match(line, /^Station\s+([0-9a-fA-F:]+)/))) {
-						flush_sta();
-						let mac = lc(m[1]);
-						let ls = leases[mac] || {};
-						cur_c = { mac, iface: net_if, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
-					} else if (cur_c) {
-						if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur_c.signal_dbm = int(m[1]);
-						else if ((m = match(line, /^\s*tx bitrate:\s+([0-9.]+)/))) cur_c.tx_mbps = +m[1];
-						else if ((m = match(line, /^\s*rx bitrate:\s+([0-9.]+)/))) cur_c.rx_mbps = +m[1];
-					}
-				}
-				flush_sta();
 			}
+			if (need_iw_enrich) {
+				if (!(net_if in iw_sta_dump_cache)) {
+					let raw_dump = sh(`iw dev ${net_if} station dump`);
+					let parsed_map = {};
+					let dc = null;
+					let cur_link = -1;
+					for (let line in split(raw_dump, '\n')) {
+						let m;
+						if ((m = match(line, /^Station\s+([0-9a-fA-F:]+)/))) {
+							let mac = lc(m[1]);
+							cur_link = -1;
+							dc = parsed_map[mac] || { signal_dbm: 0, got_sig: false, tx_mbps: 0, rx_mbps: 0, exp_mbps: 0, links: {} };
+							parsed_map[mac] = dc;
+						} else if (dc) {
+							if ((m = match(line, /^[ \t]*(MLO[ \t]+)?[Ll]ink([ \t]+ID)?[ \t]+([0-9]+)/))) {
+								cur_link = int(m[3]);
+								if (!dc.links[cur_link])
+									dc.links[cur_link] = { signal_dbm: 0, got_sig: false, tx_mbps: 0, rx_mbps: 0 };
+							} else if ((m = match(line, /^[ \t]*signal:[ \t]+(-?[0-9]+)/))) {
+								let sv = int(m[1]);
+								if (sv < 0) {
+									if (cur_link >= 0 && dc.links[cur_link]) {
+										dc.links[cur_link].signal_dbm = sv;
+										dc.links[cur_link].got_sig = true;
+									}
+									if (!dc.got_sig || sv > dc.signal_dbm) {
+										dc.signal_dbm = sv;
+										dc.got_sig = true;
+									}
+								}
+							} else if ((m = match(line, /^[ \t]*last ack signal:[ \t]*(-?[0-9]+)/))) {
+								let av = int(m[1]);
+								if (av < 0) {
+									if (cur_link >= 0 && dc.links[cur_link] && !dc.links[cur_link].got_sig) {
+										dc.links[cur_link].signal_dbm = av;
+										dc.links[cur_link].got_sig = true;
+									}
+									if (!dc.got_sig) {
+										dc.signal_dbm = av;
+										dc.got_sig = true;
+									}
+								}
+							} else if ((m = match(line, /^[ \t]*tx bitrate:[ \t]+([0-9.]+)/))) {
+								let tv = +m[1];
+								if (cur_link >= 0 && dc.links[cur_link] && tv > dc.links[cur_link].tx_mbps)
+									dc.links[cur_link].tx_mbps = tv;
+								if (tv > dc.tx_mbps) dc.tx_mbps = tv;
+							} else if ((m = match(line, /^[ \t]*rx bitrate:[ \t]+([0-9.]+)/))) {
+								let rv = +m[1];
+								if (cur_link >= 0 && dc.links[cur_link] && rv > dc.links[cur_link].rx_mbps)
+									dc.links[cur_link].rx_mbps = rv;
+								if (rv > dc.rx_mbps) dc.rx_mbps = rv;
+							} else if ((m = match(line, /^[ \t]*expected throughput:[ \t]+([0-9.]+)Mbps/))) {
+								let ev = +m[1];
+								if (ev > dc.exp_mbps) dc.exp_mbps = ev;
+							}
+						}
+					}
+					iw_sta_dump_cache[net_if] = parsed_map;
+				}
+				let pmap = iw_sta_dump_cache[net_if] || {};
+				if (length(if_clients) == 0) {
+					let sta_list = sh(`${HAPD_CLI} -p /var/run/hostapd -i ${ctrl_if} list_sta`);
+					for (let smac in split(sta_list, /\s+/)) {
+						smac = lc(trim(smac));
+						if (!match(smac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) continue;
+						let ls = leases[smac] || {};
+						push(if_clients, { mac: smac, iface: net_if, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 });
+					}
+				}
+				let lid = li.mlo ? int(li.mlo_link_id ?? -1) : -1;
+				for (let ic in if_clients) {
+					let dc = pmap[ic.mac];
+					if (!dc) continue;
+					let linfo = (lid >= 0 && dc.links) ? dc.links[lid] : null;
+					if (linfo && linfo.got_sig) ic.signal_dbm = linfo.signal_dbm;
+					else if (dc.got_sig) ic.signal_dbm = dc.signal_dbm;
+					let best_tx = (linfo && linfo.tx_mbps > 0) ? linfo.tx_mbps : dc.tx_mbps;
+					let best_rx = (linfo && linfo.rx_mbps > 0) ? linfo.rx_mbps : dc.rx_mbps;
+					if (best_tx > ic.tx_mbps) ic.tx_mbps = best_tx;
+					if (best_rx > ic.rx_mbps) ic.rx_mbps = best_rx;
+					if (ic.tx_mbps <= 0 && ic.rx_mbps <= 0 && dc.exp_mbps > 0)
+						ic.tx_mbps = dc.exp_mbps;
+					ic.rate_mbps = int(((ic.tx_mbps > ic.rx_mbps) ? ic.tx_mbps : ic.rx_mbps) + 0.5);
+				}
+			}
+
+			for (let ic in if_clients)
+				merge_or_push_wifi_client({ ...ic });
 
 			scache.ifaces[ifn] = {
 				ts_mono: mono_now,
@@ -2314,6 +2399,7 @@ function get_live_status(opts) {
 	let usb_if_proto = {};
 	let usb_if_speed = {};
 	let f1_lnk = fs.readlink('/sys/kernel/config/usb_gadget/g1/configs/c.1/f1') || '';
+	let f2_lnk = fs.readlink('/sys/kernel/config/usb_gadget/g1/configs/c.2/f1') || '';
 	let active_usb_proto = 'USB-CDC-NCM';
 	if (index(f1_lnk, 'rndis') >= 0) active_usb_proto = 'USB-RNDIS';
 	else if (index(f1_lnk, 'ecm') >= 0) active_usb_proto = 'USB-CDC-ECM';
@@ -2326,6 +2412,19 @@ function get_live_status(opts) {
 		let fn_if = trim(fs.readfile(`/sys/kernel/config/usb_gadget/g1/functions/${fn_entry[0]}/ifname`) || '');
 		if (fn_if != '' && index(fn_if, '(') < 0 && index(fn_if, ' ') < 0)
 			usb_if_proto[fn_if] = fn_entry[1];
+	}
+	if (index(f1_lnk, 'rndis') >= 0 && index(f2_lnk, 'ecm') >= 0) {
+		let gsi_stats = fs.readfile('/sys/kernel/debug/ipa_wdi3_stats') || '';
+		if (index(gsi_stats, 'usb_gsi_state: CONNECTED proto=ECM') >= 0) {
+			active_usb_proto = 'USB-GSI-ECM';
+			usb_if_proto['usb0'] = 'USB-GSI-ECM';
+		} else if (index(gsi_stats, 'usb_gsi_state: CONNECTED proto=RNDIS') >= 0) {
+			active_usb_proto = 'USB-GSI-RNDIS';
+			usb_if_proto['usb0'] = 'USB-GSI-RNDIS';
+		} else {
+			active_usb_proto = 'USB-GSI';
+			usb_if_proto['usb0'] = 'USB-GSI';
+		}
 	}
 	let resolve_usb_proto = function(ifname) {
 		if (usb_if_proto[ifname || '']) return usb_if_proto[ifname];
@@ -2894,7 +2993,10 @@ if (cmd == 'status') {
 		ctx.set('u60_wifi', sec, 'channel', '' + ch);
 	} else if (band == '5g') {
 		let cur_ht = ctx.get('u60_wifi', sec, 'htmode') || 'EHT80';
-		if (ch >= 149 && (cur_ht == 'EHT160' || cur_ht == 'HE160')) {
+		if (ch == 165 && cur_ht != 'EHT20') {
+			cur_ht = 'EHT20';
+			ctx.set('u60_wifi', sec, 'htmode', cur_ht);
+		} else if (ch >= 149 && (cur_ht == 'EHT160' || cur_ht == 'HE160')) {
 			cur_ht = 'EHT80';
 			ctx.set('u60_wifi', sec, 'htmode', cur_ht);
 		}
@@ -2912,6 +3014,52 @@ if (cmd == 'status') {
 		invalidate_wifi_status_cache(false);
 		fs.writefile('/tmp/.u60-force-slow', '1\n');
 		print(sprintf('%J\n', { ok: true, preset_only: true, band, channel: ch }));
+		exit(0);
+	}
+	let out = is_bg ? schedule_apply_bg(true) : (ensure_apply_lock(45) ? apply_wifi_checked() : { ok: false, error: 'wifi_apply_busy' });
+	fs.writefile('/tmp/.u60-force-slow', '1\n');
+	print(sprintf('%J\n', out));
+} else if (cmd == 'set-htmode') {
+	let band = lc(trim('' + (args[1] || '5g')));
+	let raw_ht = uc(trim('' + (args[2] || '')));
+	let bw_map = {
+		'20': 'EHT20', '40': 'EHT40', '80': 'EHT80', '160': 'EHT160', '320': 'EHT320',
+		'EHT20': 'EHT20', 'EHT40': 'EHT40', 'EHT80': 'EHT80', 'EHT160': 'EHT160', 'EHT320': 'EHT320'
+	};
+	let ht = bw_map[raw_ht] || '';
+	let valid = (band == '2g' && (ht == 'EHT20' || ht == 'EHT40')) ||
+	            (band == '5g' && (ht == 'EHT20' || ht == 'EHT40' || ht == 'EHT80' || ht == 'EHT160')) ||
+	            (band == '6g' && (ht == 'EHT80' || ht == 'EHT160' || ht == 'EHT320'));
+	if (!valid) {
+		print('{"ok":false,"error":"invalid band or htmode"}\n');
+		exit(1);
+	}
+	if (!is_bg && !ensure_apply_lock(45)) {
+		print('{"ok":false,"error":"wifi_apply_busy"}\n');
+		exit(1);
+	}
+	ensure_cfg_lock(10);
+	snapshot_wifi_backup();
+	let ctx = uci.cursor();
+	ctx.load('u60_wifi');
+	let sec = `radio_${band}`;
+	let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
+	ctx.set('u60_wifi', sec, 'htmode', ht);
+	if (band == '5g') {
+		let cur_ch = int(ctx.get('u60_wifi', sec, 'channel') || 36, 10);
+		if (cur_ch == 165 && ht != 'EHT20')
+			cur_ch = (ht == 'EHT160') ? 36 : 149;
+		cur_ch = normalize_5g_channel(cur_ch, ht, cc);
+		ctx.set('u60_wifi', sec, 'channel', '' + cur_ch);
+	}
+	ctx.commit('u60_wifi');
+	bump_cfg_stamp();
+	sh_rc('sync');
+	write_wifi_qr(load_cfg());
+	if (ctx.get('u60_wifi', sec, 'enabled') != '1') {
+		invalidate_wifi_status_cache(false);
+		fs.writefile('/tmp/.u60-force-slow', '1\n');
+		print(sprintf('%J\n', { ok: true, preset_only: true, band, htmode: ht }));
 		exit(0);
 	}
 	let out = is_bg ? schedule_apply_bg(true) : (ensure_apply_lock(45) ? apply_wifi_checked() : { ok: false, error: 'wifi_apply_busy' });

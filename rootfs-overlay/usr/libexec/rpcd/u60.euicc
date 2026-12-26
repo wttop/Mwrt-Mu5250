@@ -419,7 +419,7 @@ function triggerModemRefreshIfExternal() {
 	let st = parse(fs.readfile(STATE_JSON));
 	if ((st.current_sim || 'external') == 'external' &&
 	    !fs.access('/data/openwrt-custom/state/airplane-mode.enabled')) {
-		system('(sleep 2; touch /tmp/.u60-force-slow; if [ ! -f /data/openwrt-custom/state/mobile-data.disabled ]; then /etc/init.d/u60-5g restart >/dev/null 2>&1; fi; sleep 2; touch /tmp/.u60-force-slow) </dev/null >/dev/null 2>&1 &');
+		system('(sleep 2; /usr/bin/u60-ctl apn-sync >/dev/null 2>&1; touch /tmp/.u60-force-slow; if [ ! -f /data/openwrt-custom/state/mobile-data.disabled ]; then /etc/init.d/u60-5g restart >/dev/null 2>&1; fi; sleep 2; touch /tmp/.u60-force-slow) </dev/null >/dev/null 2>&1 &');
 	} else {
 		fs.writefile('/tmp/.u60-force-slow', '1');
 	}

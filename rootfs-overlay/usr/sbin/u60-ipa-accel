@@ -102,8 +102,12 @@ print_mainline_status() {
 		_off_cnt="$(nft list chain inet fw4 forward 2>/dev/null | awk '/flow add @ft/ {for(i=1;i<=NF;i++) if($i=="packets") {print $(i+1); exit}}')"
 	fi
 	case "$_off_cnt" in ''|*[!0-9]*) _off_cnt=0 ;; esac
+	_usb_gsi_tag=""
+	case "$(tr 'A-Z' 'a-z' < /sys/module/ipa/parameters/u60_usb_gsi_enable 2>/dev/null | tr -d ' \t\r\n' || :)" in
+		y|1) _usb_gsi_tag="+USB_GSI" ;;
+	esac
 	_cfg="0"
-	[ "$_act" = "true" ] && _cfg="IPAv6.0-DDRNAT+WDI3_V2+HW-FT(${_off_cnt})"
+	[ "$_act" = "true" ] && _cfg="IPAv6.0-DDRNAT+WDI3_V2${_usb_gsi_tag}+HW-FT(${_off_cnt})"
 	_krel="$(cat /proc/sys/kernel/osrelease 2>/dev/null || echo 7.3.9-u60pro)"
 
 	_wan_if="rmnet_data0"
@@ -139,7 +143,7 @@ print_mainline_status() {
 	_f4_cnt="${8:-0}"; _f6_cnt="${9:-0}"
 	if [ "${7:-0}" -gt "${_off_cnt:-0}" ] 2>/dev/null; then
 		_off_cnt="${7:-0}"
-		[ "$_act" = "true" ] && _cfg="IPAv6.0-DDRNAT+WDI3_V2+HW-FT(${_off_cnt})"
+		[ "$_act" = "true" ] && _cfg="IPAv6.0-DDRNAT+WDI3_V2${_usb_gsi_tag}+HW-FT(${_off_cnt})"
 	fi
 
 	if [ -n "$_err" ]; then

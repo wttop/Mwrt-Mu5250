@@ -1,6 +1,7 @@
 'use strict';
 'require baseclass';
 'require fs';
+'require u60.power as powerInfo';
 
 function fmtRate(bps) {
 	bps = Number(bps || 0);
@@ -62,17 +63,6 @@ return baseclass.extend({
 		if (r5.active) wifiBadges.push('5G CH' + (r5.live ? r5.live.channel : r5.channel) + ' (' + (r5.live ? r5.live.width_mhz : 80) + ' MHz)');
 		if (r6.active) wifiBadges.push('6G CH' + (r6.live ? r6.live.channel : r6.channel) + ' (' + (r6.live ? r6.live.width_mhz : 320) + ' MHz)');
 
-		var rcm = Number((p.rev_chg_mode != null ? p.rev_chg_mode : p.reverse_charge_mode) || 0);
-		var cpol = Number((p.chg_policy != null ? p.chg_policy : p.charge_policy) || 0);
-		var directShort = (cpol === 2)
-			? '旁路直供 (USB 直供)'
-			: ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
-				? '旁路直供 (80% 保护)'
-				: ((p.battery_pct != null && p.battery_pct >= 100) ? '已充满 (USB 直供)' : '旁路直供'));
-		var pModeStr = p.mode === 'otg'
-			? (rcm === 2 ? '18W 快充供电' : '反向供电 (OTG)')
-			: (p.mode === 'direct' ? directShort : (p.charging ? '正在充电' : '电池供电'));
-
 		var container = E('div', { 'style': 'display:flex;flex-direction:column;gap:12px;' });
 
 		var actionBar = E('div', {
@@ -121,7 +111,7 @@ return baseclass.extend({
 			[ 'Wi-Fi 7 无线网络', (wifiBadges.length ? wifiBadges.join(' + ') : '未启用') + ' · 国家码 ' + (wf.country_code || 'US') + ' · 接入终端 ' + ((wf.clients || []).length) + ' 台' ],
 			[ 'IPA 硬件直通加速', ((st.system && st.system.ipa_accel && st.system.ipa_accel.active) ? 'IPAv6.0 + WCN7850 WDI3 零拷贝卸载运行中' : '标准转发模式') + ' · 管理域名 mwrt.me' ],
 			[ '电源 · 功耗 · 温度', (p.battery_pct != null ? p.battery_pct + '%' : '--') +
-				' (' + pModeStr + ' · ' + (p.voltage_mv || 0) + ' mV / ' + (p.power_w || 0) + ' W' +
+				' (' + powerInfo.detail(p) +
 				(p.soh_pct != null ? ' · 健康度 ' + p.soh_pct + '%' : '') +
 				(p.cycle_count != null ? ' / 循环 ' + p.cycle_count + ' 次' : '') + ') · ' +
 				'CPU ' + (p.temp_cpu_c || '--') + ' °C / 基带 ' + (p.temp_mdm_c || '--') + ' °C / 电池 ' + (p.temp_bat_c || '--') + ' °C' ]

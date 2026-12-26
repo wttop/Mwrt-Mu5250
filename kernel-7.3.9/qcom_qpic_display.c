@@ -74,6 +74,7 @@ void qpic_display_lcd_pwr_cycle(void);
 #define QPIC_CFG2_MASK_16BPP			0xffc70fffU
 #define QPIC_CFG2_VAL_16BPP			0x00100000U
 
+#define MIPI_CMD_SLPIN				0x10
 #define MIPI_CMD_CASET				0x2a
 #define MIPI_CMD_RASET				0x2b
 #define MIPI_CMD_RAMWR				0x2c
@@ -496,17 +497,23 @@ static void qpic_power_off_Locked(struct qcom_qpic_drm *qd)
 
 	qpic_send_pkt_sw(qd, MIPI_CMD_DISPOFF, NULL, 0);
 	msleep(20);
+	qpic_send_pkt_sw(qd, MIPI_CMD_SLPIN, NULL, 0);
+	msleep(10);
 	qpic_write(qd, QPIC_REG_LCDC_IRQ_CLR, 0xff);
 
 	if (qd->pinctrl && qd->pins_sleep)
 		pinctrl_select_state(qd->pinctrl, qd->pins_sleep);
 
 	/*
-	 * Turn off LCD panel power rail, while keeping tp_pwr_gpiod (GPIO89) HIGH
-	 * so Sitronix touchscreen remains powered on i2c-1 for DT2W Smart-Wake-Up.
+	 * Match Stock <qpic_display_off> (0xffffffef0a562a3c..0xffffffef0a562a64):
+	 * Stage 2 Deep Sleep (SETCRTC(0)) cuts BOTH LCD panel power (GPIO 83) and
+	 * Touch 3.3V LDO rail (GPIO 89) after u60-screen-ui suspends Sitronix TS.
+	 * Stage 1 (<10 min) blanks GRAM without SETCRTC(0), keeping DT2W instant.
 	 */
 	if (qd->panel_pwr_gpiod)
 		gpiod_set_value_cansleep(qd->panel_pwr_gpiod, 0);
+	if (qd->tp_pwr_gpiod)
+		gpiod_set_value_cansleep(qd->tp_pwr_gpiod, 0);
 
 	if (qd->vdd_enabled && qd->vdd_reg) {
 		regulator_disable(qd->vdd_reg);

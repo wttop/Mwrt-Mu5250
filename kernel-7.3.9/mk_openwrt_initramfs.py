@@ -40,7 +40,7 @@ import struct
 import tarfile
 
 KDIR = pathlib.Path(__file__).resolve().parent
-ROOT = KDIR.parent
+ROOT = KDIR.parent if (KDIR.parent / "bin").is_dir() else KDIR.parent.parent
 _default_base_tar = ROOT / "build" / "mwrt-base-rootfs.tar.gz"
 if not _default_base_tar.is_file():
     _default_base_tar = ROOT / "build" / "openwrt-25.12.7-stage5-raw-rootfs.tar.gz"
@@ -321,6 +321,10 @@ chmod 0755 /newroot/bin/u60-reboot-bootloader
 cp -pf /ml-overlay/sbin/u60-mainline-init /newroot/sbin/u60-mainline-init
 chmod 0755 /newroot/sbin/u60-mainline-init
 cp -pf /ml-overlay/etc/u60-mainline-mode /newroot/etc/u60-mainline-mode
+if [ -d /ml-overlay/owrt-override ]; then
+    mkdir -p /newroot/etc/u60-owrt-override
+    cp -af /ml-overlay/owrt-override/. /newroot/etc/u60-owrt-override/ 2>/dev/null || true
+fi
 
 # Mask downstream qcacld-3.0 hostapd/wpa_supplicant & 5.15-only ko loaders in RAM overlay
 # (keep hostapd_cli & wpa_cli intact as UNIX control-socket clients for u60-wifi-mgr!)
@@ -514,7 +518,7 @@ if [ -r /ztebat/charging_cycle_record ] && [ -w /sys/class/power/zte_power/batte
     case "$_zcyc" in ''|0) ;; *) echo $(( _zcyc / 100 )) > /sys/class/power/zte_power/battery_zte/charging_cycles_record 2>/dev/null || true ;; esac
 fi
 
-if [ "$BOOT_MODE" = "test" ]; then
+if [ "$BOOT_MODE" = "test" ] || [ "$BOOT_MODE" = "usb-gsi-test" ]; then
     mkdir -p /tmp/persist_ro /tmp/persist_shadow
     if mount -t ext4 -o ro /dev/block/bootdevice/by-name/persist /tmp/persist_ro 2>/dev/null; then
         cp -a /tmp/persist_ro/. /tmp/persist_shadow/ 2>/dev/null || true
@@ -525,7 +529,7 @@ else
     mount -t ext4 -o rw,relatime /dev/block/bootdevice/by-name/persist /persist 2>/dev/null || true
 fi
 mkdir -p /data/persist /data/tombstones/modem /data/tombstones/lpass "$STATE_DIR"
-if [ "$BOOT_MODE" = "test" ]; then
+if [ "$BOOT_MODE" = "test" ] || [ "$BOOT_MODE" = "usb-gsi-test" ]; then
     mkdir -p /tmp/tombstones_shadow/modem /tmp/tombstones_shadow/lpass
     chown -R 1000:1000 /tmp/tombstones_shadow 2>/dev/null || true
     mount --bind /tmp/tombstones_shadow /data/tombstones 2>/dev/null || true
@@ -556,7 +560,7 @@ start_mpss_subsys() {
     [ "${_mpss_started:-0}" = "1" ] && return 0
     [ "${_is_offmode_charger:-0}" = "1" ] || echo "1|初始化基带" > /tmp/.u60-boot-stage 2>/dev/null || true
     echo enabled > /sys/class/remoteproc/remoteproc0/recovery 2>/dev/null || true
-    if [ "$BOOT_MODE" = "test" ]; then
+    if [ "$BOOT_MODE" = "test" ] || [ "$BOOT_MODE" = "usb-gsi-test" ]; then
         /usr/sbin/rmtfs -P -r -s </dev/null >/tmp/rmtfs.log 2>&1 &
     else
         /usr/sbin/rmtfs -P -s </dev/null >/tmp/rmtfs.log 2>&1 &
@@ -624,7 +628,7 @@ if [ "$_is_offmode_charger" = "1" ]; then
         [ -w "$_gov" ] && echo schedutil > "$_gov" 2>/dev/null || true
     done
     run_host_qmicli -d qrtr://3 --dms-set-operating-mode=online
-    klog "Power-key hold detected from off-mode charger -> seamlessly resuming Mwrt 25.12.7 boot!"
+    klog "Power-key hold detected from off-mode charger -> seamlessly resuming Mwrt 25.12.6 boot!"
 fi
 
 # Ensure 60 FPS Mwrt u60-bootsplash is running on /dev/dri/card0 if not already started
@@ -665,34 +669,83 @@ USB_SERIAL='${_usb_ser}'
 EOF
 
 G=/sys/kernel/config/usb_gadget/g1
-mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ncm.0" "$G/functions/ffs.diag"
-echo 0x19d2 > "$G/idVendor"
-echo 0x1408 > "$G/idProduct"
-echo 0x0519 > "$G/bcdDevice"
-echo 0x0210 > "$G/bcdUSB"
-echo 0x00   > "$G/bDeviceClass" 2>/dev/null || true
-echo 0x00   > "$G/bDeviceSubClass" 2>/dev/null || true
-echo 0x00   > "$G/bDeviceProtocol" 2>/dev/null || true
-echo super-speed-plus > "$G/max_speed" 2>/dev/null || true
-echo "$_usb_ser"            > "$G/strings/0x409/serialnumber"
-echo "Mobile Broadband"     > "$G/strings/0x409/manufacturer"
-echo "Mobile Broadband" > "$G/strings/0x409/product"
-echo 1         > "$G/os_desc/use" 2>/dev/null || true
-echo 0xbc      > "$G/os_desc/b_vendor_code" 2>/dev/null || true
-echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
-echo "${_usb_hpfx}:fe"   > "$G/functions/ncm.0/host_addr" 2>/dev/null || true
-echo "${_usb_pfx}:fc"    > "$G/functions/ncm.0/dev_addr" 2>/dev/null || true
-echo 32        > "$G/functions/ncm.0/qmult" 2>/dev/null || true
-echo "WINNCM"  > "$G/functions/ncm.0/os_desc/interface.ncm/compatible_id" 2>/dev/null || true
-echo ""        > "$G/functions/ncm.0/os_desc/interface.ncm/sub_compatible_id" 2>/dev/null || true
-echo "CDC_NCM" > "$G/configs/c.1/strings/0x409/configuration"
-echo 0x80      > "$G/configs/c.1/bmAttributes" 2>/dev/null || true
-echo 500       > "$G/configs/c.1/MaxPower" 2>/dev/null || true
-ln -sfn "$G/functions/ncm.0" "$G/configs/c.1/f1"
-ln -sfn "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
+_early_usb_gsi=0
+if [ ! -f "$STATE_DIR/usb_force_ncm" ] && [ ! -f "$STATE_DIR/usb_force_ecm" ] && [ ! -f "$STATE_DIR/usb_force_rndis" ]; then
+    case "$(tr 'A-Z' 'a-z' < /sys/module/ipa/parameters/u60_usb_gsi_enable 2>/dev/null | tr -d ' \t\r\n' || true)" in
+        y|1) _early_usb_gsi=1 ;;
+    esac
+fi
+
+if [ "$_early_usb_gsi" = "1" ]; then
+    mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/configs/c.2/strings/0x409" \
+             "$G/functions/ecm.ecm" "$G/functions/rndis.rndis" "$G/functions/ffs.diag"
+    echo 0x19d2 > "$G/idVendor"
+    echo 0x1442 > "$G/idProduct"
+    echo 0x0520 > "$G/bcdDevice"
+    echo 0x0210 > "$G/bcdUSB"
+    echo 0xef   > "$G/bDeviceClass" 2>/dev/null || true
+    echo 0x02   > "$G/bDeviceSubClass" 2>/dev/null || true
+    echo 0x01   > "$G/bDeviceProtocol" 2>/dev/null || true
+    echo super-speed-plus > "$G/max_speed" 2>/dev/null || true
+    echo "$_usb_ser"            > "$G/strings/0x409/serialnumber"
+    echo "ZTE,Incorporated"     > "$G/strings/0x409/manufacturer"
+    echo "ZTE Mobile Broadband" > "$G/strings/0x409/product"
+    echo "${_usb_pfx}:fe"       > "$G/functions/ecm.ecm/dev_addr" 2>/dev/null || true
+    echo "${_usb_hpfx}:fe"      > "$G/functions/ecm.ecm/host_addr" 2>/dev/null || true
+    echo 20     > "$G/functions/ecm.ecm/qmult" 2>/dev/null || true
+    echo ef     > "$G/functions/rndis.rndis/class" 2>/dev/null || true
+    echo 04     > "$G/functions/rndis.rndis/subclass" 2>/dev/null || true
+    echo 01     > "$G/functions/rndis.rndis/protocol" 2>/dev/null || true
+    echo 20     > "$G/functions/rndis.rndis/qmult" 2>/dev/null || true
+    echo "RNDIS"   > "$G/functions/rndis.rndis/os_desc/interface.rndis/compatible_id" 2>/dev/null || true
+    echo "5162001" > "$G/functions/rndis.rndis/os_desc/interface.rndis/sub_compatible_id" 2>/dev/null || true
+    echo 1         > "$G/functions/rndis.rndis/borrow_ecm_net" 2>/dev/null || true
+    echo 1         > "$G/os_desc/use" 2>/dev/null || true
+    echo 0xcd      > "$G/os_desc/b_vendor_code" 2>/dev/null || true
+    echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
+    echo "RNDIS_GSI" > "$G/configs/c.1/strings/0x409/configuration"
+    echo 0x80      > "$G/configs/c.1/bmAttributes" 2>/dev/null || true
+    echo 500       > "$G/configs/c.1/MaxPower" 2>/dev/null || true
+    echo "ECM_GSI" > "$G/configs/c.2/strings/0x409/configuration"
+    echo 0x80      > "$G/configs/c.2/bmAttributes" 2>/dev/null || true
+    echo 500       > "$G/configs/c.2/MaxPower" 2>/dev/null || true
+    ln -sfn "$G/functions/rndis.rndis" "$G/configs/c.1/f1"
+    ln -sfn "$G/functions/ecm.ecm" "$G/configs/c.2/f1"
+    ln -sfn "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
+else
+    mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ncm.0" "$G/functions/ffs.diag"
+    echo 0x19d2 > "$G/idVendor"
+    echo 0x1408 > "$G/idProduct"
+    echo 0x0519 > "$G/bcdDevice"
+    echo 0x0210 > "$G/bcdUSB"
+    echo 0x00   > "$G/bDeviceClass" 2>/dev/null || true
+    echo 0x00   > "$G/bDeviceSubClass" 2>/dev/null || true
+    echo 0x00   > "$G/bDeviceProtocol" 2>/dev/null || true
+    echo super-speed-plus > "$G/max_speed" 2>/dev/null || true
+    echo "$_usb_ser"            > "$G/strings/0x409/serialnumber"
+    echo "Mobile Broadband"     > "$G/strings/0x409/manufacturer"
+    echo "Mobile Broadband" > "$G/strings/0x409/product"
+    echo 1         > "$G/os_desc/use" 2>/dev/null || true
+    echo 0xbc      > "$G/os_desc/b_vendor_code" 2>/dev/null || true
+    echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
+    echo "${_usb_hpfx}:fe"   > "$G/functions/ncm.0/host_addr" 2>/dev/null || true
+    echo "${_usb_pfx}:fc"    > "$G/functions/ncm.0/dev_addr" 2>/dev/null || true
+    echo 32        > "$G/functions/ncm.0/qmult" 2>/dev/null || true
+    echo "WINNCM"  > "$G/functions/ncm.0/os_desc/interface.ncm/compatible_id" 2>/dev/null || true
+    echo ""        > "$G/functions/ncm.0/os_desc/interface.ncm/sub_compatible_id" 2>/dev/null || true
+    echo "CDC_NCM" > "$G/configs/c.1/strings/0x409/configuration"
+    echo 0x80      > "$G/configs/c.1/bmAttributes" 2>/dev/null || true
+    echo 500       > "$G/configs/c.1/MaxPower" 2>/dev/null || true
+    ln -sfn "$G/functions/ncm.0" "$G/configs/c.1/f1"
+    ln -sfn "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
+fi
 mount -t functionfs diag /dev/ffs-diag 2>/dev/null || true
 
-if [ -x "$ROOTFS/usr/libexec/u60-usb-switch.sh" ] && [ -f /sbin/usb/compositions/usb_switch ]; then
+if [ -x /etc/u60-owrt-override/usr/libexec/u60-usb-switch.sh ] && [ -f /sbin/usb/compositions/usb_switch ]; then
+    mount --bind /etc/u60-owrt-override/usr/libexec/u60-usb-switch.sh /sbin/usb/compositions/usb_switch 2>/dev/null || true
+elif [ -x "$ML_OV/usr/libexec/u60-usb-switch.sh" ] && [ -f /sbin/usb/compositions/usb_switch ]; then
+    mount --bind "$ML_OV/usr/libexec/u60-usb-switch.sh" /sbin/usb/compositions/usb_switch 2>/dev/null || true
+elif [ -x "$ROOTFS/usr/libexec/u60-usb-switch.sh" ] && [ -f /sbin/usb/compositions/usb_switch ]; then
     mount --bind "$ROOTFS/usr/libexec/u60-usb-switch.sh" /sbin/usb/compositions/usb_switch 2>/dev/null || true
 fi
 
@@ -750,7 +803,7 @@ if [ "$BOOT_MODE" = "prod" ] && [ -d "$CUSTOM_BASE" ]; then
         _mig="/tmp/.u60-ov-mig"
         rm -rf "$_mig"
         mkdir -p "$_mig"
-        for _kp in etc/config etc/tailscale etc/dropbear etc/crontabs etc/shadow etc/sysupgrade.conf; do
+        for _kp in etc/config etc/honk etc/tailscale etc/dropbear etc/crontabs etc/shadow etc/sysupgrade.conf; do
             if [ -e "$OV_UPPER/$_kp" ]; then
                 mkdir -p "$_mig/$(dirname "$_kp")"
                 cp -af "$OV_UPPER/$_kp" "$_mig/$_kp" 2>/dev/null || true
@@ -798,7 +851,12 @@ fi
 
 mkdir -p "$OWRT_RUN_ROOT/proc" "$OWRT_RUN_ROOT/sys" "$OWRT_RUN_ROOT/dev" "$OWRT_RUN_ROOT/tmp" \
     "$OWRT_RUN_ROOT/data/openwrt-custom" "$OWRT_RUN_ROOT/etc/dropbear" \
-    "$OWRT_RUN_ROOT/usr/bin" "$OWRT_RUN_ROOT/usr/sbin"
+    "$OWRT_RUN_ROOT/usr/bin" "$OWRT_RUN_ROOT/usr/sbin" "$OWRT_RUN_ROOT/usr/libexec"
+
+if [ -d /etc/u60-owrt-override ]; then
+    cp -af /etc/u60-owrt-override/. "$OWRT_RUN_ROOT/" 2>/dev/null || true
+    klog "Applied RAM userspace overrides from /etc/u60-owrt-override into $OWRT_RUN_ROOT"
+fi
 
 # Ensure A/B slot-aware u60-bootctl is available at /usr/bin/u60-bootctl & /usr/sbin/u60-bootctl
 for _bctl_src in "$CUSTOM_BASE/bin/u60-bootctl" /usr/bin/u60-bootctl; do
@@ -819,7 +877,7 @@ if [ -f "$STATE_DIR/dropbear_ed25519_host_key" ]; then
         chmod 600 "$OWRT_RUN_ROOT/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null || true
     fi
 fi
-if [ "$BOOT_MODE" = "test" ] && [ -f /etc/u60-mainline-authorized-key ]; then
+if { [ "$BOOT_MODE" = "test" ] || [ "$BOOT_MODE" = "usb-gsi-test" ]; } && [ -f /etc/u60-mainline-authorized-key ]; then
     if ! grep -qF "$(cat /etc/u60-mainline-authorized-key)" "$OWRT_RUN_ROOT/etc/dropbear/authorized_keys" 2>/dev/null; then
         cat /etc/u60-mainline-authorized-key >> "$OWRT_RUN_ROOT/etc/dropbear/authorized_keys"
         chmod 600 "$OWRT_RUN_ROOT/etc/dropbear/authorized_keys"
@@ -871,7 +929,7 @@ for _ub in "$CUSTOM_BASE/bin/unshare" "$OWRT_RUN_ROOT/usr/bin/unshare" "$ROOTFS/
 done
 
 echo "3|启动核心网络服务" > /tmp/.u60-boot-stage
-klog "Launching Mwrt 25.12.7 procd from $OWRT_RUN_ROOT via $UNSHARE_BIN"
+klog "Launching Mwrt 25.12.6 procd from $OWRT_RUN_ROOT via $UNSHARE_BIN"
 "$UNSHARE_BIN" --mount --propagation private -- /bin/sh -c '
     set -eu
     umask 022
@@ -1002,8 +1060,8 @@ if [ ! -f "$STATE_DIR/ipa-accel.disabled" ] && [ -x /usr/bin/nsenter ] && [ -f /
         _ppid="$(cat /tmp/.u60-custom-procd.pid 2>/dev/null || true)"
         for _w in 1 2 3 4 5 6; do
             sleep 2
-            if [ -d /sys/class/net/rmnet_data0 ] && { [ -d /sys/class/net/br-lan/lower_wlan2 ] || [ -d /sys/class/net/br-lan/lower_wlan0 ]; }; then
-                [ -n "$_ppid" ] && nsenter -t "$_ppid" -m -- chroot "$OWRT_RUN_ROOT" /sbin/fw4 reload >/dev/null 2>&1 || true
+            if [ -d /sys/class/net/rmnet_data0 ] && { [ -d /sys/class/net/br-lan/lower_wlan2 ] || [ -d /sys/class/net/br-lan/lower_wlan0 ] || [ -d /sys/class/net/br-lan/lower_usb0 ]; }; then
+                [ -n "$_ppid" ] && nsenter -t "$_ppid" -m -- chroot "$OWRT_RUN_ROOT" /bin/sh -c '/sbin/fw4 reload >/dev/null 2>&1 || true; /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || true' || true
                 break
             fi
         done
@@ -1061,7 +1119,7 @@ while true; do
                 ;;
         esac
     fi
-    if [ "$BOOT_MODE" = "prod" ] && [ -w /sys/kernel/u60_failsafe/confirm ]; then
+    if { [ "$BOOT_MODE" = "prod" ] || [ "$BOOT_MODE" = "usb-gsi-test" ]; } && [ -w /sys/kernel/u60_failsafe/confirm ]; then
         if [ -d /sys/class/net/br-lan ] && \
            { [ -n "$(ls -A /sys/class/udc 2>/dev/null || true)" ] || [ -d /sys/bus/usb/devices/usb1 ]; } && \
            grep -q ":0016 " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
@@ -1075,7 +1133,7 @@ done
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("test", "prod"), default="test")
+    ap.add_argument("--mode", choices=("test", "prod", "usb-gsi-test"), default="test")
     ap.add_argument("--out", default=str(OUT_DIR / "initramfs-openwrt.cpio"))
     args = ap.parse_args()
 
@@ -1114,6 +1172,8 @@ def main():
     if splash_p.exists():
         include_files["ml-overlay/usr/sbin/u60-bootsplash"] = (splash_p.read_bytes(), 0o755)
     bctl_p = ROOT / "boot-dual-slot" / "u60-bootctl"
+    if not bctl_p.exists():
+        bctl_p = ROOT / "boot-takeover" / "u60-bootctl"
     if bctl_p.exists():
         include_files["ml-overlay/usr/bin/u60-bootctl"] = (bctl_p.read_bytes(), 0o755)
     fw_hw_dir = OUT_DIR / "fw" / "ath12k" / "WCN7850" / "hw2.0"
@@ -1130,6 +1190,23 @@ def main():
             include_files[f"ml-overlay/lib/firmware/{reg_name}"] = (
                 reg_p.read_bytes(),
                 0o644,
+            )
+
+    if args.mode == "usb-gsi-test":
+        ov_root = ROOT / "rootfs-overlay"
+        for rel_ov, ov_mode in (
+            ("sbin/poweroff", 0o755),
+            ("usr/libexec/u60-usb-switch.sh", 0o755),
+            ("usr/sbin/u60-modemd", 0o755),
+            ("usr/sbin/u60-wifi-mgr", 0o755),
+            ("usr/sbin/u60-ipa-accel", 0o755),
+            ("usr/sbin/u60-screen-ui", 0o755),
+        ):
+            src_ov = ov_root / rel_ov
+            assert src_ov.is_file(), f"Missing usb-gsi-test override file: {src_ov}"
+            include_files[f"ml-overlay/owrt-override/{rel_ov}"] = (
+                src_ov.read_bytes(),
+                ov_mode,
             )
 
     include_links = {

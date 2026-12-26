@@ -10,10 +10,31 @@
 #include <linux/in6.h>
 #include <linux/io.h>
 #include <linux/netdevice.h>
+#include <linux/skbuff.h>
 
 struct device;
+struct dwc3;
 struct ipa;
+struct ipa_endpoint;
 struct seq_file;
+struct usb_ep;
+struct usb_gadget;
+
+enum ipa_u60_usb_gsi_proto {
+	IPA_U60_USB_GSI_NONE	= 0,
+	IPA_U60_USB_GSI_ECM	= 1,
+	IPA_U60_USB_GSI_RNDIS	= 2,
+};
+
+struct dwc3_u60_gsi_ep_info {
+	struct device *sysdev;
+	u8 in_epnum;
+	u8 out_epnum;
+	u8 in_rsc_idx;
+	u8 out_rsc_idx;
+	u16 max_pkt_size;
+	u32 speed;
+};
 
 struct ipa_u60_wdi3_wlan_params {
 	struct device *wlan_dev;	/* WCN7850 PCIe struct device (SID 0x801) */
@@ -92,6 +113,10 @@ struct ipa_u60_dl_qmi_rule {
 	};
 };
 
+#if IS_ENABLED(CONFIG_USB_CONFIGFS_ECM) || IS_ENABLED(CONFIG_USB_ETH)
+struct net_device *u60_ecm_get_shared_netdev(void);
+#endif
+
 #if IS_ENABLED(CONFIG_QCOM_IPA)
 int ipa_u60_wdi3_smmu_map(struct device *wlan_dev, dma_addr_t iova, size_t size);
 void ipa_u60_wdi3_smmu_unmap(struct device *wlan_dev, dma_addr_t iova, size_t size);
@@ -136,6 +161,64 @@ int ipa_u60_qmi_notify_wan_ul_fltr_installed(struct ipa *ipa,
 					     u32 num_rule_ids);
 int ipa_u60_wdi3_net_setup_tc(struct net_device *dev, enum tc_setup_type type,
 			      void *type_data);
+
+/* Native SDX75 DWC3 XDCI + IPAv6.0 USB GSI Hardware Offload (ECM & RNDIS) */
+bool ipa_u60_usb_gsi_enabled(void);
+bool ipa_u60_usb_gsi_ep0_owned(void);
+bool ipa_u60_usb_gsi_active_on_dev(const struct net_device *dev);
+bool ipa_u60_usb_gsi_rndis_active(const struct net_device *dev);
+int ipa_u60_usb_gsi_connect_atomic(struct usb_gadget *gadget,
+				   struct usb_ep *in_ep,
+				   struct usb_ep *out_ep,
+				   struct net_device *net,
+				   enum ipa_u60_usb_gsi_proto proto,
+				   u16 cdc_filter);
+void ipa_u60_usb_gsi_disconnect_atomic(struct usb_gadget *gadget);
+void ipa_u60_usb_gsi_notify_bus_reset_atomic(struct dwc3 *dwc);
+void ipa_u60_usb_gsi_quiesce_sync(void);
+void ipa_u60_usb_gsi_set_cdc_filter(struct net_device *net, u16 cdc_filter);
+netdev_tx_t ipa_u60_usb_gsi_start_xmit(struct sk_buff *skb,
+				       struct net_device *net);
+bool ipa_u60_usb_gsi_rx_exception(struct ipa_endpoint *endpoint,
+				  const void *data2, u32 length);
+void ipa_u60_usb_gsi_notify_lan_tx_completed(void);
+
+/* DWC3 <-> QSCRATCH XDCI GSI glue helpers (implemented in dwc3/gadget.c & dwc3-qcom.c) */
+void dwc3_u60_gsi_mark_ep(struct usb_ep *ep, bool enable, u8 intr_num);
+struct device *dwc3_u60_gsi_get_sysdev(struct usb_gadget *gadget);
+int dwc3_u60_gsi_start_transfers(struct usb_gadget *gadget,
+				 struct usb_ep *in_ep,
+				 struct usb_ep *out_ep,
+				 dma_addr_t in_trb_iova,
+				 dma_addr_t out_trb_iova,
+				 void *gevnt1_cpu, dma_addr_t gevnt1_iova,
+				 void *gevnt2_cpu, dma_addr_t gevnt2_iova,
+				 bool (*check_valid)(void *ctx),
+				 void *check_ctx,
+				 struct dwc3_u60_gsi_ep_info *out_info);
+int dwc3_u60_gsi_enable_and_kick(struct usb_gadget *gadget,
+				 struct usb_ep *in_ep,
+				 struct usb_ep *out_ep,
+				 dma_addr_t in_trb_iova,
+				 dma_addr_t out_trb_iova,
+				 dma_addr_t in_db_iova,
+				 dma_addr_t out_db_iova,
+				 bool (*check_valid)(void *ctx),
+				 void *check_ctx);
+void dwc3_u60_gsi_stop_transfers_atomic(struct usb_gadget *gadget,
+					struct usb_ep *in_ep,
+					struct usb_ep *out_ep,
+					bool skip_endxfer);
+void dwc3_qcom_u60_gsi_block_doorbell_atomic(struct dwc3 *dwc);
+void dwc3_qcom_u60_gsi_set_dummy_dbl_atomic(struct dwc3 *dwc,
+					    dma_addr_t dummy_in_iova,
+					    dma_addr_t dummy_out_iova);
+void dwc3_qcom_u60_gsi_program_qscratch(struct dwc3 *dwc,
+					dma_addr_t in_trb_iova,
+					dma_addr_t out_trb_iova,
+					dma_addr_t in_db_iova,
+					dma_addr_t out_db_iova);
+void dwc3_qcom_u60_gsi_clear_qscratch_atomic(struct dwc3 *dwc);
 #else
 static inline int ipa_u60_wdi3_smmu_map(struct device *wlan_dev,
 					dma_addr_t iova, size_t size)
@@ -210,6 +293,44 @@ static inline int ipa_u60_wdi3_net_setup_tc(struct net_device *dev,
 {
 	return -EOPNOTSUPP;
 }
+static inline bool ipa_u60_usb_gsi_enabled(void) { return false; }
+static inline bool ipa_u60_usb_gsi_ep0_owned(void) { return false; }
+static inline bool ipa_u60_usb_gsi_active_on_dev(const struct net_device *dev)
+{
+	return false;
+}
+static inline bool ipa_u60_usb_gsi_rndis_active(const struct net_device *dev)
+{
+	return false;
+}
+static inline int ipa_u60_usb_gsi_connect_atomic(struct usb_gadget *gadget,
+						 struct usb_ep *in_ep,
+						 struct usb_ep *out_ep,
+						 struct net_device *net,
+						 enum ipa_u60_usb_gsi_proto proto,
+						 u16 cdc_filter)
+{
+	return -EOPNOTSUPP;
+}
+static inline void ipa_u60_usb_gsi_disconnect_atomic(struct usb_gadget *gadget) {}
+static inline void ipa_u60_usb_gsi_notify_bus_reset_atomic(struct dwc3 *dwc) {}
+static inline void ipa_u60_usb_gsi_quiesce_sync(void) {}
+static inline void ipa_u60_usb_gsi_set_cdc_filter(struct net_device *net,
+						  u16 cdc_filter) {}
+static inline netdev_tx_t ipa_u60_usb_gsi_start_xmit(struct sk_buff *skb,
+						     struct net_device *net)
+{
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+static inline bool ipa_u60_usb_gsi_rx_exception(struct ipa_endpoint *endpoint,
+						const void *data2, u32 length)
+{
+	return false;
+}
+static inline void ipa_u60_usb_gsi_notify_lan_tx_completed(void) {}
+static inline void dwc3_u60_gsi_mark_ep(struct usb_ep *ep, bool enable,
+					u8 intr_num) {}
 #endif
 
 #endif /* _LINUX_IPA_WDI3_U60_H_ */

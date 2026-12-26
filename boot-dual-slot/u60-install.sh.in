@@ -467,6 +467,19 @@ done
 [ -s "$STAGE_DIR/boot/mwrt-7.3.9-boot.img" ] || die "解压后的归档缺少 B 槽主线内核镜像 mwrt-7.3.9-boot.img！"
 [ -x "$STAGE_DIR/bin/u60-slot-a-fastboot-patch" ] || die "缺少分区签名校验与防砖注入工具 u60-slot-a-fastboot-patch！"
 
+# Verify all hooks before replacing any installed tool or updating either slot.
+for _hook in bin/u60-bootctl boot/decide-boot.sh boot/rc.common.wrapper; do
+	_src="$STAGE_DIR/$_hook"
+	[ -f "$_src" ] && [ ! -L "$_src" ] && [ -x "$_src" ] ||
+		die "$_hook 缺少可执行的普通文件"
+	[ "$(head -n 1 "$_src")" = '#!/bin/sh' ] ||
+		die "$_hook 首行必须为 #!/bin/sh，请检查 CRLF 或 BOM"
+	if LC_ALL=C grep -q "$(printf '\r')" "$_src"; then
+		die "$_hook 含 CR 字符，请使用 LF 换行重新打包"
+	fi
+	sh -n "$_src" || die "$_hook 语法检查失败"
+done
+
 for _bf in u60-bootctl unshare u60-bootsplash libu60_stock_hook.so u60-slot-a-fastboot-patch; do
 	if [ -f "$STAGE_DIR/bin/$_bf" ]; then
 		cp -pf "$STAGE_DIR/bin/$_bf" "$CUSTOM_BASE/bin/$_bf"

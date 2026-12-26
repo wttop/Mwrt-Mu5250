@@ -14,7 +14,7 @@
   <link rel="manifest" href="/u60/manifest.webmanifest?v=20261219-mwrt1">
   <link rel="icon" type="image/svg+xml" href="/u60/icon.svg?v=20261219-mwrt1">
   <link rel="apple-touch-icon" href="/u60/icon.svg?v=20261219-mwrt1">
-  <link rel="stylesheet" href="/u60/app.css?v=20261225-mwrt-p3f">
+  <link rel="stylesheet" href="/u60/app.css?v=20261225-mwrt-p3h">
   <script>
     (function () {
       var root = document.documentElement;
@@ -141,6 +141,17 @@
       </div>
     </header>
 
+    <div id="conn-banner" class="conn-banner hidden" role="alert" aria-live="polite">
+      <div class="conn-banner-left">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <div class="conn-text">
+          <div class="conn-title" id="conn-title">与设备连接已断开</div>
+          <div class="conn-sub" id="conn-sub">数据已停止刷新，请检查 Wi‑Fi 或 USB 连接…</div>
+        </div>
+      </div>
+      <button type="button" class="conn-retry-btn" id="conn-retry-btn">立即重连</button>
+    </div>
+
     <main id="main-view" class="main-scroll"></main>
 
     <nav class="tabbar" id="tabbar">
@@ -212,7 +223,7 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/u60/sig-flow.js?v=20261225-mwrt-p3f"></script>
-  <script src="/u60/app.js?v=20261225-mwrt-p3f"></script>
+  <script src="/u60/sig-flow.js?v=20261226-mwrt-p4"></script>
+  <script src="/u60/app.js?v=20261226-mwrt-p4"></script>
 </body>
 </html>

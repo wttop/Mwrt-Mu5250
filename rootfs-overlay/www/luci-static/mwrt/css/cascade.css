@@ -2554,3 +2554,134 @@ body.modal-overlay-active #modal_overlay {
 		overflow-x: auto;
 	}
 }
+
+/* ==========================================================================
+   Disconnect / Auto-Reconnect Status Pill & Sticky Workspace Banner
+   ========================================================================== */
+@keyframes mwrtConnPulse {
+	0%, 100% { opacity: 1; }
+	50% { opacity: 0.38; }
+}
+
+.mwrt-conn-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	height: 32px;
+	padding: 0 12px;
+	border-radius: 999px;
+	border: 1px solid rgba(220, 38, 38, 0.28);
+	background: var(--mw-red-tint);
+	color: var(--mw-red);
+	font: inherit;
+	font-size: 12px;
+	font-weight: 700;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: transform 0.1s ease, background 0.15s ease;
+}
+.mwrt-conn-pill:hover {
+	background: rgba(220, 38, 38, 0.18);
+}
+.mwrt-conn-pill:active {
+	transform: scale(0.97);
+}
+.mwrt-conn-pill.is-hidden,
+.mwrt-conn-banner.is-hidden {
+	display: none !important;
+}
+
+.mwrt-conn-dot {
+	width: 8.5px;
+	height: 8.5px;
+	border-radius: 50%;
+	background: var(--mw-red);
+	box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.18);
+	flex: none;
+	animation: mwrtConnPulse 1.35s ease-in-out infinite;
+}
+
+.mwrt-conn-banner {
+	position: sticky;
+	top: 12px;
+	z-index: 185;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 14px;
+	padding: 11px 16px 11px 18px;
+	border-radius: 18px;
+	border: 1px solid rgba(220, 38, 38, 0.28);
+	background: linear-gradient(180deg, rgba(254, 242, 242, 0.90) 0%, rgba(254, 226, 226, 0.84) 100%);
+	box-shadow: var(--mw-glass-shadow);
+	-webkit-backdrop-filter: blur(22px) saturate(180%);
+	backdrop-filter: blur(22px) saturate(180%);
+}
+:root[data-mwrt-theme="night"] .mwrt-conn-banner,
+:root[data-darkmode="true"] .mwrt-conn-banner {
+	border-color: rgba(248, 113, 113, 0.30);
+	background: linear-gradient(180deg, rgba(48, 20, 26, 0.88) 0%, rgba(36, 16, 22, 0.84) 100%);
+	--mw-red: #f87171;
+}
+
+.mwrt-conn-left {
+	display: flex;
+	align-items: center;
+	gap: 11px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+.mwrt-conn-text {
+	min-width: 0;
+}
+.mwrt-conn-title {
+	font-size: 13.5px;
+	font-weight: 700;
+	color: var(--mw-red);
+	line-height: 1.3;
+}
+.mwrt-conn-sub {
+	font-size: 12px;
+	color: var(--mw-text-2);
+	line-height: 1.35;
+	margin-top: 1px;
+	font-variant-numeric: tabular-nums;
+}
+
+.mwrt-conn-retry {
+	flex: none;
+	height: 32px;
+	padding: 0 14px;
+	border-radius: 999px;
+	border: 1px solid rgba(220, 38, 38, 0.32);
+	background: var(--mw-glass-strong);
+	color: var(--mw-red);
+	font: inherit;
+	font-size: 12.5px;
+	font-weight: 600;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: transform 0.1s ease, opacity 0.15s ease;
+}
+.mwrt-conn-retry:active {
+	transform: scale(0.97);
+}
+.mwrt-conn-retry:disabled {
+	opacity: 0.6;
+	cursor: default;
+}
+
+body.mwrt-is-offline #maincontent {
+	opacity: 0.74;
+	transition: opacity 0.2s ease;
+}
+
+@media (max-width: 640px) {
+	.mwrt-conn-banner {
+		flex-wrap: wrap;
+		padding: 10px 14px;
+	}
+	.mwrt-conn-retry {
+		width: 100%;
+	}
+}

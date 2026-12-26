@@ -80,6 +80,8 @@
   let revChgOptimisticUntil = 0;
   let chgPolOptimistic = null;
   let chgPolOptimisticUntil = 0;
+  let chgLimitOptimistic = null;
+  let chgLimitOptimisticUntil = 0;
   let screenOptimistic = null;
   let screenOptimisticUntil = 0;
 
@@ -1135,18 +1137,108 @@
     'sig_status', 'sig_list', 'sig_detail', 'sig_export'
   ]);
 
+  const FAST_POLL_ACTIONS = new Set([
+    'status', 'neighbors', 'voice_status', 'sig_status', 'sig_list'
+  ]);
+
+  let connLost = false;
+  let connFailCount = 0;
+  let connLostSince = 0;
+  let connUiTimer = null;
+  let hadEverConnected = false;
+
+  function fmtConnElapsed(ms) {
+    const sec = Math.max(1, Math.floor(ms / 1000));
+    if (sec < 60) return sec + 's';
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m + 'm ' + (s < 10 ? '0' + s : s) + 's';
+  }
+
+  function refreshConnBannerText() {
+    if (!connLost) return;
+    const subEl = document.getElementById('conn-sub');
+    if (subEl) {
+      const elap = connLostSince ? ('（已断开 ' + fmtConnElapsed(Date.now() - connLostSince) + '）') : '';
+      subEl.textContent = '数据已停止刷新，请检查 Wi‑Fi 或 USB 连接' + elap;
+    }
+    const hdrSub = document.getElementById('hdr-sub');
+    if (hdrSub) {
+      hdrSub.textContent = '连接已断开 · 正在自动重连…';
+    }
+  }
+
+  function markConnAlive() {
+    connFailCount = 0;
+    if (connLost) {
+      connLost = false;
+      connLostSince = 0;
+      if (connUiTimer) {
+        clearInterval(connUiTimer);
+        connUiTimer = null;
+      }
+      const appEl = document.getElementById('app');
+      if (appEl) appEl.classList.remove('is-offline');
+      const banner = document.getElementById('conn-banner');
+      if (banner) banner.classList.add('hidden');
+      const btn = document.getElementById('conn-retry-btn');
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '立即重连';
+      }
+      if (hadEverConnected) {
+        toast('已恢复与设备的连接', false);
+      }
+    }
+    hadEverConnected = true;
+  }
+
+  function markConnFailed() {
+    if (isLoginModalOpen()) return;
+    connFailCount++;
+    const need = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 1 : 2;
+    if (!connLost && connFailCount < need) return;
+    if (!connLost) {
+      connLost = true;
+      connLostSince = Date.now();
+      const appEl = document.getElementById('app');
+      if (appEl) appEl.classList.add('is-offline');
+      const banner = document.getElementById('conn-banner');
+      if (banner) banner.classList.remove('hidden');
+      if (!connUiTimer) {
+        connUiTimer = setInterval(refreshConnBannerText, 1000);
+      }
+    }
+    refreshConnBannerText();
+  }
+
   async function api(action, body) {
     const reqToken = token;
     const headers = { 'Accept': 'application/json', 'X-U60-API': '1' };
     if (reqToken) headers['Authorization'] = 'Bearer ' + reqToken;
+    const isWrite = !!(body || !READ_ONLY_ACTIONS.has(action));
+    const timeoutMs = (!isWrite && FAST_POLL_ACTIONS.has(action)) ? 3200 : 15000;
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, timeoutMs) : null;
     let opts;
-    if (body || !READ_ONLY_ACTIONS.has(action)) {
+    if (isWrite) {
       headers['Content-Type'] = 'application/json';
       opts = { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify({ action, ...(body || {}) }) };
     } else {
       opts = { method: 'GET', headers, credentials: 'same-origin' };
     }
-    const r = await fetch(API + '?action=' + encodeURIComponent(action), opts);
+    if (ctrl) opts.signal = ctrl.signal;
+    let r;
+    try {
+      r = await fetch(API + '?action=' + encodeURIComponent(action), opts);
+    } catch (netErr) {
+      if (tid) clearTimeout(tid);
+      const err = new Error('CONN_LOST');
+      err.isConnErr = true;
+      if (isWrite) toast('设备连接已断开，请检查连接后重试', true);
+      throw err;
+    }
+    if (tid) clearTimeout(tid);
     const refTok = r.headers.get('X-U60-Refresh-Token');
     if (refTok && /^[0-9a-f]{32}$/.test(refTok)) {
       token = refTok;
@@ -1158,8 +1250,10 @@
         }
       } catch (e) {}
     }
-    const j = await r.json().catch(() => ({}));
-    if (r.status === 401 || j.auth_required) {
+    const ct = r.headers.get('content-type') || '';
+    const j = await r.json().catch(() => null);
+    if (r.status === 401 || (j && j.auth_required)) {
+      markConnAlive();
       if (token === reqToken) {
         token = '';
         sessionStorage.removeItem('u60_token');
@@ -1167,6 +1261,12 @@
         document.getElementById('login-modal').classList.remove('hidden');
       }
       throw new Error('AUTH');
+    }
+    if (!r.ok || !j || typeof j !== 'object' || (!/application\/json/i.test(ct) && j.ok === undefined)) {
+      const err = new Error('CONN_BAD_GW');
+      err.isConnErr = true;
+      if (isWrite) toast('设备未响应，可能已断开连接', true);
+      throw err;
     }
     return j;
   }
@@ -1192,7 +1292,7 @@
       ? '蜂窝射频已关闭 · Wi-Fi 保持可用'
       : ('频段 ' + (m.band || '--') + ' · ↓ ' + fmtBps((st.wan || {}).rx_bps));
     const batEl = document.getElementById('hdr-bat');
-    const pTag = p.mode === 'otg' ? 'OTG ' : (p.mode === 'direct' ? '直供 ' : (p.charging ? '充电 ' : ''));
+    const pTag = powerFlow(p).tag;
     batEl.textContent = pTag + (p.battery_pct != null ? p.battery_pct + '%' : '--%');
     const dot = document.getElementById('hdr-dot');
     dot.style.background = air ? 'var(--amber)' : (m.registered ? 'var(--green)' : 'var(--amber)');
@@ -1252,10 +1352,44 @@
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
   }
 
+  function powerFlow(p) {
+    p = p || {};
+    if (p.mode === 'otg' || p.otg_out || p.otg_reverse_charging) {
+      const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
+      return { tag: 'OTG ', label: rcm === 2 ? '18W 快充供电' : '反向供电 (OTG)', otg: true };
+    }
+    if (p.mode === 'direct' || p.bypass_active) {
+      const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
+      const chgLim = Number(p.chg_limit || 80);
+      const label = cpol === 2
+        ? '旁路直供'
+        : ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
+            ? `旁路直供 (${chgLim}% 保护)`
+            : (Number(p.battery_pct || 0) >= 100 ? '已充满直供' : '旁路直供'));
+      return { tag: '直供 ', label, otg: false };
+    }
+    if (p.charging || p.mode === 'charging') {
+      const fast = !!(p.fast_charge || (Number.isFinite(p.usb_power_w) && p.usb_power_w >= 12));
+      return { tag: '充电 ', label: fast ? '快充中' : '正在充电', otg: false };
+    }
+    if (p.usb_online) {
+      return { tag: 'USB ', label: 'USB 已接入', otg: false };
+    }
+    return { tag: '', label: '电池供电', otg: false };
+  }
+
   function fmtPowerW(val) {
     if (val === null || val === undefined || val === '') return '-- W';
     const n = Number(val);
-    return Number.isFinite(n) ? (n.toFixed(1) + ' W') : '-- W';
+    return Number.isFinite(n) ? (n.toFixed(2) + ' W') : '-- W';
+  }
+
+  function powerReading(p) {
+    p = p || {};
+    if (powerFlow(p).otg) return 'OTG 估计输出 ' + fmtPowerW(p.otg_power_w);
+    if (p.usb_online) return 'USB 输入 ' + fmtPowerW(p.usb_power_w);
+    const batW = Number.isFinite(p.battery_power_w) ? p.battery_power_w : p.bat_power_w;
+    return '电池 ' + fmtPowerW(batW);
   }
 
   function buildCarrierCardData(st) {
@@ -1486,8 +1620,8 @@
             <div class="muted" id="hm-oc-sub">IPAv6.0 + WDI3 直通</div>
           </div>
           <div class="mini-stat">
-            <div class="mini-lbl">功耗 / 温度</div>
-            <div class="mini-val" style="font-size:14px;" id="hm-pwr-val">${fmtPowerW(p.power_w)}</div>
+            <div class="mini-lbl">供电 / 温度</div>
+            <div class="mini-val" style="font-size:13.5px;" id="hm-pwr-val">${esc(powerReading(p))}</div>
             <div class="muted pwr-temps" id="hm-pwr-sub"><span id="hm-pwr-mdm">基带 ${p.temp_mdm_c ?? '--'}°C</span><span id="hm-pwr-bat">电池 ${p.temp_bat_c ?? '--'}°C</span></div>
           </div>
         </div>
@@ -1570,7 +1704,7 @@
       ocValEl.style.color = ipaLive.active ? 'var(--c-ok)' : 'var(--sub)';
     }
     setTxt('hm-oc-sub', ipaLive.active ? 'IPAv6.0 + WDI3 直通' : '软件转发');
-    setTxt('hm-pwr-val', fmtPowerW(p.power_w));
+    setTxt('hm-pwr-val', powerReading(p));
     setTxt('hm-pwr-mdm', '基带 ' + (p.temp_mdm_c ?? '--') + '°C');
     setTxt('hm-pwr-bat', '电池 ' + (p.temp_bat_c ?? '--') + '°C');
   }
@@ -2573,9 +2707,22 @@
       bindNbrLockBtns();
       if (nbrStreaming) pollNeighborsOnce();
     } else if (cellSub === 'lock') {
-      const curLte = {}, curNr = {};
+      const curLte = {}, curNrSa = {}, curNrNsa = {}, capLte = {}, capNr = {};
       String(m.lte_bands || '').split(/[^0-9]+/).forEach(x => { if (x) curLte[Number(x)] = true; });
-      String(m.nr_sa_bands || '').split(/[^0-9]+/).forEach(x => { if (x) curNr[Number(x)] = true; });
+      String(m.nr_sa_bands || '').split(/[^0-9]+/).forEach(x => { if (x) curNrSa[Number(x)] = true; });
+      String(m.nr_nsa_bands || '').split(/[^0-9]+/).forEach(x => { if (x) curNrNsa[Number(x)] = true; });
+      String(m.lte_band_caps || '').split(/[^0-9]+/).forEach(x => { if (x) capLte[Number(x)] = true; });
+      String(m.nr_band_caps || '').split(/[^0-9]+/).forEach(x => { if (x) capNr[Number(x)] = true; });
+      const hasSaBase = Object.keys(curNrSa).length > 0;
+      const hasNsaBase = Object.keys(curNrNsa).length > 0;
+      const hasLteBase = Object.keys(curLte).length > 0;
+      const mergeBands = (base, ...maps) => {
+        const set = new Set(base);
+        maps.forEach(mp => Object.keys(mp || {}).forEach(k => { const n = Number(k); if (n > 0) set.add(n); }));
+        return Array.from(set).sort((a, b) => a - b);
+      };
+      const allNrBands = mergeBands(NR_BANDS, capNr, curNrSa, curNrNsa);
+      const allLteBands = mergeBands(LTE_BANDS, capLte, curLte);
       const defRat = cl.lte_locked ? 'LTE' : (cl.nr_locked ? 'NR5G' : (String(m.rat || '').includes('4G') ? 'LTE' : 'NR5G'));
       const initArfcn = cl.nr_locked ? cl.nr_arfcn : (cl.lte_locked ? cl.lte_earfcn : (m.arfcn ?? ''));
       const initPci = cl.nr_locked ? cl.nr_pci : (cl.lte_locked ? cl.lte_pci : (m.pci ?? ''));
@@ -2620,16 +2767,23 @@
         </section>
 
         <section class="card">
-          <h3 class="sec-title">5G NR 频段配置</h3>
+          <h3 class="sec-title">5G NR 频段配置 (${allNrBands.length} 个支持频段)</h3>
           <div class="chip-wrap" id="nr-chips">
-            ${NR_BANDS.map(b => `<span class="band-chip ${(Object.keys(curNr).length === 0 || curNr[b]) ? 'on' : ''}" data-b="${b}">n${b}</span>`).join('')}
+            ${allNrBands.map(b => {
+              const inSa = !hasSaBase || !!curNrSa[b];
+              const inNsa = hasNsaBase ? !!curNrNsa[b] : inSa;
+              const isPart = hasSaBase && hasNsaBase && (inSa !== inNsa);
+              const isOn = !isPart && inSa && inNsa;
+              const partAttr = isPart ? ` data-part="${inSa ? 'sa' : 'nsa'}" style="border-style:dashed;border-color:#d97706;background:rgba(245,158,11,0.14);"` : '';
+              return `<span class="band-chip ${isOn ? 'on' : ''}" data-b="${b}"${partAttr}>n${b}${isPart ? (inSa ? '·SA' : '·NSA') : ''}</span>`;
+            }).join('')}
           </div>
-          <h3 class="sec-title" style="margin-top:14px;">4G LTE 频段配置</h3>
+          <h3 class="sec-title" style="margin-top:14px;">4G LTE 频段配置 (${allLteBands.length} 个支持频段)</h3>
           <div class="chip-wrap" id="lte-chips">
-            ${LTE_BANDS.map(b => `<span class="band-chip ${(Object.keys(curLte).length === 0 || curLte[b]) ? 'on' : ''}" data-b="${b}">B${b}</span>`).join('')}
+            ${allLteBands.map(b => `<span class="band-chip ${(!hasLteBase || curLte[b]) ? 'on' : ''}" data-b="${b}">B${b}</span>`).join('')}
           </div>
           <button class="btn-primary full" style="margin-top:14px;" id="btn-save-bands">应用频段配置</button>
-          <div class="muted" style="margin-top:10px;font-size:11.5px;line-height:1.45;">仅列国内常用频段并随 SIM 卡策略回显生效项；点「恢复默认」可启用含国际漫游的全部出厂频段。</div>
+          <div class="muted" style="margin-top:10px;font-size:11.5px;line-height:1.45;">自动枚举本机基带硬件支持的全部 4G / 5G 频段并回显 SA / NSA 实际掩码；点「恢复默认」可一键还原出厂全频段并解锁小区。</div>
         </section>
 
         <section class="card">
@@ -2667,7 +2821,16 @@
       };
 
       document.querySelectorAll('.band-chip').forEach(ch => {
-        ch.onclick = () => ch.classList.toggle('on');
+        ch.onclick = () => {
+          if (ch.dataset.part) {
+            delete ch.dataset.part;
+            ch.removeAttribute('style');
+            ch.textContent = 'n' + ch.dataset.b;
+            ch.classList.add('on');
+          } else {
+            ch.classList.toggle('on');
+          }
+        };
       });
       document.querySelectorAll('.sim-slot-btn').forEach(b => {
         b.onclick = async () => {
@@ -2734,15 +2897,24 @@
         };
       });
       document.getElementById('btn-save-bands').onclick = async () => {
-        const nr = Array.from(document.querySelectorAll('#nr-chips .band-chip.on')).map(e => e.dataset.b);
+        const nrSa = [], nrNsa = [];
+        document.querySelectorAll('#nr-chips .band-chip').forEach(e => {
+          const b = e.dataset.b;
+          if (e.dataset.part === 'sa') nrSa.push(b);
+          else if (e.dataset.part === 'nsa') nrNsa.push(b);
+          else if (e.classList.contains('on')) { nrSa.push(b); nrNsa.push(b); }
+        });
         const lte = Array.from(document.querySelectorAll('#lte-chips .band-chip.on')).map(e => e.dataset.b);
-        if (!nr.length && !lte.length) return toast('请至少选择一个频段');
+        if (!nrSa.length && !nrNsa.length && !lte.length) return toast('请至少选择一个频段');
         toast('正在写入频段掩码...');
-        const r = await api('set_bands', { lte: lte.join(',') || 'keep', nr_sa: nr.join(',') || 'keep', nr_nsa: nr.join(',') || 'keep' }).catch(() => ({ ok: false }));
+        const saStr = nrSa.join(',') || 'keep';
+        const nsaStr = hasNsaBase ? (nrNsa.join(',') || 'keep') : saStr;
+        const r = await api('set_bands', { lte: lte.join(',') || 'keep', nr_sa: saStr, nr_nsa: nsaStr }).catch(() => ({ ok: false }));
         if (r && r.ok) {
           if (state && state.modem) {
             if (lte.length) state.modem.lte_bands = lte.join(',');
-            if (nr.length) state.modem.nr_sa_bands = nr.join(',');
+            if (nrSa.length) state.modem.nr_sa_bands = nrSa.join(',');
+            if (hasNsaBase && nrNsa.length) state.modem.nr_nsa_bands = nrNsa.join(',');
           }
           toast('锁频已生效');
         } else {
@@ -4631,28 +4803,20 @@
 
   function fmtSysPowerLive(p) {
     p = p || {};
-    const pct = (p.battery_pct != null) ? (p.battery_pct + '%') : '--%';
-    const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
-    const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
-    const vStr = p.voltage_mv ? ((p.voltage_mv / 1000).toFixed(2) + 'V') : '--';
-    const curMa = Number(p.current_ma || 0);
-    const pwStr = Number(p.power_w || 0).toFixed(1) + 'W';
-    if (p.mode === 'otg') {
-      return `${pct} · ${rcm === 2 ? '18W 快充输出' : '反向供电'} · ${pwStr}`;
-    }
-    if (p.mode === 'direct') {
-      const dTag = cpol === 2
-        ? '旁路直供 (0mA 停充)'
-        : ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
-            ? '旁路直供 (80% 保护)'
-            : (Number(p.battery_pct || 0) >= 100 ? '已充满直供' : '旁路直供'));
-      return `${pct} · ${dTag} · ${vStr} · ${pwStr}`;
-    }
-    if (p.charging || p.mode === 'charging') {
-      const iStr = curMa > 0 ? `+${curMa}mA` : `${curMa}mA`;
-      return `${pct} · 正在充电 (${iStr}) · ${vStr} · ${pwStr}`;
-    }
-    return `${pct} · 电池供电 · ${vStr} · ${pwStr}`;
+    const parts = [(p.battery_pct ?? '--') + '%'];
+    const flow = powerFlow(p);
+    if (flow.label) parts.push(flow.label);
+    if (flow.otg || p.usb_online) parts.push(powerReading(p));
+    const batW = Number.isFinite(p.battery_power_w) ? p.battery_power_w : p.bat_power_w;
+    const ma = Number(p.current_ma);
+    const mv = Number(p.voltage_mv);
+    const hasMa = (p.current_ma !== null && p.current_ma !== undefined && Number.isFinite(ma));
+    const hasMv = (p.voltage_mv !== null && p.voltage_mv !== undefined && Number.isFinite(mv) && mv > 0);
+    const current = hasMa ? ((ma > 0 ? '+' : '') + Math.round(ma) + ' mA') : '-- mA';
+    const volts = hasMv ? ((mv / 1000).toFixed(2) + ' V') : '-- V';
+    const sign = !Number.isFinite(batW) ? '' : (hasMa && ma < 0 ? '-' : (hasMa && ma > 0 ? '+' : ''));
+    parts.push('电池 ' + sign + fmtPowerW(batW) + ' (' + current + ' / ' + volts + ')');
+    return parts.join(' · ');
   }
 
 
@@ -4663,6 +4827,7 @@
     const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
     const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
     const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
+    const chgLim = Number(p.chg_limit || 80);
     const curTheme = Number(scr.theme || 0);
     let prevTheme = curTheme;
     const curMwPref = document.documentElement.getAttribute('data-mwrt-pref') || 'dawn';
@@ -4701,10 +4866,10 @@
       <section class="card">
         <div class="row-between" style="margin-bottom:8px;">
           <h3 class="sec-title" style="margin:0;">充电保护策略</h3>
-          <span class="badge ${cpol === 2 ? 'b-amber' : (cpol === 1 ? 'b-green' : 'b-blue')}" id="cp-mode-badge">${cpol === 2 ? '旁路直供' : (cpol === 1 ? '80% 保护' : '100% 满充')}</span>
+          <span class="badge ${cpol === 2 ? 'b-amber' : (cpol === 1 ? 'b-green' : 'b-blue')}" id="cp-mode-badge">${cpol === 2 ? '旁路直供' : (cpol === 1 ? `${chgLim}% 保护` : '100% 满充')}</span>
         </div>
         <div class="seg-bar" style="margin-bottom:8px;">
-          ${[[0, '100% 满充'], [1, '80% 保护'], [2, '旁路直供']].map(([v, l]) =>
+          ${[[0, '100% 满充'], [1, `${chgLim}% 保护`], [2, '旁路直供']].map(([v, l]) =>
             `<button class="seg-btn ${cpol === v ? 'active' : ''} cp-mode-btn" data-cpol="${v}">${l}</button>`
           ).join('')}
         </div>
@@ -4712,9 +4877,14 @@
           ${cpol === 2
             ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
             : (cpol === 1
-                ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
+                ? `充至或回落至 ${chgLim}% 后自动切入 USB 旁路直供，兼顾续航与寿命`
                 : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）')}
         </div>
+        <div class="row-between" style="margin-bottom:6px;">
+          <span>充电保护阈值</span>
+          <b id="cp-limit-lbl">${chgLim}%</b>
+        </div>
+        <input id="cp-limit" type="range" min="50" max="95" step="5" value="${chgLim}" style="width:100%;margin-bottom:14px;">
 
         <div class="row-between" style="margin-bottom:8px;padding-top:12px;border-top:1px solid rgba(148,163,184,0.12);">
           <h3 class="sec-title" style="margin:0;">反向供电模式</h3>
@@ -4733,8 +4903,8 @@
                 : '仅受电并提供 USB 有线网络，不对外供电')}
         </div>
         <div class="row-between" style="margin-bottom:8px;">
-          <span>当前供电状态</span>
-          <b style="font-size:12.5px;" id="sys-pwr-live">${esc(fmtSysPowerLive(p))}</b>
+          <span style="flex-shrink:0;">当前供电状态</span>
+          <b style="font-size:12.5px;white-space:normal;text-align:right;" id="sys-pwr-live">${esc(fmtSysPowerLive(p))}</b>
         </div>
         <div class="row-between">
           <span>电池健康度 / 循环次数</span>
@@ -4897,21 +5067,28 @@
         }
       };
     });
-    const applyCpModeDom = (polVal) => {
+    const applyCpModeDom = (polVal, limVal) => {
+      const lim = Number(limVal || 80);
       document.querySelectorAll('.cp-mode-btn').forEach(b => {
-        b.classList.toggle('active', Number(b.dataset.cpol) === polVal);
+        const v = Number(b.dataset.cpol);
+        b.classList.toggle('active', v === polVal);
+        if (v === 1) b.textContent = `${lim}% 保护`;
       });
+      const limLblEl = document.getElementById('cp-limit-lbl');
+      if (limLblEl) limLblEl.textContent = `${lim}%`;
+      const limInpEl = document.getElementById('cp-limit');
+      if (limInpEl && Number(limInpEl.value) !== lim) limInpEl.value = String(lim);
       const badgeEl = document.getElementById('cp-mode-badge');
       if (badgeEl) {
         badgeEl.className = 'badge ' + (polVal === 2 ? 'b-amber' : (polVal === 1 ? 'b-green' : 'b-blue'));
-        badgeEl.textContent = polVal === 2 ? '旁路直供' : (polVal === 1 ? '80% 保护' : '100% 满充');
+        badgeEl.textContent = polVal === 2 ? '旁路直供' : (polVal === 1 ? `${lim}% 保护` : '100% 满充');
       }
       const descEl = document.getElementById('cp-mode-desc');
       if (descEl) {
         descEl.textContent = polVal === 2
           ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
           : (polVal === 1
-              ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
+              ? `充至或回落至 ${lim}% 后自动切入 USB 旁路直供，兼顾续航与寿命`
               : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）');
       }
     };
@@ -4920,7 +5097,8 @@
         const policy = Number(btn.dataset.cpol);
         const curP = (state && state.power) || {};
         const prevPol = Number((curP.chg_policy ?? curP.charge_policy) ?? ((curP.chg_suspend ?? curP.charge_suspend) ? 2 : 0));
-        applyCpModeDom(policy);
+        const curLim = Number(curP.chg_limit || 80);
+        applyCpModeDom(policy, curLim);
         document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = true; });
         try {
           const r = await api('charge_policy', { policy });
@@ -4929,33 +5107,63 @@
               if (!state.power) state.power = {};
               state.power.chg_policy = policy;
               state.power.charge_policy = policy;
-              state.power.chg_suspend = (policy === 2);
-              state.power.charge_suspend = (policy === 2);
-              if (policy === 2 && state.power.usb_online && !state.power.otg_out) {
-                state.power.charging = false;
-                state.power.mode = 'direct';
-                state.power.current_ma = 0;
-              }
+              // Keep measured mode, current_ma, and suspend state until the next u60-modemd poll.
             }
             chgPolOptimistic = policy;
             chgPolOptimisticUntil = Date.now() + 2800;
             updateHeader(state);
             const liveEl = document.getElementById('sys-pwr-live');
             if (liveEl && state && state.power) liveEl.textContent = fmtSysPowerLive(state.power);
-            toast(policy === 2 ? '已开启硬件旁路直供（停止电池充电）' : (policy === 1 ? '已启用 80% 充电保护' : '已切换至 100% 标准满充'));
+            toast(policy === 2 ? '已选择旁路直供，等待电源状态刷新' : (policy === 1 ? `已启用 ${curLim}% 充电保护` : '已切换至 100% 标准满充'));
             setTimeout(() => pollStatus(false), 1800);
           } else {
-            applyCpModeDom(prevPol);
+            applyCpModeDom(prevPol, curLim);
             toast((r && r.error) || '切换充电策略失败', true);
           }
         } catch (e) {
-          applyCpModeDom(prevPol);
+          applyCpModeDom(prevPol, curLim);
           if (!e || e.message !== 'AUTH') toast('切换充电策略失败', true);
         } finally {
           document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = false; });
         }
       };
     });
+
+    const cpLimitEl = document.getElementById('cp-limit');
+    if (cpLimitEl) {
+      cpLimitEl.onchange = async () => {
+        const curP = (state && state.power) || {};
+        const curPol = Number((curP.chg_policy ?? curP.charge_policy) ?? ((curP.chg_suspend ?? curP.charge_suspend) ? 2 : 0));
+        const prevLim = Number(curP.chg_limit || 80);
+        let lim = Math.round(Number(cpLimitEl.value) || 80);
+        if (lim < 50) lim = 50;
+        if (lim > 95) lim = 95;
+        applyCpModeDom(curPol, lim);
+        try {
+          const r = await api('charge_limit', { limit: lim });
+          if (r && r.ok !== false) {
+            if (state) {
+              if (!state.power) state.power = {};
+              state.power.chg_limit = lim;
+            }
+            chgLimitOptimistic = lim;
+            chgLimitOptimisticUntil = Date.now() + 2800;
+            const liveEl = document.getElementById('sys-pwr-live');
+            if (liveEl && state && state.power) liveEl.textContent = fmtSysPowerLive(state.power);
+            toast(`充电保护阈值已设为 ${lim}%`);
+            setTimeout(() => pollStatus(false), 1800);
+          } else {
+            cpLimitEl.value = String(prevLim);
+            applyCpModeDom(curPol, prevLim);
+            toast((r && r.error) || '设置充电保护阈值失败', true);
+          }
+        } catch (e) {
+          cpLimitEl.value = String(prevLim);
+          applyCpModeDom(curPol, prevLim);
+          if (!e || e.message !== 'AUTH') toast('设置充电保护阈值失败', true);
+        }
+      };
+    }
 
     const brEl = document.getElementById('sc-br');
     brEl.oninput = () => { document.getElementById('sc-br-lbl').textContent = brEl.value + '%'; };
@@ -5164,6 +5372,7 @@
   async function pollStatus(forceRender) {
     try {
       const st = await api('status');
+      markConnAlive();
       const now = Date.now();
       if (now < modePrefOptimisticUntil && modePrefOptimistic != null && st.modem) {
         st.modem.mode_pref = modePrefOptimistic;
@@ -5186,12 +5395,9 @@
       if (now < chgPolOptimisticUntil && chgPolOptimistic != null && st.power) {
         st.power.chg_policy = chgPolOptimistic;
         st.power.charge_policy = chgPolOptimistic;
-        st.power.chg_suspend = (chgPolOptimistic === 2);
-        st.power.charge_suspend = (chgPolOptimistic === 2);
-        if (chgPolOptimistic === 2 && st.power.usb_online && !st.power.otg_out) {
-          st.power.charging = false;
-          st.power.mode = 'direct';
-        }
+      }
+      if (now < chgLimitOptimisticUntil && chgLimitOptimistic != null && st.power) {
+        st.power.chg_limit = chgLimitOptimistic;
       }
       if (now < screenOptimisticUntil && screenOptimistic != null && st.system) {
         st.system.screen = Object.assign({}, st.system.screen || {}, screenOptimistic);
@@ -5303,7 +5509,11 @@
           smsPendingReload = true;
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      if (e && e.isConnErr) {
+        markConnFailed();
+      }
+    }
   }
 
   async function pollNeighborsOnce() {
@@ -5465,13 +5675,43 @@
       if (statusPollTimer) clearTimeout(statusPollTimer);
       const delay = (document.visibilityState === 'hidden' || isLoginModalOpen())
         ? 3000
-        : Math.max(150, 1000 - (Date.now() - t0));
+        : (connLost ? 2000 : Math.max(150, 1000 - (Date.now() - t0)));
       statusPollTimer = setTimeout(() => runStatusLoop(false), delay);
     }
   }
 
+  const retryBtn = document.getElementById('conn-retry-btn');
+  if (retryBtn) {
+    retryBtn.onclick = async () => {
+      retryBtn.disabled = true;
+      retryBtn.textContent = '重连中…';
+      try {
+        await pollStatus(true);
+      } finally {
+        if (connLost) {
+          retryBtn.disabled = false;
+          retryBtn.textContent = '立即重连';
+        }
+      }
+    };
+  }
+
+  window.addEventListener('offline', () => {
+    if (!isLoginModalOpen()) {
+      markConnFailed();
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (!isLoginModalOpen()) {
+      if (statusPollTimer) clearTimeout(statusPollTimer);
+      runStatusLoop(true);
+    }
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !isLoginModalOpen()) {
+      if (!connLost) connFailCount = 0;
       if (statusPollTimer) clearTimeout(statusPollTimer);
       runStatusLoop(false);
       if (curTab === 'cell' && cellSub === 'sig') pollSignalingOnce(false);

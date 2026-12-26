@@ -31,6 +31,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
@@ -47,6 +48,9 @@
 #include <linux/tcp.h>
 #include <linux/uaccess.h>
 #include <linux/udp.h>
+#include <linux/usb/cdc.h>
+#include <linux/usb/ch9.h>
+#include <linux/usb/gadget.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -75,8 +79,36 @@
 #define U60_WDI3_EP_TX			34U	/* IPA_CLIENT_WLAN2_CONS */
 #define U60_WDI3_CH_TX			3U	/* GSI ch 3 (FROM_GSI) */
 #define U60_WDI3_EP_EXC			46U	/* IPA_ENDPOINT_AP_LAN_RX */
+#define U60_USB_GSI_EP_RX		0U	/* IPA_CLIENT_USB_PROD */
+#define U60_USB_GSI_CH_RX		14U	/* GSI ch 14 (XDCI OUT -> IPA) */
+#define U60_USB_GSI_EP_LAN_TX		9U	/* IPA_ENDPOINT_AP_LAN_TX (ch 18 -> DMA ep 36) */
+#define U60_USB_GSI_EP_TX		36U	/* IPA_CLIENT_USB_CONS */
+#define U60_USB_GSI_CH_TX		28U	/* GSI ch 28 (IPA -> XDCI IN) */
 #define U60_SMEM_HOST_MODEM		1U
 #define U60_SMEM_IPA_FILTER_TABLE	497U
+
+static bool u60_usb_gsi_enable = true;
+module_param(u60_usb_gsi_enable, bool, 0644);
+MODULE_PARM_DESC(u60_usb_gsi_enable,
+		 "Enable SDX75 DWC3 XDCI + IPAv6.0 USB GSI hardware offload");
+
+/* Collision-free fixed 32-bit IOVAs mapped identically in SID 0x80 & SID 0x420 */
+#define U60_DWC3_MMIO_PAGE_PA		0x0a60c000ULL
+#define U60_USB_OUT_TRB_IOVA		0x60000000UL
+#define U60_USB_IN_TRB_IOVA		0x60010000UL
+#define U60_USB_OUT_BUF_IOVA		0x60100000UL
+#define U60_USB_IN_BUF_IOVA		0x60200000UL
+#define U60_USB_GEVNT1_IOVA		0x60300000UL	/* 32-bit SID 0x80 GEVNT(1) IN  */
+#define U60_USB_GEVNT2_IOVA		0x60301000UL	/* 32-bit SID 0x80 GEVNT(2) OUT */
+#define U60_USB_GSI_DB_TX_PAGE_IOVA	0x60302000UL	/* 32-bit SID 0x80 IN  CH_DB_0  */
+#define U60_USB_GSI_DB_RX_PAGE_IOVA	0x60303000UL	/* 32-bit SID 0x80 OUT CH_DB_0  */
+#define U60_USB_BUF_POOL_BYTES		(1024U * 1024U)	/* 64 * 16 KB = 1 MiB */
+#define U60_USB_BUF_POOL_PAGES		(U60_USB_BUF_POOL_BYTES >> PAGE_SHIFT)
+#define U60_USB_NUM_BUFS		64U
+#define U60_USB_OUT_TRB_CNT		66U		/* 1056B, last_trb_addr=0x0410 */
+#define U60_USB_IN_TRB_CNT		130U		/* 2080B, last_trb_addr=0x0810 */
+#define U60_USB_ECM_BUF_LEN		2048U
+#define U60_USB_RNDIS_BUF_LEN		16384U
 
 /* WCN7850 PCIe DMA window on SDX75: 0xa0000000 .. 0xb0010000 (65,552 4KB pages) */
 #define U60_WLAN_IOVA_BASE		0xa0000000UL
@@ -89,8 +121,8 @@
 #define U60_WDI3_MAX_UL_V4_FLOWS	128
 #define U60_WDI3_MAX_UL_V6_FLOWS	128
 
-/* Double-buffered DMA rule workspace: 2 x 20KB banks + scratch/ptrs inside 64KB */
-#define U60_WDI3_RULE_DMA_BYTES		(16 * PAGE_SIZE)
+/* Double-buffered DMA rule workspace: 128KB (pages 0..15 Wi-Fi EP1, pages 16..27 USB EP0) */
+#define U60_WDI3_RULE_DMA_BYTES		(32 * PAGE_SIZE)
 #define U60_WDI3_BANK_STRIDE		(5 * PAGE_SIZE)	/* 20480B per bank (128B-aligned) */
 #define U60_WDI3_BANK_V4_OFF		0U		/* 6144B (> 128*40 + 32 = 5152B) */
 #define U60_WDI3_BANK_V6_OFF		6144U		/* 14336B (> 128*88 + 32 = 11296B, 128B-aligned) */
@@ -99,6 +131,11 @@
 #define U60_WDI3_DL_HDR_OFF		(11 * PAGE_SIZE)
 #define U60_WDI3_DL_RT_RULES_OFF	(11 * PAGE_SIZE + 1024U)
 #define U60_WDI3_DL_RT_PTRS_OFF		(12 * PAGE_SIZE + 1024U)
+#define U60_USB_BANK0_OFF		(16 * PAGE_SIZE)
+#define U60_USB_PTRS_OFF		(26 * PAGE_SIZE)
+#define U60_USB_DL_HDR_OFF		(26 * PAGE_SIZE + 256U)
+#define U60_USB_DL_RT_RULES_OFF		(26 * PAGE_SIZE + 512U)
+#define U60_USB_DL_RT_PTRS_OFF		(26 * PAGE_SIZE + 768U)
 
 /* Stage 3: IPAv6.0 DDR IPv4 Hardware NAT table (512 base + 128 expansion = 24KB) */
 #define U60_NAT_BASE_ENTRIES		512U	/* slots 1..511, size_base_tables = 511 */
@@ -125,7 +162,9 @@
 #define U60_NAT_PROTO_INVALID		0xffU
 #define U60_NAT_PROTO_TOMBSTONE_DMA	0xff00U
 
-/* Stage 3: AP DL 802.3 Header Insertion & Per-STA Route Slots (AP owns 16..30, use 17..30) */
+/* Stage 3: AP DL 802.3 Header Insertion & Per-STA Route Slots (AP owns 16..30: 16=USB, 17..30=Wi-Fi) */
+#define U60_AP_USB_DL_RT_IDX		16U
+#define U60_USB_AP_HDR_OFF		512U	/* 128B @ +512 in IPA_MEM_AP_HEADER (Wi-Fi uses 0..447) */
 #define U60_AP_DL_RT_BASE		17U
 #define U60_AP_DL_RT_MAX_SLOTS		14U
 #define U60_WDI3_MAX_BI_CONNS		128U
@@ -149,18 +188,28 @@
 #define U60_CNT_UL_V6_EXC		4U
 #define U60_CNT_DL_V4_OFFLOAD		5U
 #define U60_CNT_DL_V6_OFFLOAD		6U
-#define U60_CNT_FLOW_BASE		8U
-#define U60_CNT_FLOW_LAST		127U	/* 120 dedicated per-flow HW counters */
+#define U60_CNT_USB_UL_V4_EXC		7U
+#define U60_CNT_USB_UL_V6_EXC		8U
+#define U60_CNT_USB_DL_V4_OFFLOAD	9U
+#define U60_CNT_USB_DL_V6_OFFLOAD	10U
+#define U60_CNT_FLOW_BASE		12U
+#define U60_CNT_FLOW_LAST		127U	/* 116 dedicated per-flow HW counters */
 
 /* AP owns rule_ids 2..0x2ff (MPSS owns 0x300..0x3fe per QMI TLV 0x26; 0x3ff = MISS) */
 #define U60_RULE_ID_EXC_V4		2U
 #define U60_RULE_ID_EXC_V6		3U
 #define U60_RULE_ID_TCP_CTRL_V4_BASE	4U	/* 4..6 (TCP FIN, SYN, RST -> EP 46) */
 #define U60_RULE_ID_TCP_CTRL_V6_BASE	7U	/* 7..9 (TCP FIN, SYN, RST -> EP 46) */
+#define U60_RULE_ID_USB_EXC_V4		10U
+#define U60_RULE_ID_USB_EXC_V6		11U
+#define U60_RULE_ID_USB_TCP_CTRL_V4_BASE 12U	/* 12..14 (USB TCP FIN, SYN, RST -> EP 46) */
 #define U60_RULE_ID_UL_V4_BASE		16U	/* 16..143 */
 #define U60_RULE_ID_UL_V6_BASE		144U	/* 144..271 */
 #define U60_RULE_ID_DL_RT_BASE		272U	/* 272..299 (14 peers * V4/V6) */
+#define U60_RULE_ID_USB_DL_RT_V4	300U
+#define U60_RULE_ID_USB_DL_RT_V6	301U
 #define U60_RULE_ID_BI_UL_BASE		304U	/* 304..431 */
+#define U60_RULE_ID_USB_TCP_CTRL_V6_BASE 440U	/* 440..442 (USB TCP6 FIN, SYN, RST -> EP 46) */
 #define U60_RULE_ID_BI_DL_BASE		512U	/* 512..639 (< 0x300) */
 
 /* IPAv6.0 equation bits (verified in ipahal_fltrt.c:1547-1565) */
@@ -287,6 +336,7 @@ struct u60_bi_conn_entry {
 	bool dl_seen;
 	bool hw_installed;
 	bool is_ipv6;
+	bool is_usb;
 	u8 ip_proto;
 	unsigned long ul_cookie;
 	unsigned long dl_cookie;
@@ -710,6 +760,163 @@ bool ipa_u60_wdi3_ep1_owned(void)
 }
 EXPORT_SYMBOL_GPL(ipa_u60_wdi3_ep1_owned);
 
+struct u60_xdci_trb {
+	__le32 bpl;
+	__le32 bph;
+	__le32 size;
+	__le32 ctrl;
+} __packed;
+
+struct u60_rndis_pkt_hdr {
+	__le32 msg_type;
+	__le32 msg_len;
+	__le32 data_offset;
+	__le32 data_len;
+	__le32 oob_data_offset;
+	__le32 oob_data_len;
+	__le32 num_oob_elements;
+	__le32 per_pkt_info_offset;
+	__le32 per_pkt_info_len;
+	__le32 vc_handle;
+	__le32 reserved;
+} __packed;
+
+static struct {
+	struct mutex lock;
+	spinlock_t state_lock;
+	struct workqueue_struct *wq;
+	struct work_struct sm_work;
+
+	/* Persistent dual-SMMU (SID 0x80 + SID 0x420) page pool */
+	bool pool_ready;
+	bool dwc3_mmio_mapped;
+	struct device *mapped_usb_sysdev;
+	struct page *out_trb_page;
+	struct page *in_trb_page;
+	void *out_trb_cpu;
+	void *in_trb_cpu;
+	struct page *gevnt1_page;
+	struct page *gevnt2_page;
+	void *gevnt1_cpu;
+	void *gevnt2_cpu;
+	struct page **out_buf_pages;
+	struct page **in_buf_pages;
+
+	/* Atomic desired session state set by f_ecm / f_rndis / dwc3 IRQ */
+	u64 desired_gen;
+	bool desired_active;
+	bool bus_reset_seen;
+	enum ipa_u60_usb_gsi_proto desired_proto;
+	struct usb_gadget *desired_gadget;
+	struct usb_ep *desired_in_ep;
+	struct usb_ep *desired_out_ep;
+	struct net_device *desired_netdev;
+	u16 cdc_filter;
+
+	/* Active hardware session state owned by g_usb_gsi.lock */
+	u64 hw_gen;
+	bool hw_connected;
+	bool pipes_active;
+	bool pm_held;
+	enum ipa_u60_usb_gsi_proto proto;
+	struct usb_gadget *gadget;
+	struct usb_ep *in_ep;
+	struct usb_ep *out_ep;
+	struct net_device *netdev;
+	struct dwc3_u60_gsi_ep_info ep_info;
+	u32 rx_evt_ring_id;
+	u32 tx_evt_ring_id;
+	phys_addr_t rx_ch_db_pa;
+	phys_addr_t tx_ch_db_pa;
+	dma_addr_t rx_ch_db_usb_iova;
+	dma_addr_t tx_ch_db_usb_iova;
+	bool rx_ch_db_mapped;
+	bool tx_ch_db_mapped;
+
+	/* EP 0 double-buffered filter table + Route 16 DL header + QMI 0x24 */
+	u8 active_bank;
+	u64 flt_commits;
+	bool qmi_ul_0x24_notified;
+	u64 qmi_ul_0x24_sig;
+	u32 qmi_ul_0x24_last_cnt;
+	int qmi_ul_0x24_last_rc;
+	u64 qmi_ul_0x24_syncs;
+
+	bool dl_rt_valid;
+	enum ipa_u60_usb_gsi_proto dl_rt_proto;
+	u8 dl_rt_host_mac[ETH_ALEN];
+	u8 dl_rt_dev_mac[ETH_ALEN];
+	u8 host_mac[ETH_ALEN];
+
+	atomic64_t cpu_rx_pkts;
+	atomic64_t cpu_rx_bytes;
+	atomic64_t cpu_rx_drops;
+	atomic64_t cpu_tx_pkts;
+	atomic64_t cpu_tx_bytes;
+	atomic64_t cpu_tx_drops;
+	atomic64_t cpu_tx_busy;
+	atomic64_t connects;
+	atomic64_t disconnects;
+	atomic64_t bus_resets;
+} g_usb_gsi = {
+	.lock = __MUTEX_INITIALIZER(g_usb_gsi.lock),
+	.state_lock = __SPIN_LOCK_UNLOCKED(g_usb_gsi.state_lock),
+	.rx_evt_ring_id = U32_MAX,
+	.tx_evt_ring_id = U32_MAX,
+};
+
+static inline bool u60_any_ipa_pm_held(void)
+{
+	return READ_ONCE(g_wdi3.pm_held) || READ_ONCE(g_usb_gsi.pm_held);
+}
+
+static inline bool u60_any_offload_pipe_active(void)
+{
+	return READ_ONCE(g_wdi3.pipes_active) || READ_ONCE(g_usb_gsi.pipes_active);
+}
+
+static int u60_usb_commit_ep0_filters_locked(struct ipa *ipa);
+static int u60_usb_ensure_dl_route_locked(struct ipa *ipa,
+					  const u8 host_mac[ETH_ALEN],
+					  const u8 dev_mac[ETH_ALEN],
+					  u8 *out_rt_idx);
+static int u60_usb_sync_wan_ul_qmi_notif(void);
+static void u60_usb_gsi_sm_work_fn(struct work_struct *work);
+static void u60_usb_gsi_free_pool_locked(struct ipa *ipa);
+
+bool ipa_u60_usb_gsi_enabled(void)
+{
+	return READ_ONCE(u60_usb_gsi_enable);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_enabled);
+
+bool ipa_u60_usb_gsi_ep0_owned(void)
+{
+	return READ_ONCE(g_usb_gsi.hw_connected);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_ep0_owned);
+
+bool ipa_u60_usb_gsi_active_on_dev(const struct net_device *dev)
+{
+	return dev && READ_ONCE(g_usb_gsi.pipes_active) &&
+	       READ_ONCE(g_usb_gsi.netdev) == dev;
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_active_on_dev);
+
+bool ipa_u60_usb_gsi_rndis_active(const struct net_device *dev)
+{
+	if (!dev)
+		return false;
+	if (READ_ONCE(g_usb_gsi.desired_active) &&
+	    READ_ONCE(g_usb_gsi.desired_netdev) == dev &&
+	    READ_ONCE(g_usb_gsi.desired_proto) == IPA_U60_USB_GSI_RNDIS)
+		return true;
+	return READ_ONCE(g_usb_gsi.hw_connected) &&
+	       READ_ONCE(g_usb_gsi.netdev) == dev &&
+	       READ_ONCE(g_usb_gsi.proto) == IPA_U60_USB_GSI_RNDIS;
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_rndis_active);
+
 static void u60_wdi3_touch_peer_activity(const u8 *mac)
 {
 	int i;
@@ -1023,7 +1230,7 @@ static int u60_wdi3_ensure_fnr_base_regs_locked(struct ipa *ipa)
 
 	if (!ipa)
 		return -EINVAL;
-	if (!g_wdi3.pm_held || g_wdi3.suspended || g_wdi3.pm_suspending)
+	if (!u60_any_ipa_pm_held() || g_wdi3.suspended || g_wdi3.pm_suspending)
 		return 0;
 	if (!g_wdi3.fnr_stats_ready)
 		return u60_wdi3_init_fnr_stats_locked(ipa);
@@ -1069,7 +1276,7 @@ static bool u60_wdi3_read_fnr_counter(struct ipa *ipa, u8 cnt_id,
 	u32 off, pkts_hash, pkts_nhash, bytes_lo, bytes_hi;
 
 	if (!ipa || !READ_ONCE(g_wdi3.fnr_stats_ready) ||
-	    READ_ONCE(g_wdi3.suspended) || !READ_ONCE(g_wdi3.pm_held) ||
+	    READ_ONCE(g_wdi3.suspended) || !u60_any_ipa_pm_held() ||
 	    cnt_id == 0 || cnt_id > U60_AP_FNR_CNT_MAX)
 		return false;
 
@@ -1114,7 +1321,7 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 	if (!ipa || !v4_mem || !v6_mem || !(ipa->filtered & BIT_ULL(U60_WDI3_EP_RX)))
 		return -EINVAL;
 
-	if (!g_wdi3.pm_held) {
+	if (!u60_any_ipa_pm_held()) {
 		pm_ret = pm_runtime_get_sync(ipa->dev);
 		if (pm_ret < 0) {
 			pm_runtime_put_noidle(ipa->dev);
@@ -1164,7 +1371,8 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 			u16 rid;
 			u8 cid;
 
-			if (!c->slot_used || !c->hw_installed || c->is_ipv6)
+			if (!c->slot_used || !c->hw_installed || c->is_ipv6 ||
+			    c->is_usb)
 				continue;
 			rid = has_q6_v4_rid ? g_wdi3.modem_v4_ul_rule_id : c->ul_rule_id;
 			c->ul_rule_id = rid;
@@ -1214,7 +1422,8 @@ static int u60_wdi3_commit_ep1_filters_locked(struct ipa *ipa)
 			u16 rid;
 			u8 cid;
 
-			if (!c->slot_used || !c->hw_installed || !c->is_ipv6)
+			if (!c->slot_used || !c->hw_installed || !c->is_ipv6 ||
+			    c->is_usb)
 				continue;
 			rid = has_q6_v6_rid ? g_wdi3.modem_v6_ul_rule_id : c->ul_rule_id;
 			c->ul_rule_id = rid;
@@ -1355,7 +1564,7 @@ static void u60_wdi3_scan_ep2_hw_table_locked(struct ipa *ipa, enum ipa_mem_id m
 	bool from_sram = false;
 	u32 sram_off = 0;
 
-	if (!ipa || !g_wdi3.pm_held || g_wdi3.suspended)
+	if (!ipa || !u60_any_ipa_pm_held() || g_wdi3.suspended)
 		return;
 
 	tbl_mem = ipa_mem_find(ipa, mem_id);
@@ -1613,7 +1822,7 @@ static void u60_wdi3_refresh_modem_ul_routes_locked(void)
 	bool prev_v4_ok = g_wdi3.modem_v4_ul_valid;
 	bool prev_v6_ok = g_wdi3.modem_v6_ul_valid;
 
-	if (ipa && g_wdi3.pm_held && !g_wdi3.suspended) {
+	if (ipa && u60_any_ipa_pm_held() && !g_wdi3.suspended) {
 		g_wdi3.ep2_hw_spec_cnt = 0;
 		memset(g_wdi3.ep2_hw_ptrs, 0, sizeof(g_wdi3.ep2_hw_ptrs));
 		u60_wdi3_scan_ep2_hw_table_locked(ipa, IPA_MEM_V4_FILTER_HASHED, false, 0);
@@ -1630,10 +1839,13 @@ static void u60_wdi3_refresh_modem_ul_routes_locked(void)
 	     g_wdi3.modem_v6_ul_valid != prev_v6_ok ||
 	     g_wdi3.modem_v6_ul_rt_idx != prev_v6 ||
 	     g_wdi3.modem_v6_ul_rule_id != prev_v6_rid) &&
-	    ipa && g_wdi3.pipes_active &&
+	    ipa &&
 	    (g_wdi3.active_ul_v4_cnt || g_wdi3.active_ul_v6_cnt ||
 	     g_wdi3.active_bi_v4_cnt || g_wdi3.active_bi_v6_cnt)) {
-		(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+		if (g_wdi3.pipes_active)
+			(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+		if (g_usb_gsi.pipes_active)
+			(void)u60_usb_commit_ep0_filters_locked(ipa);
 	}
 }
 
@@ -1744,6 +1956,8 @@ void ipa_u60_wdi3_reset_modem_ul_routes(void)
 	memset(g_wdi3.qmi_0x23_specs, 0, sizeof(g_wdi3.qmi_0x23_specs));
 	g_wdi3.qmi_ul_0x24_notified = false;
 	g_wdi3.qmi_ul_0x24_sig = 0;
+	g_usb_gsi.qmi_ul_0x24_notified = false;
+	g_usb_gsi.qmi_ul_0x24_sig = 0;
 	u60_wdi3_select_modem_ul_routes_locked();
 	mutex_unlock(&g_wdi3.lock);
 }
@@ -1795,7 +2009,10 @@ void ipa_u60_wdi3_commit_modem_ul_routes(void)
 	if (g_wdi3.ipa && g_wdi3.pipes_allocated && g_wdi3.pm_held &&
 	    !g_wdi3.suspended && !g_wdi3.pm_suspending)
 		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
-	if (g_wdi3.ipa && g_wdi3.pipes_active)
+	if (g_wdi3.ipa && g_usb_gsi.hw_connected && g_usb_gsi.pm_held &&
+	    !g_wdi3.suspended && !g_wdi3.pm_suspending)
+		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
+	if (g_wdi3.ipa && u60_any_offload_pipe_active())
 		schedule_work(&g_wdi3.qmi_dl_work);
 	if (g_wdi3.ipa)
 		dev_info(g_wdi3.ipa->dev,
@@ -1851,7 +2068,7 @@ static void u60_reset_fnr_single_counter_locked(struct ipa *ipa, u8 cnt_id)
 	const struct ipa_mem *fnr_mem;
 	struct gsi_trans *trans;
 
-	if (!ipa || !g_wdi3.fnr_stats_ready || !g_wdi3.pm_held ||
+	if (!ipa || !g_wdi3.fnr_stats_ready || !u60_any_ipa_pm_held() ||
 	    g_wdi3.suspended || g_wdi3.pm_suspending ||
 	    cnt_id < U60_CNT_FLOW_BASE || cnt_id > U60_CNT_FLOW_LAST)
 		return;
@@ -2160,7 +2377,7 @@ static int u60_nat_table_dma_one_locked(struct ipa *ipa, u8 tbl_type,
 {
 	struct gsi_trans *trans;
 
-	if (!g_wdi3.pipes_active || !g_wdi3.pm_held ||
+	if (!u60_any_offload_pipe_active() || !u60_any_ipa_pm_held() ||
 	    g_wdi3.suspended || g_wdi3.pm_suspending) {
 		u32 base_off = U60_NAT_BASE_OFF;
 
@@ -2888,14 +3105,22 @@ static u32 u60_wdi3_get_wan_ipv4_host(void)
 
 static void u60_wdi3_qmi_ul_retry_work_fn(struct work_struct *work)
 {
-	int rc = u60_wdi3_sync_wan_ul_qmi_notif();
+	int rc_w = 0, rc_u = 0;
 
-	if (rc == 0)
+	if (READ_ONCE(g_wdi3.pipes_active))
+		rc_w = u60_wdi3_sync_wan_ul_qmi_notif();
+	if (READ_ONCE(g_usb_gsi.pipes_active))
+		rc_u = u60_usb_sync_wan_ul_qmi_notif();
+
+	if (rc_w == 0 && rc_u == 0)
 		return;
 
 	mutex_lock(&g_wdi3.lock);
-	if (g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending &&
-	    !g_wdi3.qmi_ul_0x24_notified && g_wdi3.qmi_ul_retry_left > 0) {
+	if (g_wdi3.ipa && u60_any_offload_pipe_active() &&
+	    !g_wdi3.pm_suspending &&
+	    ((g_wdi3.pipes_active && !g_wdi3.qmi_ul_0x24_notified) ||
+	     (g_usb_gsi.pipes_active && !g_usb_gsi.qmi_ul_0x24_notified)) &&
+	    g_wdi3.qmi_ul_retry_left > 0) {
 		g_wdi3.qmi_ul_retry_left--;
 		schedule_delayed_work(&g_wdi3.qmi_ul_retry_work, 2 * HZ);
 	}
@@ -2907,13 +3132,19 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 	struct ipa_u60_dl_qmi_rule *rules;
 	struct ipa *ipa;
 	u32 i, n = 0;
-	int rc, ul_rc;
+	int rc, ul_rc = 0, usb_ul_rc = 0;
 
-	ul_rc = u60_wdi3_sync_wan_ul_qmi_notif();
-	if (ul_rc != 0) {
+	if (READ_ONCE(g_wdi3.pipes_active))
+		ul_rc = u60_wdi3_sync_wan_ul_qmi_notif();
+	if (READ_ONCE(g_usb_gsi.pipes_active))
+		usb_ul_rc = u60_usb_sync_wan_ul_qmi_notif();
+	if (ul_rc != 0 || usb_ul_rc != 0) {
 		mutex_lock(&g_wdi3.lock);
-		if (g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending &&
-		    !g_wdi3.qmi_ul_0x24_notified && g_wdi3.qmi_ul_retry_left > 0) {
+		if (g_wdi3.ipa && u60_any_offload_pipe_active() &&
+		    !g_wdi3.pm_suspending &&
+		    ((g_wdi3.pipes_active && !g_wdi3.qmi_ul_0x24_notified) ||
+		     (g_usb_gsi.pipes_active && !g_usb_gsi.qmi_ul_0x24_notified)) &&
+		    g_wdi3.qmi_ul_retry_left > 0) {
 			g_wdi3.qmi_ul_retry_left--;
 			schedule_delayed_work(&g_wdi3.qmi_ul_retry_work, 2 * HZ);
 		}
@@ -2926,7 +3157,7 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 
 	mutex_lock(&g_wdi3.lock);
 	ipa = g_wdi3.ipa;
-	if (!ipa || !g_wdi3.pipes_active) {
+	if (!ipa || !u60_any_offload_pipe_active()) {
 		mutex_unlock(&g_wdi3.lock);
 		kfree(rules);
 		return;
@@ -3076,17 +3307,29 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 {
 	struct ipa *ipa = g_wdi3.ipa;
 	bool evicted = false;
-	u8 rt_idx = 0;
+	u8 rt_idx = 0, dl_cnt_id;
 	u16 nat_idx = 0, indx_idx = 0;
 	u64 dl_rt_p = 0, dl_rt_b = 0;
 	int ret;
 
-	if (!ipa || !g_wdi3.pipes_active)
+	if (!ipa)
 		return -ENODEV;
+	if (c->is_usb) {
+		if (!g_usb_gsi.pipes_active)
+			return -ENODEV;
+	} else {
+		if (!g_wdi3.pipes_active)
+			return -ENODEV;
+	}
 
 	u60_wdi3_refresh_modem_ul_routes_locked();
-	if (!g_wdi3.qmi_ul_0x24_notified)
-		return -EAGAIN;
+	if (c->is_usb) {
+		if (!g_usb_gsi.qmi_ul_0x24_notified)
+			return -EAGAIN;
+	} else {
+		if (!g_wdi3.qmi_ul_0x24_notified)
+			return -EAGAIN;
+	}
 	if (!c->is_ipv6 && !g_wdi3.modem_v4_ul_valid)
 		return -EAGAIN;
 	if (c->is_ipv6 && !g_wdi3.modem_v6_ul_valid)
@@ -3096,8 +3339,12 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 						   &evicted))
 		return -ENOSPC;
 
-	ret = u60_wdi3_ensure_peer_dl_route_locked(ipa, c->sta_mac, c->ap_mac,
-						   &rt_idx);
+	if (c->is_usb)
+		ret = u60_usb_ensure_dl_route_locked(ipa, c->sta_mac, c->ap_mac,
+						     &rt_idx);
+	else
+		ret = u60_wdi3_ensure_peer_dl_route_locked(ipa, c->sta_mac,
+							   c->ap_mac, &rt_idx);
 	if (ret)
 		goto err_sync_evicted;
 
@@ -3145,9 +3392,13 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	u60_reset_fnr_single_counter_locked(ipa, c->ul_cnt_id);
 	c->last_ul_pkts = 0;
 	c->last_ul_bytes = 0;
-	(void)u60_wdi3_read_fnr_counter(
-		ipa, c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD : U60_CNT_DL_V4_OFFLOAD,
-		&dl_rt_p, &dl_rt_b);
+	if (c->is_usb)
+		dl_cnt_id = c->is_ipv6 ? U60_CNT_USB_DL_V6_OFFLOAD :
+					 U60_CNT_USB_DL_V4_OFFLOAD;
+	else
+		dl_cnt_id = c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD :
+					 U60_CNT_DL_V4_OFFLOAD;
+	(void)u60_wdi3_read_fnr_counter(ipa, dl_cnt_id, &dl_rt_p, &dl_rt_b);
 	c->last_dl_rt_pkts = dl_rt_p;
 	c->last_used_jiffies = get_jiffies_64();
 	c->hw_installed = true;
@@ -3157,7 +3408,15 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	else
 		g_wdi3.active_bi_v4_cnt++;
 
-	ret = u60_wdi3_commit_ep1_filters_locked(ipa);
+	if (c->is_usb) {
+		ret = u60_usb_commit_ep0_filters_locked(ipa);
+		if (!ret && evicted && g_wdi3.pipes_active)
+			(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+	} else {
+		ret = u60_wdi3_commit_ep1_filters_locked(ipa);
+		if (!ret && evicted && g_usb_gsi.pipes_active)
+			(void)u60_usb_commit_ep0_filters_locked(ipa);
+	}
 	if (ret) {
 		u60_wdi3_teardown_bi_conn_hw_locked(c, NULL);
 		if (evicted)
@@ -3170,7 +3429,10 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 
 err_sync_evicted:
 	if (evicted) {
-		(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+		if (g_wdi3.pipes_active)
+			(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+		if (g_usb_gsi.pipes_active)
+			(void)u60_usb_commit_ep0_filters_locked(ipa);
 		schedule_work(&g_wdi3.qmi_dl_work);
 	}
 	return ret;
@@ -3205,6 +3467,17 @@ static bool u60_wdi3_is_wan_ndev(const struct net_device *ndev)
 	if (!ndev)
 		return false;
 	return strcmp(ndev->name, "rmnet_data0") == 0;
+}
+
+static bool u60_is_usb_gsi_ndev(const struct net_device *ndev,
+				u8 out_dev_mac[ETH_ALEN])
+{
+	if (!ndev || !READ_ONCE(g_usb_gsi.pipes_active) ||
+	    READ_ONCE(g_usb_gsi.netdev) != ndev)
+		return false;
+	if (out_dev_mac && is_valid_ether_addr(ndev->dev_addr))
+		ether_addr_copy(out_dev_mac, ndev->dev_addr);
+	return true;
 }
 
 static void u60_apply_mangle32(u8 *buf, size_t buf_len, u32 offset,
@@ -3279,7 +3552,7 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 	u8 eth_buf[12] = {};
 	u8 wlan_bssid[ETH_ALEN] = {};
 	bool has_eth_mangle = false;
-	bool is_ipv6 = false, is_ul = false;
+	bool is_ipv6 = false, is_ul = false, is_usb = false;
 	struct iphdr ip4_post = {};
 	__be16 ports_post[2] = {};
 	__be32 priv_ip = 0, target_ip = 0, pub_ip = 0;
@@ -3373,7 +3646,8 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 	if (!out_dev)
 		return -EOPNOTSUPP;
 
-	if (u60_wdi3_is_wlan_ap_ndev(dev, wlan_bssid) &&
+	if ((u60_wdi3_is_wlan_ap_ndev(dev, wlan_bssid) ||
+	     (is_usb = u60_is_usb_gsi_ndev(dev, wlan_bssid))) &&
 	    u60_wdi3_is_wan_ndev(out_dev)) {
 		is_ul = true;
 		if (!is_ipv6) {
@@ -3395,10 +3669,12 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 				return -EOPNOTSUPP;
 		}
 	} else if (u60_wdi3_is_wan_ndev(dev) &&
-		   u60_wdi3_is_wlan_ap_ndev(out_dev, wlan_bssid)) {
+		   (u60_wdi3_is_wlan_ap_ndev(out_dev, wlan_bssid) ||
+		    (is_usb = u60_is_usb_gsi_ndev(out_dev, wlan_bssid)))) {
 		is_ul = false;
-		if (!has_eth_mangle || !is_valid_ether_addr(eth_buf) ||
-		    !u60_wdi3_has_authorized_peer_mac(eth_buf))
+		if (!has_eth_mangle || !is_valid_ether_addr(eth_buf))
+			return -EOPNOTSUPP;
+		if (!is_usb && !u60_wdi3_has_authorized_peer_mac(eth_buf))
 			return -EOPNOTSUPP;
 		if (!is_ipv6) {
 			target_ip = v4_m.key->src;
@@ -3422,11 +3698,15 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 		return -EOPNOTSUPP;
 	}
 
-	(void)u60_wdi3_sync_wan_ul_qmi_notif();
+	if (is_usb)
+		(void)u60_usb_sync_wan_ul_qmi_notif();
+	else
+		(void)u60_wdi3_sync_wan_ul_qmi_notif();
 
 	mutex_lock(&g_wdi3.lock);
 	g_wdi3.tc_ft_replace_calls++;
-	if (!g_wdi3.ipa || !g_wdi3.pipes_active) {
+	if (!g_wdi3.ipa ||
+	    (is_usb ? !g_usb_gsi.pipes_active : !g_wdi3.pipes_active)) {
 		mutex_unlock(&g_wdi3.lock);
 		return -ENODEV;
 	}
@@ -3452,7 +3732,8 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 			slot_idx = i;
 			break;
 		}
-		if (c->is_ipv6 != is_ipv6 || c->ip_proto != basic.key->ip_proto ||
+		if (c->is_ipv6 != is_ipv6 || c->is_usb != is_usb ||
+		    c->ip_proto != basic.key->ip_proto ||
 		    c->priv_port != priv_port || c->target_port != target_port)
 			continue;
 		if (!is_ipv6) {
@@ -3483,6 +3764,7 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 		memset(slot, 0, sizeof(*slot));
 		slot->slot_used = true;
 		slot->is_ipv6 = is_ipv6;
+		slot->is_usb = is_usb;
 		slot->ip_proto = basic.key->ip_proto;
 		slot->priv_port = priv_port;
 		slot->target_port = target_port;
@@ -3511,10 +3793,17 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 		slot->dl_ifindex = dev->ifindex;
 		slot->dl_seen = true;
 		ether_addr_copy(slot->sta_mac, eth_buf);
-		if (is_valid_ether_addr(wlan_bssid))
-			ether_addr_copy(slot->ap_mac, wlan_bssid);
-		else if (is_valid_ether_addr(eth_buf + 6))
-			ether_addr_copy(slot->ap_mac, eth_buf + 6);
+		if (is_usb) {
+			if (is_valid_ether_addr(eth_buf + 6))
+				ether_addr_copy(slot->ap_mac, eth_buf + 6);
+			else if (is_valid_ether_addr(wlan_bssid))
+				ether_addr_copy(slot->ap_mac, wlan_bssid);
+		} else {
+			if (is_valid_ether_addr(wlan_bssid))
+				ether_addr_copy(slot->ap_mac, wlan_bssid);
+			else if (is_valid_ether_addr(eth_buf + 6))
+				ether_addr_copy(slot->ap_mac, eth_buf + 6);
+		}
 		if (!is_ipv6) {
 			slot->v4.pub_ip = pub_ip;
 			slot->pub_port = pub_port;
@@ -3536,7 +3825,7 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 static int u60_wdi3_tc_ft_destroy(struct net_device *dev,
 				  struct flow_cls_offload *cls)
 {
-	bool need_commit = false;
+	bool need_commit = false, was_usb = false;
 	u32 i;
 
 	mutex_lock(&g_wdi3.lock);
@@ -3559,6 +3848,7 @@ static int u60_wdi3_tc_ft_destroy(struct net_device *dev,
 			continue;
 
 		g_wdi3.tc_ft_destroy_calls++;
+		was_usb = c->is_usb;
 		if (c->hw_installed)
 			u60_wdi3_teardown_bi_conn_hw_locked(c, &need_commit);
 		if (!c->ul_seen && !c->dl_seen)
@@ -3566,9 +3856,13 @@ static int u60_wdi3_tc_ft_destroy(struct net_device *dev,
 		break;
 	}
 
-	if (need_commit && g_wdi3.ipa && g_wdi3.pipes_active) {
-		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
-		schedule_work(&g_wdi3.qmi_dl_work);
+	if (need_commit && g_wdi3.ipa) {
+		if (was_usb && g_usb_gsi.pipes_active)
+			(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
+		else if (!was_usb && g_wdi3.pipes_active)
+			(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
+		if (u60_any_offload_pipe_active())
+			schedule_work(&g_wdi3.qmi_dl_work);
 	}
 	mutex_unlock(&g_wdi3.lock);
 	return 0;
@@ -3618,8 +3912,14 @@ static int u60_wdi3_tc_ft_stats(struct net_device *dev,
 			}
 		} else {
 			u64 cur_dl_p = 0, cur_dl_b = 0;
-			u8 dl_cid = c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD :
-						 U60_CNT_DL_V4_OFFLOAD;
+			u8 dl_cid;
+
+			if (c->is_usb)
+				dl_cid = c->is_ipv6 ? U60_CNT_USB_DL_V6_OFFLOAD :
+						      U60_CNT_USB_DL_V4_OFFLOAD;
+			else
+				dl_cid = c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD :
+						      U60_CNT_DL_V4_OFFLOAD;
 
 			if (u60_wdi3_read_fnr_counter(g_wdi3.ipa, dl_cid,
 						      &cur_dl_p, &cur_dl_b) &&
@@ -3628,7 +3928,8 @@ static int u60_wdi3_tc_ft_stats(struct net_device *dev,
 				if (c->ip_proto == IPPROTO_UDP ||
 				    (g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <= 1U) {
 					c->last_used_jiffies = get_jiffies_64();
-					u60_wdi3_touch_peer_activity(c->sta_mac);
+					if (!c->is_usb)
+						u60_wdi3_touch_peer_activity(c->sta_mac);
 				}
 			}
 		}
@@ -3793,7 +4094,7 @@ static void u60_wdi3_peer_purge_work_fn(struct work_struct *work)
 	for (i = 0; i < U60_WDI3_MAX_BI_CONNS; i++) {
 		struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
 
-		if (!c->slot_used)
+		if (!c->slot_used || c->is_usb)
 			continue;
 		if (purge_all ||
 		    (c->dl_seen && !u60_wdi3_has_authorized_peer_mac(c->sta_mac))) {
@@ -3806,7 +4107,7 @@ static void u60_wdi3_peer_purge_work_fn(struct work_struct *work)
 	}
 	if (changed && g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending)
 		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
-	if (bi_changed && g_wdi3.pipes_active && !g_wdi3.pm_suspending)
+	if (bi_changed && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending)
 		schedule_work(&g_wdi3.qmi_dl_work);
 	mutex_unlock(&g_wdi3.lock);
 }
@@ -5051,8 +5352,8 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		   (unsigned int)atomic_read(&g_wdi3.last_ethertype));
 	seq_printf(m, "last_pkt_len: %d\n", atomic_read(&g_wdi3.last_pkt_len));
 
-	if (g_wdi3.fnr_stats_ready && ipa && g_wdi3.pm_held && !g_wdi3.suspended) {
-		u64 p, b;
+	if (g_wdi3.fnr_stats_ready && ipa && u60_any_ipa_pm_held() && !g_wdi3.suspended) {
+		u64 p, b, up = 0, ub = 0;
 
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_UL_V4_EXC,
 						&hw_exc4_p, &hw_exc4_b);
@@ -5108,16 +5409,107 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 			   hw_ul6_b + g_wdi3.cum_ul_v6_bytes);
 		p = 0;
 		b = 0;
+		up = 0;
+		ub = 0;
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_V4_OFFLOAD, &p, &b);
-		seq_printf(m, "hw_fnr_dl_v4_offload: pkts=%llu bytes=%llu\n", p, b);
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V4_OFFLOAD, &up, &ub);
+		seq_printf(m, "hw_fnr_dl_v4_offload: pkts=%llu bytes=%llu\n",
+			   p + up, b + ub);
+		seq_printf(m, "usb_gsi_hw_dl_v4: pkts=%llu bytes=%llu\n", up, ub);
 		p = 0;
 		b = 0;
+		up = 0;
+		ub = 0;
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_V6_OFFLOAD, &p, &b);
-		seq_printf(m, "hw_fnr_dl_v6_offload: pkts=%llu bytes=%llu\n", p, b);
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V6_OFFLOAD, &up, &ub);
+		seq_printf(m, "hw_fnr_dl_v6_offload: pkts=%llu bytes=%llu\n",
+			   p + up, b + ub);
+		seq_printf(m, "usb_gsi_hw_dl_v6: pkts=%llu bytes=%llu\n", up, ub);
 		seq_printf(m, "hw_fnr_ul_v4_exc: pkts=%llu bytes=%llu\n",
 			   hw_exc4_p, hw_exc4_b);
 		seq_printf(m, "hw_fnr_ul_v6_exc: pkts=%llu bytes=%llu\n",
 			   hw_exc6_p, hw_exc6_b);
+		up = 0;
+		ub = 0;
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_UL_V4_EXC, &up, &ub);
+		seq_printf(m, "usb_gsi_hw_ul_v4_exc: pkts=%llu bytes=%llu\n", up, ub);
+		up = 0;
+		ub = 0;
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_UL_V6_EXC, &up, &ub);
+		seq_printf(m, "usb_gsi_hw_ul_v6_exc: pkts=%llu bytes=%llu\n", up, ub);
+	}
+
+	seq_printf(m, "usb_gsi_enabled: %d\n", ipa_u60_usb_gsi_enabled());
+	seq_printf(m, "usb_gsi_state: hw_conn=%d active=%d proto=%s netdev=%s maxp=%u speed=%u cdc_flt=0x%04x\n",
+		   READ_ONCE(g_usb_gsi.hw_connected),
+		   READ_ONCE(g_usb_gsi.pipes_active),
+		   g_usb_gsi.proto == IPA_U60_USB_GSI_RNDIS ? "RNDIS" :
+		   (g_usb_gsi.proto == IPA_U60_USB_GSI_ECM ? "ECM" : "NONE"),
+		   g_usb_gsi.netdev ? g_usb_gsi.netdev->name : "none",
+		   g_usb_gsi.ep_info.max_pkt_size, g_usb_gsi.ep_info.speed,
+		   READ_ONCE(g_usb_gsi.cdc_filter));
+	seq_printf(m, "usb_gsi_eps: in_ep=%u(rsc=%u,ev=%u) out_ep=%u(rsc=%u,ev=%u) host_mac=%pM dl_rt16=%d\n",
+		   g_usb_gsi.ep_info.in_epnum, g_usb_gsi.ep_info.in_rsc_idx,
+		   g_usb_gsi.tx_evt_ring_id,
+		   g_usb_gsi.ep_info.out_epnum, g_usb_gsi.ep_info.out_rsc_idx,
+		   g_usb_gsi.rx_evt_ring_id,
+		   g_usb_gsi.host_mac, g_usb_gsi.dl_rt_valid);
+	seq_printf(m, "usb_gsi_qmi_ul_0x24: notified=%d syncs=%llu last_cnt=%u last_rc=%d flt_commits=%llu\n",
+		   g_usb_gsi.qmi_ul_0x24_notified, g_usb_gsi.qmi_ul_0x24_syncs,
+		   g_usb_gsi.qmi_ul_0x24_last_cnt, g_usb_gsi.qmi_ul_0x24_last_rc,
+		   g_usb_gsi.flt_commits);
+	seq_printf(m, "usb_gsi_cpu_dp: rx_pkts=%lld rx_bytes=%lld rx_drops=%lld tx_pkts=%lld tx_bytes=%lld tx_drops=%lld tx_busy=%lld\n",
+		   (long long)atomic64_read(&g_usb_gsi.cpu_rx_pkts),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_rx_bytes),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_rx_drops),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_tx_pkts),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_tx_bytes),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_tx_drops),
+		   (long long)atomic64_read(&g_usb_gsi.cpu_tx_busy));
+	seq_printf(m, "usb_gsi_events: connects=%lld disconnects=%lld bus_resets=%lld pool_ready=%d\n",
+		   (long long)atomic64_read(&g_usb_gsi.connects),
+		   (long long)atomic64_read(&g_usb_gsi.disconnects),
+		   (long long)atomic64_read(&g_usb_gsi.bus_resets),
+		   g_usb_gsi.pool_ready);
+	if (ipa && g_usb_gsi.pipes_active && !g_wdi3.suspended) {
+		const struct reg *ch_reg = gsi_reg(&ipa->gsi, CH_C_CNTXT_0);
+		const struct reg *qos_reg = gsi_reg(&ipa->gsi, CH_C_QOS);
+		const struct reg *ev_reg = gsi_reg(&ipa->gsi, EV_CH_E_CNTXT_0);
+		u32 ch14_off = reg_n_offset(ch_reg, U60_USB_GSI_CH_RX);
+		u32 ch28_off = reg_n_offset(ch_reg, U60_USB_GSI_CH_TX);
+		u32 ch14 = ioread32(ipa->gsi.virt + ch14_off);
+		u32 ch28 = ioread32(ipa->gsi.virt + ch28_off);
+
+		seq_printf(m, "usb_gsi_ch14_out: cntxt0=0x%08x (state=%u qos=0x%08x rp=0x%08x wp=0x%08x)\n",
+			   ch14, reg_decode(ch_reg, CHSTATE, ch14),
+			   ioread32(ipa->gsi.virt + reg_n_offset(qos_reg, U60_USB_GSI_CH_RX)),
+			   ioread32(ipa->gsi.virt + ch14_off + 0x10),
+			   ioread32(ipa->gsi.virt + ch14_off + 0x18));
+		seq_printf(m, "usb_gsi_ch28_in: cntxt0=0x%08x (state=%u qos=0x%08x rp=0x%08x wp=0x%08x)\n",
+			   ch28, reg_decode(ch_reg, CHSTATE, ch28),
+			   ioread32(ipa->gsi.virt + reg_n_offset(qos_reg, U60_USB_GSI_CH_TX)),
+			   ioread32(ipa->gsi.virt + ch28_off + 0x10),
+			   ioread32(ipa->gsi.virt + ch28_off + 0x18));
+		if (g_usb_gsi.rx_evt_ring_id < ipa->gsi.evt_ring_count) {
+			u32 ev_off = reg_n_offset(ev_reg, g_usb_gsi.rx_evt_ring_id);
+			u32 ev0 = ioread32(ipa->gsi.virt + ev_off);
+
+			seq_printf(m, "usb_gsi_rx_ev%u: cntxt0=0x%08x (state=%u rp=0x%08x wp=0x%08x)\n",
+				   g_usb_gsi.rx_evt_ring_id, ev0,
+				   reg_decode(ev_reg, EV_CHSTATE, ev0),
+				   ioread32(ipa->gsi.virt + ev_off + 0x10),
+				   ioread32(ipa->gsi.virt + ev_off + 0x18));
+		}
+		if (g_usb_gsi.tx_evt_ring_id < ipa->gsi.evt_ring_count) {
+			u32 ev_off = reg_n_offset(ev_reg, g_usb_gsi.tx_evt_ring_id);
+			u32 ev0 = ioread32(ipa->gsi.virt + ev_off);
+
+			seq_printf(m, "usb_gsi_tx_ev%u: cntxt0=0x%08x (state=%u rp=0x%08x wp=0x%08x)\n",
+				   g_usb_gsi.tx_evt_ring_id, ev0,
+				   reg_decode(ev_reg, EV_CHSTATE, ev0),
+				   ioread32(ipa->gsi.virt + ev_off + 0x10),
+				   ioread32(ipa->gsi.virt + ev_off + 0x18));
+		}
 	}
 
 	if (ipa && g_wdi3.pipes_active && !g_wdi3.suspended) {
@@ -5268,8 +5660,8 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		(void)u60_wdi3_read_fnr_counter(ipa, c->ul_cnt_id, &p, &b);
 		if (!c->is_ipv6) {
 			seq_printf(m,
-				   "bi_v4[%d]: proto=%u %pI4:%u (pub %pI4:%u) <-> %pI4:%u sta=%pM rt=%u nat=%u/%u ul_id=%u dl_id=%u cnt=%u ul_pkts=%llu ul_bytes=%llu\n",
-				   i, c->ip_proto,
+				   "bi_v4[%d]: dev=%s proto=%u %pI4:%u (pub %pI4:%u) <-> %pI4:%u sta=%pM rt=%u nat=%u/%u ul_id=%u dl_id=%u cnt=%u ul_pkts=%llu ul_bytes=%llu\n",
+				   i, c->is_usb ? "usb" : "wifi", c->ip_proto,
 				   &c->v4.priv_ip, ntohs(c->priv_port),
 				   &c->v4.pub_ip, ntohs(c->pub_port),
 				   &c->v4.target_ip, ntohs(c->target_port),
@@ -5278,8 +5670,8 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 				   c->ul_rule_id, c->dl_rule_id, c->ul_cnt_id, p, b);
 		} else {
 			seq_printf(m,
-				   "bi_v6[%d]: proto=%u %pI6c:%u <-> %pI6c:%u sta=%pM rt=%u ul_id=%u dl_id=%u cnt=%u ul_pkts=%llu ul_bytes=%llu\n",
-				   i, c->ip_proto,
+				   "bi_v6[%d]: dev=%s proto=%u %pI6c:%u <-> %pI6c:%u sta=%pM rt=%u ul_id=%u dl_id=%u cnt=%u ul_pkts=%llu ul_bytes=%llu\n",
+				   i, c->is_usb ? "usb" : "wifi", c->ip_proto,
 				   &c->v6.sta_ip, ntohs(c->priv_port),
 				   &c->v6.target_ip, ntohs(c->target_port),
 				   c->sta_mac, c->ap_rt_idx,
@@ -5335,6 +5727,17 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		return -EFAULT;
 	buf[len] = '\0';
 
+	if (strncmp(buf, "usb_gsi ", 8) == 0) {
+		unsigned int en = 0;
+
+		if (sscanf(buf + 8, "%u", &en) != 1 || en > 1)
+			return -EINVAL;
+		WRITE_ONCE(u60_usb_gsi_enable, !!en);
+		if (!en)
+			ipa_u60_usb_gsi_quiesce_sync();
+		return (ssize_t)count;
+	}
+
 	if (strncmp(buf, "clear", 5) == 0) {
 		bool bi_changed = false;
 		u32 i;
@@ -5369,6 +5772,8 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		g_wdi3.active_ul_v6_cnt = 0;
 		if (g_wdi3.ipa && g_wdi3.pipes_active)
 			ret = u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
+		if (g_wdi3.ipa && g_usb_gsi.pipes_active)
+			ret = u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
 		if (bi_changed)
 			schedule_work(&g_wdi3.qmi_dl_work);
 		mutex_unlock(&g_wdi3.lock);
@@ -5637,6 +6042,10 @@ void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 	INIT_WORK(&g_wdi3.peer_purge_work, u60_wdi3_peer_purge_work_fn);
 	INIT_WORK(&g_wdi3.qmi_dl_work, u60_wdi3_qmi_dl_work_fn);
 	INIT_DELAYED_WORK(&g_wdi3.qmi_ul_retry_work, u60_wdi3_qmi_ul_retry_work_fn);
+	INIT_WORK(&g_usb_gsi.sm_work, u60_usb_gsi_sm_work_fn);
+	if (!g_usb_gsi.wq)
+		g_usb_gsi.wq = alloc_ordered_workqueue("u60_usb_gsi",
+						       WQ_HIGHPRI | WQ_MEM_RECLAIM);
 
 	mutex_lock(&g_wdi3.lock);
 	g_wdi3.ipa = ipa;
@@ -5662,10 +6071,21 @@ void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 							   &u60_wdi3_ctrl_fops);
 	(void)u60_wdi3_try_activate_locked();
 	mutex_unlock(&g_wdi3.lock);
+	if (READ_ONCE(g_usb_gsi.desired_active) && g_usb_gsi.wq)
+		queue_work(g_usb_gsi.wq, &g_usb_gsi.sm_work);
 }
 
 void ipa_u60_wdi3_on_ipa_teardown(struct ipa *ipa)
 {
+	ipa_u60_usb_gsi_quiesce_sync();
+	if (g_usb_gsi.wq) {
+		destroy_workqueue(g_usb_gsi.wq);
+		g_usb_gsi.wq = NULL;
+	}
+	mutex_lock(&g_usb_gsi.lock);
+	u60_usb_gsi_free_pool_locked(ipa);
+	mutex_unlock(&g_usb_gsi.lock);
+
 	if (READ_ONCE(g_wdi3.pm_nb_registered)) {
 		unregister_pm_notifier(&g_wdi3.pm_nb);
 		WRITE_ONCE(g_wdi3.pm_nb_registered, false);
@@ -5728,3 +6148,1577 @@ void ipa_u60_wdi3_resume(struct ipa *ipa)
 	(void)gsi_u60_wdi3_channel_start(&ipa->gsi, U60_WDI3_CH_RX);
 	WRITE_ONCE(g_wdi3.suspended, false);
 }
+
+/* ---------- 3. SDX75 DWC3 XDCI + IPAv6.0 USB GSI Hardware Offload ---------- */
+
+static int u60_usb_gsi_map_buf_pool_one(struct iommu_domain *usb_dom,
+					struct iommu_domain *ipa_dom,
+					unsigned long base_iova,
+					struct page **pages,
+					u32 n_pages)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < n_pages; i++) {
+		unsigned long iova = base_iova + ((unsigned long)i << PAGE_SHIFT);
+		phys_addr_t pa;
+
+		pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!pages[i]) {
+			ret = -ENOMEM;
+			goto err_unwind;
+		}
+		pa = page_to_phys(pages[i]);
+		ret = iommu_map(usb_dom, iova, pa, PAGE_SIZE,
+				IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE,
+				GFP_KERNEL);
+		if (ret) {
+			__free_page(pages[i]);
+			pages[i] = NULL;
+			goto err_unwind;
+		}
+		ret = iommu_map(ipa_dom, iova, pa, PAGE_SIZE,
+				IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE,
+				GFP_KERNEL);
+		if (ret) {
+			iommu_unmap(usb_dom, iova, PAGE_SIZE);
+			__free_page(pages[i]);
+			pages[i] = NULL;
+			goto err_unwind;
+		}
+	}
+	return 0;
+
+err_unwind:
+	while (i--) {
+		unsigned long iova = base_iova + ((unsigned long)i << PAGE_SHIFT);
+
+		iommu_unmap(ipa_dom, iova, PAGE_SIZE);
+		iommu_unmap(usb_dom, iova, PAGE_SIZE);
+		if (pages[i]) {
+			__free_page(pages[i]);
+			pages[i] = NULL;
+		}
+	}
+	return ret;
+}
+
+static void u60_usb_gsi_free_pool_locked(struct ipa *ipa)
+{
+	struct iommu_domain *usb_dom = NULL;
+	struct iommu_domain *ipa_dom = NULL;
+	u32 i;
+
+	if (g_usb_gsi.mapped_usb_sysdev)
+		usb_dom = iommu_get_domain_for_dev(g_usb_gsi.mapped_usb_sysdev);
+	if (ipa && ipa->dev)
+		ipa_dom = iommu_get_domain_for_dev(ipa->dev);
+
+	if (g_usb_gsi.gevnt2_page) {
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_GEVNT2_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.gevnt2_page);
+		g_usb_gsi.gevnt2_page = NULL;
+		g_usb_gsi.gevnt2_cpu = NULL;
+	}
+
+	if (g_usb_gsi.gevnt1_page) {
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_GEVNT1_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.gevnt1_page);
+		g_usb_gsi.gevnt1_page = NULL;
+		g_usb_gsi.gevnt1_cpu = NULL;
+	}
+
+	if (g_usb_gsi.dwc3_mmio_mapped && ipa_dom) {
+		iommu_unmap(ipa_dom, U60_DWC3_MMIO_PAGE_PA, PAGE_SIZE);
+		g_usb_gsi.dwc3_mmio_mapped = false;
+	}
+
+	if (g_usb_gsi.in_buf_pages) {
+		for (i = 0; i < U60_USB_BUF_POOL_PAGES; i++) {
+			unsigned long iova = U60_USB_IN_BUF_IOVA +
+					     ((unsigned long)i << PAGE_SHIFT);
+
+			if (!g_usb_gsi.in_buf_pages[i])
+				continue;
+			if (ipa_dom)
+				iommu_unmap(ipa_dom, iova, PAGE_SIZE);
+			if (usb_dom)
+				iommu_unmap(usb_dom, iova, PAGE_SIZE);
+			__free_page(g_usb_gsi.in_buf_pages[i]);
+		}
+		kvfree(g_usb_gsi.in_buf_pages);
+		g_usb_gsi.in_buf_pages = NULL;
+	}
+
+	if (g_usb_gsi.out_buf_pages) {
+		for (i = 0; i < U60_USB_BUF_POOL_PAGES; i++) {
+			unsigned long iova = U60_USB_OUT_BUF_IOVA +
+					     ((unsigned long)i << PAGE_SHIFT);
+
+			if (!g_usb_gsi.out_buf_pages[i])
+				continue;
+			if (ipa_dom)
+				iommu_unmap(ipa_dom, iova, PAGE_SIZE);
+			if (usb_dom)
+				iommu_unmap(usb_dom, iova, PAGE_SIZE);
+			__free_page(g_usb_gsi.out_buf_pages[i]);
+		}
+		kvfree(g_usb_gsi.out_buf_pages);
+		g_usb_gsi.out_buf_pages = NULL;
+	}
+
+	if (g_usb_gsi.in_trb_page) {
+		if (ipa_dom)
+			iommu_unmap(ipa_dom, U60_USB_IN_TRB_IOVA, PAGE_SIZE);
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_IN_TRB_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.in_trb_page);
+		g_usb_gsi.in_trb_page = NULL;
+		g_usb_gsi.in_trb_cpu = NULL;
+	}
+
+	if (g_usb_gsi.out_trb_page) {
+		if (ipa_dom)
+			iommu_unmap(ipa_dom, U60_USB_OUT_TRB_IOVA, PAGE_SIZE);
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_OUT_TRB_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.out_trb_page);
+		g_usb_gsi.out_trb_page = NULL;
+		g_usb_gsi.out_trb_cpu = NULL;
+	}
+
+	g_usb_gsi.mapped_usb_sysdev = NULL;
+	g_usb_gsi.pool_ready = false;
+}
+
+static int u60_usb_gsi_ensure_pool_locked(struct ipa *ipa,
+					  struct device *usb_sysdev)
+{
+	struct iommu_domain *usb_dom, *ipa_dom;
+	phys_addr_t pa;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct u60_xdci_trb) != 16);
+	BUILD_BUG_ON(sizeof(struct u60_rndis_pkt_hdr) != 44);
+
+	if (!ipa || !ipa->dev || !usb_sysdev)
+		return -EINVAL;
+	if (g_usb_gsi.pool_ready)
+		return 0;
+
+	usb_dom = iommu_get_domain_for_dev(usb_sysdev);
+	ipa_dom = iommu_get_domain_for_dev(ipa->dev);
+	if (!usb_dom || !ipa_dom) {
+		dev_err(ipa->dev,
+			"u60_usb_gsi: missing IOMMU domain (usb=%p ipa=%p)\n",
+			usb_dom, ipa_dom);
+		return -ENODEV;
+	}
+
+	/* Guard against any unexpected pre-existing IOVA collision */
+	if (iommu_iova_to_phys(usb_dom, U60_USB_OUT_TRB_IOVA) ||
+	    iommu_iova_to_phys(ipa_dom, U60_USB_OUT_TRB_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_OUT_BUF_IOVA) ||
+	    iommu_iova_to_phys(ipa_dom, U60_USB_OUT_BUF_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_IN_BUF_IOVA) ||
+	    iommu_iova_to_phys(ipa_dom, U60_USB_IN_BUF_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_GEVNT1_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_GEVNT2_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_GSI_DB_TX_PAGE_IOVA) ||
+	    iommu_iova_to_phys(usb_dom, U60_USB_GSI_DB_RX_PAGE_IOVA)) {
+		dev_err(ipa->dev,
+			"u60_usb_gsi: fixed 0x60000000..0x60303fff IOVA range busy!\n");
+		return -EBUSY;
+	}
+
+	g_usb_gsi.mapped_usb_sysdev = usb_sysdev;
+
+	/* 1. OUT TRB ring page @ 0x60000000 */
+	g_usb_gsi.out_trb_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!g_usb_gsi.out_trb_page)
+		return -ENOMEM;
+	pa = page_to_phys(g_usb_gsi.out_trb_page);
+	ret = iommu_map(usb_dom, U60_USB_OUT_TRB_IOVA, pa, PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		__free_page(g_usb_gsi.out_trb_page);
+		g_usb_gsi.out_trb_page = NULL;
+		return ret;
+	}
+	ret = iommu_map(ipa_dom, U60_USB_OUT_TRB_IOVA, pa, PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		iommu_unmap(usb_dom, U60_USB_OUT_TRB_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.out_trb_page);
+		g_usb_gsi.out_trb_page = NULL;
+		return ret;
+	}
+	g_usb_gsi.out_trb_cpu = page_address(g_usb_gsi.out_trb_page);
+
+	/* 2. IN TRB ring page @ 0x60010000 */
+	g_usb_gsi.in_trb_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!g_usb_gsi.in_trb_page) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+	pa = page_to_phys(g_usb_gsi.in_trb_page);
+	ret = iommu_map(usb_dom, U60_USB_IN_TRB_IOVA, pa, PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		__free_page(g_usb_gsi.in_trb_page);
+		g_usb_gsi.in_trb_page = NULL;
+		goto err_free;
+	}
+	ret = iommu_map(ipa_dom, U60_USB_IN_TRB_IOVA, pa, PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		iommu_unmap(usb_dom, U60_USB_IN_TRB_IOVA, PAGE_SIZE);
+		__free_page(g_usb_gsi.in_trb_page);
+		g_usb_gsi.in_trb_page = NULL;
+		goto err_free;
+	}
+	g_usb_gsi.in_trb_cpu = page_address(g_usb_gsi.in_trb_page);
+
+	/* 3. 1 MiB (64 * 16 KB) OUT & IN data buffer pools */
+	g_usb_gsi.out_buf_pages = kvcalloc(U60_USB_BUF_POOL_PAGES,
+					   sizeof(struct page *), GFP_KERNEL);
+	g_usb_gsi.in_buf_pages = kvcalloc(U60_USB_BUF_POOL_PAGES,
+					  sizeof(struct page *), GFP_KERNEL);
+	if (!g_usb_gsi.out_buf_pages || !g_usb_gsi.in_buf_pages) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	ret = u60_usb_gsi_map_buf_pool_one(usb_dom, ipa_dom,
+					   U60_USB_OUT_BUF_IOVA,
+					   g_usb_gsi.out_buf_pages,
+					   U60_USB_BUF_POOL_PAGES);
+	if (ret)
+		goto err_free;
+
+	ret = u60_usb_gsi_map_buf_pool_one(usb_dom, ipa_dom,
+					   U60_USB_IN_BUF_IOVA,
+					   g_usb_gsi.in_buf_pages,
+					   U60_USB_BUF_POOL_PAGES);
+	if (ret)
+		goto err_free;
+
+	/* 4. 1:1 map DWC3 global/device MMIO page 0x0a60c000 into SID 0x420 */
+	if (!iommu_iova_to_phys(ipa_dom, U60_DWC3_MMIO_PAGE_PA)) {
+		ret = iommu_map(ipa_dom, U60_DWC3_MMIO_PAGE_PA,
+				U60_DWC3_MMIO_PAGE_PA, PAGE_SIZE,
+				IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+				GFP_KERNEL);
+		if (ret) {
+			dev_err(ipa->dev,
+				"u60_usb_gsi: 1:1 map DWC3 MMIO 0x0a60c000 in 0x420 failed: %d\n",
+				ret);
+			goto err_free;
+		}
+		g_usb_gsi.dwc3_mmio_mapped = true;
+	}
+
+	/* 5. Map 32-bit SID 0x80 DWC3 GSI Event Buffers @ 0x60300000 & 0x60301000
+	 *    (matches stock 5.15 qcom,iommu-dma-addr-pool = <0x40000000 0x40000000>)
+	 */
+	g_usb_gsi.gevnt1_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!g_usb_gsi.gevnt1_page) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+	ret = iommu_map(usb_dom, U60_USB_GEVNT1_IOVA,
+			page_to_phys(g_usb_gsi.gevnt1_page), PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		__free_page(g_usb_gsi.gevnt1_page);
+		g_usb_gsi.gevnt1_page = NULL;
+		goto err_free;
+	}
+	g_usb_gsi.gevnt1_cpu = page_address(g_usb_gsi.gevnt1_page);
+
+	g_usb_gsi.gevnt2_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!g_usb_gsi.gevnt2_page) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+	ret = iommu_map(usb_dom, U60_USB_GEVNT2_IOVA,
+			page_to_phys(g_usb_gsi.gevnt2_page), PAGE_SIZE,
+			IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE, GFP_KERNEL);
+	if (ret) {
+		__free_page(g_usb_gsi.gevnt2_page);
+		g_usb_gsi.gevnt2_page = NULL;
+		goto err_free;
+	}
+	g_usb_gsi.gevnt2_cpu = page_address(g_usb_gsi.gevnt2_page);
+
+	g_usb_gsi.pool_ready = true;
+	dev_info(ipa->dev,
+		 "u60_usb_gsi: mapped 32-bit dual-SMMU (0x80+0x420) XDCI pool @ 0x60000000..0x60303fff + DWC3 MMIO 0x0a60c000\n");
+	return 0;
+
+err_free:
+	u60_usb_gsi_free_pool_locked(ipa);
+	return ret;
+}
+
+/*
+ * Silicon-exact SDX75 DWC3 XDCI TRB ring geometry (verified in stock_515_Image
+ * usb_gsi_ep_op 0xb762b0..0xb76850):
+ *  - OUT (66 TRBs @ 0x60000000): TRB[0] LINK_TRB(HWO=0) -> TRB[1],
+ *    TRB[1..64] NORMAL|CSP|ISP_IMI|IOC(0xc18, HWO=0),
+ *    TRB[65] LINK_TRB|HWO(0x81, bph=0x00a20000) -> TRB[0].
+ *  - IN  (130 TRBs @ 0x60010000): TRB[0..64] NORMAL|IOC(0x810, bpl=0),
+ *    TRB[65..128] NORMAL|IOC(0x810, bpl=buf_iova[i-65] seeded for GSI FW!),
+ *    TRB[129] LINK_TRB|HWO(0x81, bph=0x00a10000) -> TRB[0].
+ */
+static void u60_usb_gsi_init_trb_rings_locked(u32 buf_len)
+{
+	struct u60_xdci_trb *out_trbs = g_usb_gsi.out_trb_cpu;
+	struct u60_xdci_trb *in_trbs = g_usb_gsi.in_trb_cpu;
+	u32 i;
+
+	memset(out_trbs, 0, PAGE_SIZE);
+	out_trbs[0].bpl = cpu_to_le32(U60_USB_OUT_TRB_IOVA + 16U);
+	out_trbs[0].bph = 0;
+	out_trbs[0].size = 0;
+	out_trbs[0].ctrl = cpu_to_le32(0x00000080U); /* LINK_TRB, HWO=0 */
+
+	for (i = 1; i <= U60_USB_NUM_BUFS; i++) {
+		out_trbs[i].bpl = cpu_to_le32(U60_USB_OUT_BUF_IOVA +
+					      (i - 1U) * buf_len);
+		out_trbs[i].bph = 0;
+		out_trbs[i].size = cpu_to_le32(buf_len);
+		out_trbs[i].ctrl = cpu_to_le32(0x00000c18U);
+	}
+	out_trbs[65].bpl = cpu_to_le32(U60_USB_OUT_TRB_IOVA);
+	out_trbs[65].bph = cpu_to_le32((2U << 16) | 0x00a00000U);
+	out_trbs[65].size = 0;
+	out_trbs[65].ctrl = cpu_to_le32(0x00000081U); /* LINK_TRB | HWO */
+
+	memset(in_trbs, 0, PAGE_SIZE);
+	for (i = 0; i <= U60_USB_NUM_BUFS; i++) {
+		in_trbs[i].bpl = 0;
+		in_trbs[i].bph = 0;
+		in_trbs[i].size = 0;
+		in_trbs[i].ctrl = cpu_to_le32(0x00000810U);
+	}
+	for (i = 0; i < U60_USB_NUM_BUFS; i++) {
+		u32 idx = 65U + i;
+
+		in_trbs[idx].bpl = cpu_to_le32(U60_USB_IN_BUF_IOVA +
+					       i * buf_len);
+		in_trbs[idx].bph = 0;
+		in_trbs[idx].size = 0;
+		in_trbs[idx].ctrl = cpu_to_le32(0x00000810U);
+	}
+	in_trbs[129].bpl = cpu_to_le32(U60_USB_IN_TRB_IOVA);
+	in_trbs[129].bph = cpu_to_le32((1U << 16) | 0x00a00000U);
+	in_trbs[129].size = 0;
+	in_trbs[129].ctrl = cpu_to_le32(0x00000081U); /* LINK_TRB | HWO */
+
+	dma_wmb();
+}
+
+static void u60_usb_gsi_program_ipa_endpoints(struct ipa *ipa,
+					      enum ipa_u60_usb_gsi_proto proto)
+{
+	void __iomem *base = ipa->reg_virt;
+	const struct reg *reg;
+	bool is_rndis = (proto == IPA_U60_USB_GSI_RNDIS);
+
+	/* --- ep 0: USB_PROD (USB OUT -> IPA, GSI ch 14) --- */
+	reg = ipa_reg(ipa, ENDP_INIT_CFG);
+	iowrite32(0x00000200, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_NAT);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR);
+	iowrite32(is_rndis ? 0x00c8000eU : 0x0000000eU,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR_EXT);
+	iowrite32(is_rndis ? 0x0000004eU : 0x00000000U,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	iowrite32(((u32)g_wdi3.wan_mux_id & 0xffU) << 16,
+		  base + 0x101c + 0x100 * U60_USB_GSI_EP_RX);
+
+	reg = ipa_reg(ipa, ENDP_INIT_MODE);
+	iowrite32((U60_WDI3_EP_EXC << 4),
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_AGGR);
+	iowrite32(is_rndis ? 0x00000012U : 0x00000000U,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_DEAGGR);
+	iowrite32(is_rndis ? 0x200048ecU : 0x00000000U,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_RSRC_GRP);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_SEQ);
+	iowrite32(0x00000004, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_DRBIP_CFG);
+	iowrite32(0x00000003, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	reg = ipa_reg(ipa, ENDP_STATUS);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_RX));
+
+	iowrite32(0x00000000, base + 0x105c + 0x100 * U60_USB_GSI_EP_RX);
+
+	/* --- ep 36: USB_CONS (IPA -> USB IN, GSI ch 28) --- */
+	reg = ipa_reg(ipa, ENDP_INIT_CFG);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR);
+	iowrite32(is_rndis ? 0x00c9c03aU : 0x0000000eU,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR_EXT);
+	iowrite32(is_rndis ? 0x0000084eU : 0x00000000U,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR_METADATA_MASK);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_AGGR);
+	iowrite32(is_rndis ? 0x001ea1d1U : 0x00000000U,
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HOL_BLOCK_TIMER);
+	iowrite32(0x0000011f, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HOL_BLOCK_EN);
+	iowrite32(0x00000001, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_RSRC_GRP);
+	iowrite32(0x00000001, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	reg = ipa_reg(ipa, ENDP_STATUS);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_TX));
+
+	iowrite32(0x00000000, base + 0x1060 + 0x100 * U60_USB_GSI_EP_TX);
+
+	/* --- ep 9: AP_LAN_TX (CPU -> IPA_DMA -> ep 36, GSI ch 18) --- */
+	reg = ipa_reg(ipa, ENDP_INIT_HDR);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_LAN_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_HDR_EXT);
+	iowrite32(0x00000000, base + reg_n_offset(reg, U60_USB_GSI_EP_LAN_TX));
+
+	reg = ipa_reg(ipa, ENDP_INIT_MODE);
+	iowrite32(reg_encode(reg, ENDP_MODE, IPA_DMA) |
+		  reg_encode(reg, DEST_PIPE_INDEX, U60_USB_GSI_EP_TX),
+		  base + reg_n_offset(reg, U60_USB_GSI_EP_LAN_TX));
+}
+
+/*
+ * Double-buffered 64-bit IPv4 + IPv6 filter compiler for EP 0 (USB_PROD, slot 0).
+ * Caller holds g_wdi3.lock.
+ */
+static int u60_usb_commit_ep0_filters_locked(struct ipa *ipa)
+{
+	const struct ipa_mem *v4_mem = ipa_mem_find(ipa, IPA_MEM_V4_FILTER);
+	const struct ipa_mem *v6_mem = ipa_mem_find(ipa, IPA_MEM_V6_FILTER);
+	struct gsi_trans *trans;
+	u8 next_bank;
+	void *bank_virt;
+	dma_addr_t bank_dma, v4_rule_dma, v6_rule_dma, ptrs_dma;
+	__le64 *v4_p, *v6_p, *ptrs;
+	u8 v4_cnt_exc, v6_cnt_exc;
+	u32 ep0_slot, i;
+	int ret, pm_ret;
+	bool need_temp_pm = false;
+
+	if (!ipa || !v4_mem || !v6_mem ||
+	    !(ipa->filtered & BIT_ULL(U60_USB_GSI_EP_RX)))
+		return -EINVAL;
+
+	if (!u60_any_ipa_pm_held()) {
+		pm_ret = pm_runtime_get_sync(ipa->dev);
+		if (pm_ret < 0) {
+			pm_runtime_put_noidle(ipa->dev);
+			return pm_ret;
+		}
+		need_temp_pm = true;
+	}
+
+	ret = u60_wdi3_ensure_rule_workspace_locked(ipa);
+	if (ret)
+		goto out_pm;
+
+	(void)u60_wdi3_ensure_fnr_base_regs_locked(ipa);
+
+	next_bank = g_usb_gsi.active_bank ^ 1U;
+	bank_virt = g_wdi3.rule_virt + U60_USB_BANK0_OFF +
+		    (size_t)next_bank * U60_WDI3_BANK_STRIDE;
+	bank_dma = g_wdi3.rule_dma + U60_USB_BANK0_OFF +
+		   (dma_addr_t)next_bank * U60_WDI3_BANK_STRIDE;
+	memset(bank_virt, 0, U60_WDI3_BANK_STRIDE);
+
+	v4_p = bank_virt + U60_WDI3_BANK_V4_OFF;
+	v4_rule_dma = bank_dma + U60_WDI3_BANK_V4_OFF;
+	v6_p = bank_virt + U60_WDI3_BANK_V6_OFF;
+	v6_rule_dma = bank_dma + U60_WDI3_BANK_V6_OFF;
+
+	v4_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_USB_UL_V4_EXC : 0;
+	v6_cnt_exc = g_wdi3.fnr_stats_ready ? U60_CNT_USB_UL_V6_EXC : 0;
+
+	/* 0. Priority-1 TCP FIN/SYN/RST exception rules -> EP 46 */
+	v4_p = u60_emit_tcp_ctrl_exc_rules(v4_p, v4_cnt_exc,
+					   U60_RULE_ID_USB_TCP_CTRL_V4_BASE);
+	v6_p = u60_emit_tcp_ctrl_exc_rules(v6_p, v6_cnt_exc,
+					   U60_RULE_ID_USB_TCP_CTRL_V6_BASE);
+
+	/* 1. Active USB IPv4 UL 5-tuple offload rules -> DDR SRC_NAT -> EP 27 */
+	if (g_wdi3.modem_v4_ul_valid) {
+		u32 emitted4 = 0;
+		bool has_q6_v4_rid = (g_wdi3.modem_v4_ul_rule_id >= 0x300U &&
+				      g_wdi3.modem_v4_ul_rule_id < 0x3ffU);
+
+		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted4 < 146U; i++) {
+			struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
+			struct ipa_u60_ul_flow_spec sp = {};
+			u16 rid;
+			u8 cid;
+
+			if (!c->slot_used || !c->hw_installed || c->is_ipv6 ||
+			    !c->is_usb)
+				continue;
+			rid = has_q6_v4_rid ? g_wdi3.modem_v4_ul_rule_id : c->ul_rule_id;
+			c->ul_rule_id = rid;
+			sp.is_ipv6 = false;
+			sp.ip_proto = c->ip_proto;
+			sp.v4.saddr = c->v4.priv_ip;
+			sp.v4.daddr = c->v4.target_ip;
+			sp.sport = c->priv_port;
+			sp.dport = c->target_port;
+			cid = g_wdi3.fnr_stats_ready ? c->ul_cnt_id : 0;
+			v4_p = u60_emit_ipv4_5tuple_rule(v4_p, &sp,
+							 g_wdi3.modem_v4_ul_rt_idx,
+							 cid, 10, rid,
+							 U60_FLT_ACT_PASS_TO_SRC_NAT,
+							 g_wdi3.ul_v4_pdn_idx,
+							 false);
+			emitted4++;
+		}
+	}
+
+	/* 2. Active USB IPv6 UL 5-tuple offload rules -> Modem UL route -> EP 27 */
+	if (g_wdi3.modem_v6_ul_valid) {
+		u32 emitted6 = 0;
+		bool has_q6_v6_rid = (g_wdi3.modem_v6_ul_rule_id >= 0x300U &&
+				      g_wdi3.modem_v6_ul_rule_id < 0x3ffU);
+
+		for (i = 0; i < U60_WDI3_MAX_BI_CONNS && emitted6 < 154U; i++) {
+			struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
+			struct ipa_u60_ul_flow_spec sp = {};
+			u16 rid;
+			u8 cid;
+
+			if (!c->slot_used || !c->hw_installed || !c->is_ipv6 ||
+			    !c->is_usb)
+				continue;
+			rid = has_q6_v6_rid ? g_wdi3.modem_v6_ul_rule_id : c->ul_rule_id;
+			c->ul_rule_id = rid;
+			sp.is_ipv6 = true;
+			sp.ip_proto = c->ip_proto;
+			sp.v6.saddr = c->v6.sta_ip;
+			sp.v6.daddr = c->v6.target_ip;
+			sp.sport = c->priv_port;
+			sp.dport = c->target_port;
+			cid = g_wdi3.fnr_stats_ready ? c->ul_cnt_id : 0;
+			v6_p = u60_emit_ipv6_5tuple_rule(v6_p, &sp,
+							 g_wdi3.modem_v6_ul_rt_idx,
+							 cid, 10, rid,
+							 U60_FLT_ACT_PASS_TO_ROUTING,
+							 false);
+			emitted6++;
+		}
+	}
+
+	/* 3. Priority-255 catch-all Exception rule -> EP 46 + 0ULL terminator */
+	v4_p[0] = cpu_to_le64(u60_ipa55_flt_hdr_pack(U60_FLT_EQ_OFFSET_MEQ32_0,
+						     0, v4_cnt_exc, 255,
+						     U60_RULE_ID_USB_EXC_V4,
+						     U60_FLT_ACT_PASS_TO_EXCEPTION,
+						     0, true));
+	v4_p[1] = 0;
+	v4_p[2] = 0;
+	v4_p[3] = 0;
+
+	v6_p[0] = cpu_to_le64(u60_ipa55_flt_hdr_pack(U60_FLT_EQ_OFFSET_MEQ32_0,
+						     0, v6_cnt_exc, 255,
+						     U60_RULE_ID_USB_EXC_V6,
+						     U60_FLT_ACT_PASS_TO_EXCEPTION,
+						     0, true));
+	v6_p[1] = 0;
+	v6_p[2] = 0;
+	v6_p[3] = 0;
+
+	ptrs = g_wdi3.rule_virt + U60_USB_PTRS_OFF + (next_bank * 16U);
+	ptrs_dma = g_wdi3.rule_dma + U60_USB_PTRS_OFF + (next_bank * 16U);
+	ptrs[0] = cpu_to_le64(v4_rule_dma);
+	ptrs[1] = cpu_to_le64(v6_rule_dma);
+	dma_wmb();
+
+	ep0_slot = hweight64(ipa->filtered & (BIT_ULL(U60_USB_GSI_EP_RX) - 1ULL));
+
+	trans = ipa_cmd_trans_alloc(ipa, 2);
+	if (!trans) {
+		ret = -EBUSY;
+		goto out_pm;
+	}
+
+	ipa_cmd_dma_shared_mem_add(trans,
+				   v4_mem->offset + (1 + ep0_slot) * sizeof(__le64),
+				   sizeof(__le64), ptrs_dma, true);
+	ipa_cmd_dma_shared_mem_add(trans,
+				   v6_mem->offset + (1 + ep0_slot) * sizeof(__le64),
+				   sizeof(__le64), ptrs_dma + sizeof(__le64), true);
+	gsi_trans_commit_wait(trans);
+
+	ret = ipa_table_hash_flush(ipa);
+	if (!ret) {
+		g_usb_gsi.active_bank = next_bank;
+		g_usb_gsi.flt_commits++;
+	}
+
+out_pm:
+	if (need_temp_pm)
+		pm_runtime_put_autosuspend(ipa->dev);
+	return ret;
+}
+
+/*
+ * Program dedicated AP DL route slot 16 -> EP 36 (USB_CONS -> GSI ch 28 -> DWC3 IN):
+ *  - ECM:   14-byte 802.3 Ethernet II header @ IPA_MEM_AP_HEADER + 512 (+0 v4, +64 v6)
+ *  - RNDIS: 58-byte (44B RNDIS_MSG_PACKET template + 14B Ethernet II) @ +512 (+0 v4, +64 v6)
+ */
+static int u60_usb_ensure_dl_route_locked(struct ipa *ipa,
+					  const u8 host_mac[ETH_ALEN],
+					  const u8 dev_mac[ETH_ALEN],
+					  u8 *out_rt_idx)
+{
+	const struct ipa_mem *mdm_hdr = ipa_mem_find(ipa, IPA_MEM_MODEM_HEADER);
+	const struct ipa_mem *ap_hdr = ipa_mem_find(ipa, IPA_MEM_AP_HEADER);
+	const struct ipa_mem *v4_rt = ipa_mem_find(ipa, IPA_MEM_V4_ROUTE);
+	const struct ipa_mem *v6_rt = ipa_mem_find(ipa, IPA_MEM_V6_ROUTE);
+	enum ipa_u60_usb_gsi_proto proto = READ_ONCE(g_usb_gsi.proto);
+	struct net_device *ndev = READ_ONCE(g_usb_gsi.netdev);
+	struct gsi_trans *trans;
+	u8 eff_dev_mac[ETH_ALEN];
+	u32 v4_hdr_words, v6_hdr_words, eth_off;
+	u8 *hdr_stage;
+	dma_addr_t hdr_stage_dma, v4_rule_dma, v6_rule_dma, ptr_dma;
+	__le64 *v4_rule, *v6_rule, *ptrs;
+	int ret;
+
+	if (!ipa || !mdm_hdr || !ap_hdr || !v4_rt || !v6_rt ||
+	    !is_valid_ether_addr(host_mac) ||
+	    (proto != IPA_U60_USB_GSI_ECM && proto != IPA_U60_USB_GSI_RNDIS))
+		return -EINVAL;
+
+	if (dev_mac && is_valid_ether_addr(dev_mac))
+		ether_addr_copy(eff_dev_mac, dev_mac);
+	else if (ndev && is_valid_ether_addr(ndev->dev_addr))
+		ether_addr_copy(eff_dev_mac, ndev->dev_addr);
+	else
+		return -ENOENT;
+
+	if (g_usb_gsi.dl_rt_valid &&
+	    g_usb_gsi.dl_rt_proto == proto &&
+	    ether_addr_equal(g_usb_gsi.dl_rt_host_mac, host_mac) &&
+	    ether_addr_equal(g_usb_gsi.dl_rt_dev_mac, eff_dev_mac)) {
+		if (out_rt_idx)
+			*out_rt_idx = U60_AP_USB_DL_RT_IDX;
+		return 0;
+	}
+
+	if (U60_AP_USB_DL_RT_IDX >= ipa->route_count ||
+	    U60_USB_AP_HDR_OFF + 128U > ap_hdr->size)
+		return -ENOSPC;
+
+	ret = u60_wdi3_ensure_rule_workspace_locked(ipa);
+	if (ret)
+		return ret;
+	(void)u60_wdi3_ensure_fnr_base_regs_locked(ipa);
+
+	hdr_stage = g_wdi3.rule_virt + U60_USB_DL_HDR_OFF;
+	hdr_stage_dma = g_wdi3.rule_dma + U60_USB_DL_HDR_OFF;
+	memset(hdr_stage, 0, 128);
+
+	eth_off = (proto == IPA_U60_USB_GSI_RNDIS) ?
+		  sizeof(struct u60_rndis_pkt_hdr) : 0U;
+
+	if (proto == IPA_U60_USB_GSI_RNDIS) {
+		struct u60_rndis_pkt_hdr *rh4 = (struct u60_rndis_pkt_hdr *)(hdr_stage + 0);
+		struct u60_rndis_pkt_hdr *rh6 = (struct u60_rndis_pkt_hdr *)(hdr_stage + 64);
+
+		rh4->msg_type = cpu_to_le32(1U);
+		rh4->msg_len = cpu_to_le32(sizeof(struct u60_rndis_pkt_hdr));
+		rh4->data_offset = cpu_to_le32(36U);
+
+		rh6->msg_type = cpu_to_le32(1U);
+		rh6->msg_len = cpu_to_le32(sizeof(struct u60_rndis_pkt_hdr));
+		rh6->data_offset = cpu_to_le32(36U);
+	}
+
+	/* IPv4 header @ +0 */
+	ether_addr_copy(hdr_stage + eth_off + 0, host_mac);
+	ether_addr_copy(hdr_stage + eth_off + 6, eff_dev_mac);
+	hdr_stage[eth_off + 12] = 0x08;
+	hdr_stage[eth_off + 13] = 0x00;
+
+	/* IPv6 header @ +64 */
+	ether_addr_copy(hdr_stage + 64 + eth_off + 0, host_mac);
+	ether_addr_copy(hdr_stage + 64 + eth_off + 6, eff_dev_mac);
+	hdr_stage[64 + eth_off + 12] = 0x86;
+	hdr_stage[64 + eth_off + 13] = 0xdd;
+
+	v4_hdr_words = (mdm_hdr->size + U60_USB_AP_HDR_OFF) >> 2;
+	v6_hdr_words = (mdm_hdr->size + U60_USB_AP_HDR_OFF + 64U) >> 2;
+
+	v4_rule = g_wdi3.rule_virt + U60_USB_DL_RT_RULES_OFF;
+	v4_rule_dma = g_wdi3.rule_dma + U60_USB_DL_RT_RULES_OFF;
+	v6_rule = g_wdi3.rule_virt + U60_USB_DL_RT_RULES_OFF + 128U;
+	v6_rule_dma = g_wdi3.rule_dma + U60_USB_DL_RT_RULES_OFF + 128U;
+	memset(v4_rule, 0, 64);
+	memset(v6_rule, 0, 64);
+
+	v4_rule[0] = cpu_to_le64(u60_ipa55_rt_hdr_pack(
+		U60_FLT_EQ_OFFSET_MEQ32_0, U60_USB_GSI_EP_TX,
+		g_wdi3.fnr_stats_ready ? U60_CNT_USB_DL_V4_OFFLOAD : 0,
+		10, U60_RULE_ID_USB_DL_RT_V4,
+		(u16)v4_hdr_words, false, false, false));
+	v6_rule[0] = cpu_to_le64(u60_ipa55_rt_hdr_pack(
+		U60_FLT_EQ_OFFSET_MEQ32_0, U60_USB_GSI_EP_TX,
+		g_wdi3.fnr_stats_ready ? U60_CNT_USB_DL_V6_OFFLOAD : 0,
+		10, U60_RULE_ID_USB_DL_RT_V6,
+		(u16)v6_hdr_words, false, false, false));
+
+	ptrs = g_wdi3.rule_virt + U60_USB_DL_RT_PTRS_OFF;
+	ptr_dma = g_wdi3.rule_dma + U60_USB_DL_RT_PTRS_OFF;
+	ptrs[0] = cpu_to_le64(v4_rule_dma);
+	ptrs[1] = cpu_to_le64(v6_rule_dma);
+	dma_wmb();
+
+	trans = ipa_cmd_trans_alloc(ipa, 3);
+	if (!trans)
+		return -EBUSY;
+
+	ipa_cmd_dma_shared_mem_add(trans, ap_hdr->offset + U60_USB_AP_HDR_OFF,
+				   128U, hdr_stage_dma, true);
+	ipa_cmd_dma_shared_mem_add(trans,
+				   v4_rt->offset + U60_AP_USB_DL_RT_IDX * sizeof(__le64),
+				   sizeof(__le64), ptr_dma, true);
+	ipa_cmd_dma_shared_mem_add(trans,
+				   v6_rt->offset + U60_AP_USB_DL_RT_IDX * sizeof(__le64),
+				   sizeof(__le64), ptr_dma + sizeof(__le64), true);
+	gsi_trans_commit_wait(trans);
+
+	ret = ipa_table_hash_flush(ipa);
+	if (ret)
+		return ret;
+
+	ether_addr_copy(g_usb_gsi.dl_rt_host_mac, host_mac);
+	ether_addr_copy(g_usb_gsi.dl_rt_dev_mac, eff_dev_mac);
+	g_usb_gsi.dl_rt_proto = proto;
+	g_usb_gsi.dl_rt_valid = true;
+
+	dev_info(ipa->dev,
+		 "u60_usb_gsi: programmed AP DL %s route rt_idx=%u host=%pM dev=%pM -> ep%u\n",
+		 proto == IPA_U60_USB_GSI_RNDIS ? "RNDIS-58B" : "ECM-14B",
+		 U60_AP_USB_DL_RT_IDX, host_mac, eff_dev_mac, U60_USB_GSI_EP_TX);
+	if (out_rt_idx)
+		*out_rt_idx = U60_AP_USB_DL_RT_IDX;
+	return 0;
+}
+
+static int u60_usb_sync_wan_ul_qmi_notif(void)
+{
+	u32 rule_ids[64];
+	u32 i, n = 0;
+	u64 sig = 1469598103934665603ULL;
+	struct ipa *ipa;
+	u8 mux_id;
+	u16 v4_rid, v6_rid;
+	int rc;
+
+	mutex_lock(&g_wdi3.lock);
+	ipa = g_wdi3.ipa;
+	if (!ipa || !g_usb_gsi.pipes_active || g_wdi3.pm_suspending) {
+		mutex_unlock(&g_wdi3.lock);
+		return -ENODEV;
+	}
+
+	u60_wdi3_refresh_modem_ul_routes_locked();
+	mux_id = g_wdi3.wan_mux_id;
+	v4_rid = g_wdi3.modem_v4_ul_rule_id;
+	v6_rid = g_wdi3.modem_v6_ul_rule_id;
+
+	u60_push_unique_q6_rule_id(rule_ids, &n, ARRAY_SIZE(rule_ids), v4_rid);
+	u60_push_unique_q6_rule_id(rule_ids, &n, ARRAY_SIZE(rule_ids), v6_rid);
+
+	for (i = 0; i < g_wdi3.qmi_0x23_spec_cnt; i++) {
+		const struct u60_qmi_ul_spec_record *r = &g_wdi3.qmi_0x23_specs[i];
+
+		if (r->valid && r->meta_val != 0x89abcdefU &&
+		    (r->mux_id == mux_id || r->mux_id == 0))
+			u60_push_unique_q6_rule_id(rule_ids, &n,
+						   ARRAY_SIZE(rule_ids),
+						   r->rule_id);
+	}
+	for (i = 0; i < g_wdi3.ep2_hw_spec_cnt; i++) {
+		const struct u60_qmi_ul_spec_record *r = &g_wdi3.ep2_hw_specs[i];
+
+		if (r->valid && r->has_meta && r->mux_id == mux_id)
+			u60_push_unique_q6_rule_id(rule_ids, &n,
+						   ARRAY_SIZE(rule_ids),
+						   r->rule_id);
+	}
+
+	if (!n) {
+		mutex_unlock(&g_wdi3.lock);
+		return -EAGAIN;
+	}
+
+	sig = (sig ^ mux_id) * 1099511628211ULL;
+	sig = (sig ^ n) * 1099511628211ULL;
+	for (i = 0; i < n; i++)
+		sig = (sig ^ rule_ids[i]) * 1099511628211ULL;
+
+	if (g_usb_gsi.qmi_ul_0x24_notified && g_usb_gsi.qmi_ul_0x24_sig == sig) {
+		mutex_unlock(&g_wdi3.lock);
+		return 0;
+	}
+	mutex_unlock(&g_wdi3.lock);
+
+	rc = ipa_u60_qmi_notify_wan_ul_fltr_installed(ipa, U60_USB_GSI_EP_RX,
+						      U60_WDI3_EP_MODEM_UL,
+						      mux_id, rule_ids, n);
+
+	mutex_lock(&g_wdi3.lock);
+	g_usb_gsi.qmi_ul_0x24_last_cnt = n;
+	g_usb_gsi.qmi_ul_0x24_last_rc = rc;
+	g_usb_gsi.qmi_ul_0x24_syncs++;
+	if (!rc) {
+		g_usb_gsi.qmi_ul_0x24_notified = true;
+		g_usb_gsi.qmi_ul_0x24_sig = sig;
+		if (g_wdi3.ipa)
+			dev_info(g_wdi3.ipa->dev,
+				 "u60_usb_gsi: registered WAN UL pipe=%u->emb=%u mux=%u q6_rules=%u via QMI 0x24\n",
+				 U60_USB_GSI_EP_RX, U60_WDI3_EP_MODEM_UL,
+				 mux_id, n);
+	}
+	mutex_unlock(&g_wdi3.lock);
+	return rc;
+}
+
+static bool u60_usb_gsi_check_gen_valid(void *ctx)
+{
+	u64 want_gen = *(const u64 *)ctx;
+
+	return READ_ONCE(g_usb_gsi.desired_active) &&
+	       READ_ONCE(g_usb_gsi.desired_gen) == want_gen;
+}
+
+static void u60_usb_gsi_purge_usb_flows_locked(void)
+{
+	bool bi_changed = false;
+	u32 i;
+
+	mutex_lock(&g_wdi3.lock);
+	for (i = 0; i < U60_WDI3_MAX_BI_CONNS; i++) {
+		struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
+
+		if (!c->slot_used || !c->is_usb)
+			continue;
+		if (c->hw_installed)
+			u60_wdi3_teardown_bi_conn_hw_locked(c, &bi_changed);
+		memset(c, 0, sizeof(*c));
+	}
+	g_usb_gsi.dl_rt_valid = false;
+	if (g_wdi3.ipa && g_usb_gsi.pm_held && !g_wdi3.suspended)
+		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
+	if (bi_changed && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending)
+		schedule_work(&g_wdi3.qmi_dl_work);
+	mutex_unlock(&g_wdi3.lock);
+}
+
+static void u60_usb_gsi_teardown_hw_locked(void)
+{
+	struct ipa *ipa = READ_ONCE(g_wdi3.ipa);
+	struct ipa_endpoint *lan_tx_ep;
+	bool skip_endxfer = READ_ONCE(g_usb_gsi.bus_reset_seen);
+
+	if (!g_usb_gsi.hw_connected &&
+	    g_usb_gsi.rx_evt_ring_id == U32_MAX &&
+	    g_usb_gsi.tx_evt_ring_id == U32_MAX &&
+	    !g_usb_gsi.pm_held)
+		return;
+
+	WRITE_ONCE(g_usb_gsi.pipes_active, false);
+
+	/*
+	 * 1. Cut off 5G DL->USB route 16 & arm 0-tick HOLB drop + AGGR_FORCE_CLOSE
+	 *    on ep 36 BEFORE stopping DWC3 / GSI ch 28 so IPA drains any queued DL
+	 *    packets immediately instead of stalling ch 28 on missing Bulk IN tokens!
+	 */
+	u60_usb_gsi_purge_usb_flows_locked();
+	if (ipa && g_usb_gsi.pm_held && !g_wdi3.suspended) {
+		const struct reg *ht_reg = ipa_reg(ipa, ENDP_INIT_HOL_BLOCK_TIMER);
+		const struct reg *he_reg = ipa_reg(ipa, ENDP_INIT_HOL_BLOCK_EN);
+		const struct reg *fc_reg = ipa_reg(ipa, AGGR_FORCE_CLOSE);
+
+		if (ht_reg)
+			iowrite32(0x00000000U,
+				  ipa->reg_virt +
+				  reg_n_offset(ht_reg, U60_USB_GSI_EP_TX));
+		if (he_reg)
+			iowrite32(0x00000001U,
+				  ipa->reg_virt +
+				  reg_n_offset(he_reg, U60_USB_GSI_EP_TX));
+		if (fc_reg)
+			iowrite32(BIT(U60_USB_GSI_EP_TX % 32),
+				  ipa->reg_virt +
+				  reg_n_offset(fc_reg, U60_USB_GSI_EP_TX / 32));
+		usleep_range(1000, 1500);
+	}
+
+	/* 2. Block QSCRATCH doorbells & stop DWC3 endpoints if still armed */
+	if (g_usb_gsi.gadget)
+		dwc3_u60_gsi_stop_transfers_atomic(g_usb_gsi.gadget,
+						   g_usb_gsi.in_ep,
+						   g_usb_gsi.out_ep,
+						   skip_endxfer);
+
+	if (ipa) {
+		/* 3. Disable CPU->USB DMA pipe (AP_LAN_TX, ep 9 / ch 18) */
+		lan_tx_ep = ipa->name_map[IPA_ENDPOINT_AP_LAN_TX];
+		if (lan_tx_ep)
+			ipa_endpoint_disable_one(lan_tx_ep);
+
+		/* 4. Stop, reset (including STOP_IN_PROC->ALLOCATED) & deallocate GSI XDCI channels */
+		if (g_usb_gsi.rx_evt_ring_id != U32_MAX) {
+			gsi_u60_xdci_channel_teardown(&ipa->gsi,
+						      U60_USB_GSI_CH_RX,
+						      g_usb_gsi.rx_evt_ring_id);
+			g_usb_gsi.rx_evt_ring_id = U32_MAX;
+		}
+		if (g_usb_gsi.tx_evt_ring_id != U32_MAX) {
+			gsi_u60_xdci_channel_teardown(&ipa->gsi,
+						      U60_USB_GSI_CH_TX,
+						      g_usb_gsi.tx_evt_ring_id);
+			g_usb_gsi.tx_evt_ring_id = U32_MAX;
+		}
+	}
+
+	if (g_usb_gsi.rx_ch_db_mapped && g_usb_gsi.mapped_usb_sysdev) {
+		struct iommu_domain *usb_dom =
+			iommu_get_domain_for_dev(g_usb_gsi.mapped_usb_sysdev);
+
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_GSI_DB_RX_PAGE_IOVA, PAGE_SIZE);
+		g_usb_gsi.rx_ch_db_mapped = false;
+	}
+	if (g_usb_gsi.tx_ch_db_mapped && g_usb_gsi.mapped_usb_sysdev) {
+		struct iommu_domain *usb_dom =
+			iommu_get_domain_for_dev(g_usb_gsi.mapped_usb_sysdev);
+
+		if (usb_dom)
+			iommu_unmap(usb_dom, U60_USB_GSI_DB_TX_PAGE_IOVA, PAGE_SIZE);
+		g_usb_gsi.tx_ch_db_mapped = false;
+	}
+
+	WRITE_ONCE(g_usb_gsi.hw_connected, false);
+	g_usb_gsi.qmi_ul_0x24_notified = false;
+	g_usb_gsi.qmi_ul_0x24_sig = 0;
+	g_usb_gsi.proto = IPA_U60_USB_GSI_NONE;
+	g_usb_gsi.gadget = NULL;
+	g_usb_gsi.in_ep = NULL;
+	g_usb_gsi.out_ep = NULL;
+	WRITE_ONCE(g_usb_gsi.netdev, NULL);
+	memset(&g_usb_gsi.ep_info, 0, sizeof(g_usb_gsi.ep_info));
+	eth_zero_addr(g_usb_gsi.host_mac);
+
+	if (ipa && g_usb_gsi.pm_held) {
+		pm_runtime_put_autosuspend(ipa->dev);
+		g_usb_gsi.pm_held = false;
+	}
+}
+
+static void u60_usb_gsi_sm_work_fn(struct work_struct *work)
+{
+	struct ipa *ipa;
+	struct usb_gadget *gadget;
+	struct usb_ep *in_ep, *out_ep;
+	struct net_device *netdev;
+	struct device *usb_sysdev;
+	struct ipa_endpoint *lan_tx_ep;
+	enum ipa_u60_usb_gsi_proto proto;
+	u64 gen;
+	bool want_active;
+	u32 buf_len, out_ring_len, in_ring_len;
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&g_usb_gsi.lock);
+
+again:
+	spin_lock_irqsave(&g_usb_gsi.state_lock, flags);
+	want_active = g_usb_gsi.desired_active && READ_ONCE(u60_usb_gsi_enable);
+	gen = g_usb_gsi.desired_gen;
+	proto = g_usb_gsi.desired_proto;
+	gadget = g_usb_gsi.desired_gadget;
+	in_ep = g_usb_gsi.desired_in_ep;
+	out_ep = g_usb_gsi.desired_out_ep;
+	netdev = g_usb_gsi.desired_netdev;
+	spin_unlock_irqrestore(&g_usb_gsi.state_lock, flags);
+
+	if (g_usb_gsi.hw_connected &&
+	    (!want_active || g_usb_gsi.hw_gen != gen))
+		u60_usb_gsi_teardown_hw_locked();
+
+	if (!want_active || g_usb_gsi.hw_connected)
+		goto out_unlock;
+
+	ipa = READ_ONCE(g_wdi3.ipa);
+	if (!ipa || !READ_ONCE(g_wdi3.ipa_ready) || READ_ONCE(g_wdi3.pm_suspending) ||
+	    !gadget || !in_ep || !out_ep || !netdev)
+		goto out_unlock;
+
+	usb_sysdev = dwc3_u60_gsi_get_sysdev(gadget);
+	if (!usb_sysdev)
+		goto out_unlock;
+
+	ret = u60_usb_gsi_ensure_pool_locked(ipa, usb_sysdev);
+	if (ret)
+		goto out_unlock;
+
+	if (!g_usb_gsi.pm_held) {
+		ret = pm_runtime_get_sync(ipa->dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(ipa->dev);
+			goto out_unlock;
+		}
+		g_usb_gsi.pm_held = true;
+	}
+
+	buf_len = (proto == IPA_U60_USB_GSI_RNDIS) ?
+		  U60_USB_RNDIS_BUF_LEN : U60_USB_ECM_BUF_LEN;
+	out_ring_len = U60_USB_OUT_TRB_CNT * sizeof(struct u60_xdci_trb); /* 1056 */
+	in_ring_len = U60_USB_IN_TRB_CNT * sizeof(struct u60_xdci_trb);   /* 2080 */
+
+	u60_usb_gsi_init_trb_rings_locked(buf_len);
+
+	/* 1. Configure DWC3 32-bit GSI event buffers & issue STARTTRANSFER on IN & OUT */
+	ret = dwc3_u60_gsi_start_transfers(gadget, in_ep, out_ep,
+					   U60_USB_IN_TRB_IOVA,
+					   U60_USB_OUT_TRB_IOVA,
+					   g_usb_gsi.gevnt1_cpu,
+					   U60_USB_GEVNT1_IOVA,
+					   g_usb_gsi.gevnt2_cpu,
+					   U60_USB_GEVNT2_IOVA,
+					   u60_usb_gsi_check_gen_valid, &gen,
+					   &g_usb_gsi.ep_info);
+	if (ret) {
+		if (ret != -ECANCELED)
+			dev_err(ipa->dev,
+				"u60_usb_gsi: DWC3 STARTTRANSFER failed: %d\n",
+				ret);
+		pm_runtime_put_autosuspend(ipa->dev);
+		g_usb_gsi.pm_held = false;
+		if (READ_ONCE(g_usb_gsi.desired_gen) != gen)
+			goto again;
+		goto out_unlock;
+	}
+
+	g_usb_gsi.gadget = gadget;
+	g_usb_gsi.in_ep = in_ep;
+	g_usb_gsi.out_ep = out_ep;
+	g_usb_gsi.proto = proto;
+	WRITE_ONCE(g_usb_gsi.netdev, netdev);
+	WRITE_ONCE(g_usb_gsi.bus_reset_seen, false);
+
+	/* 2. Enable AP_LAN_TX (ep 9, ch 18) first, then program GSI scratch & ep 0/36/9 */
+	lan_tx_ep = ipa->name_map[IPA_ENDPOINT_AP_LAN_TX];
+	if (lan_tx_ep) {
+		ret = ipa_endpoint_enable_one(lan_tx_ep);
+		if (ret) {
+			dev_err(ipa->dev,
+				"u60_usb_gsi: enable AP_LAN_TX (ep 9) failed: %d\n",
+				ret);
+			u60_usb_gsi_teardown_hw_locked();
+			goto out_unlock;
+		}
+	}
+
+	gsi_u60_xdci_set_max_pkt_size(&ipa->gsi, g_usb_gsi.ep_info.max_pkt_size);
+	u60_usb_gsi_program_ipa_endpoints(ipa, proto);
+
+	mutex_lock(&g_wdi3.lock);
+	ret = u60_usb_commit_ep0_filters_locked(ipa);
+	mutex_unlock(&g_wdi3.lock);
+	if (ret) {
+		dev_err(ipa->dev, "u60_usb_gsi: initial ep0 filter commit failed: %d\n",
+			ret);
+		u60_usb_gsi_teardown_hw_locked();
+		goto out_unlock;
+	}
+
+	/* 3. Allocate GSI TX (IN, ch 28) & RX (OUT, ch 14) and map CH_C_DOORBELL_0 into SID 0x80 */
+	ret = gsi_u60_xdci_channel_setup(&ipa->gsi, U60_USB_GSI_CH_TX, false,
+					 U60_USB_IN_TRB_IOVA, in_ring_len,
+					 0x0810U, (u16)buf_len,
+					 g_usb_gsi.ep_info.in_rsc_idx,
+					 g_usb_gsi.ep_info.in_epnum, 1U,
+					 &g_usb_gsi.tx_evt_ring_id,
+					 &g_usb_gsi.tx_ch_db_pa);
+	if (ret) {
+		dev_err(ipa->dev, "u60_usb_gsi: GSI IN ch 28 setup failed: %d\n", ret);
+		u60_usb_gsi_teardown_hw_locked();
+		goto out_unlock;
+	}
+
+	ret = gsi_u60_xdci_channel_setup(&ipa->gsi, U60_USB_GSI_CH_RX, true,
+					 U60_USB_OUT_TRB_IOVA, out_ring_len,
+					 0x0410U, (u16)buf_len,
+					 g_usb_gsi.ep_info.out_rsc_idx,
+					 g_usb_gsi.ep_info.out_epnum, 2U,
+					 &g_usb_gsi.rx_evt_ring_id,
+					 &g_usb_gsi.rx_ch_db_pa);
+	if (ret) {
+		dev_err(ipa->dev, "u60_usb_gsi: GSI OUT ch 14 setup failed: %d\n", ret);
+		u60_usb_gsi_teardown_hw_locked();
+		goto out_unlock;
+	}
+
+	/* Map GSI CH_C_DOORBELL_0(28) & CH_C_DOORBELL_0(14) at deterministic 32-bit IOVAs in SID 0x80 */
+	{
+		struct iommu_domain *usb_dom = iommu_get_domain_for_dev(usb_sysdev);
+		phys_addr_t tx_pg = g_usb_gsi.tx_ch_db_pa & PAGE_MASK;
+		phys_addr_t rx_pg = g_usb_gsi.rx_ch_db_pa & PAGE_MASK;
+
+		if (!usb_dom) {
+			u60_usb_gsi_teardown_hw_locked();
+			goto out_unlock;
+		}
+		ret = iommu_map(usb_dom, U60_USB_GSI_DB_TX_PAGE_IOVA, tx_pg,
+				PAGE_SIZE, IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+				GFP_KERNEL);
+		if (ret) {
+			dev_err(ipa->dev, "u60_usb_gsi: 32-bit map IN ch_db failed: %d\n",
+				ret);
+			u60_usb_gsi_teardown_hw_locked();
+			goto out_unlock;
+		}
+		g_usb_gsi.tx_ch_db_mapped = true;
+		g_usb_gsi.tx_ch_db_usb_iova = U60_USB_GSI_DB_TX_PAGE_IOVA +
+					      (g_usb_gsi.tx_ch_db_pa & ~PAGE_MASK);
+
+		ret = iommu_map(usb_dom, U60_USB_GSI_DB_RX_PAGE_IOVA, rx_pg,
+				PAGE_SIZE, IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+				GFP_KERNEL);
+		if (ret) {
+			dev_err(ipa->dev, "u60_usb_gsi: 32-bit map OUT ch_db failed: %d\n",
+				ret);
+			u60_usb_gsi_teardown_hw_locked();
+			goto out_unlock;
+		}
+		g_usb_gsi.rx_ch_db_mapped = true;
+		g_usb_gsi.rx_ch_db_usb_iova = U60_USB_GSI_DB_RX_PAGE_IOVA +
+					      (g_usb_gsi.rx_ch_db_pa & ~PAGE_MASK);
+	}
+
+	ret = gsi_u60_xdci_channel_start(&ipa->gsi, U60_USB_GSI_CH_TX,
+					 U60_USB_IN_TRB_IOVA);
+	if (ret) {
+		dev_err(ipa->dev, "u60_usb_gsi: GSI IN ch 28 start failed: %d\n", ret);
+		u60_usb_gsi_teardown_hw_locked();
+		goto out_unlock;
+	}
+
+	ret = gsi_u60_xdci_channel_start(&ipa->gsi, U60_USB_GSI_CH_RX,
+					 U60_USB_OUT_TRB_IOVA);
+	if (ret) {
+		dev_err(ipa->dev, "u60_usb_gsi: GSI OUT ch 14 start failed: %d\n", ret);
+		u60_usb_gsi_teardown_hw_locked();
+		goto out_unlock;
+	}
+
+	/* 4. Enable QSCRATCH GSI wrapper, then ring CH_C_DOORBELL(28)=0x60010810 & (14)=0x60000410 */
+	ret = dwc3_u60_gsi_enable_and_kick(gadget, in_ep, out_ep,
+					   U60_USB_IN_TRB_IOVA,
+					   U60_USB_OUT_TRB_IOVA,
+					   g_usb_gsi.tx_ch_db_usb_iova,
+					   g_usb_gsi.rx_ch_db_usb_iova,
+					   u60_usb_gsi_check_gen_valid, &gen);
+	if (ret) {
+		if (ret != -ECANCELED)
+			dev_err(ipa->dev,
+				"u60_usb_gsi: QSCRATCH enable failed: %d\n",
+				ret);
+		u60_usb_gsi_teardown_hw_locked();
+		if (READ_ONCE(g_usb_gsi.desired_gen) != gen)
+			goto again;
+		goto out_unlock;
+	}
+
+	gsi_u60_xdci_ring_ch_doorbell(&ipa->gsi, U60_USB_GSI_CH_TX,
+				      (u64)U60_USB_IN_TRB_IOVA + 129ULL * 16ULL);
+	gsi_u60_xdci_ring_ch_doorbell(&ipa->gsi, U60_USB_GSI_CH_RX,
+				      (u64)U60_USB_OUT_TRB_IOVA + 65ULL * 16ULL);
+
+	g_usb_gsi.hw_gen = gen;
+	WRITE_ONCE(g_usb_gsi.hw_connected, true);
+	smp_wmb();
+	WRITE_ONCE(g_usb_gsi.pipes_active, true);
+
+	if (netif_running(netdev) &&
+	    (proto == IPA_U60_USB_GSI_ECM || READ_ONCE(g_usb_gsi.cdc_filter) != 0))
+		netif_wake_queue(netdev);
+
+	mutex_lock(&g_wdi3.lock);
+	g_wdi3.qmi_ul_retry_left = 20;
+	mutex_unlock(&g_wdi3.lock);
+	schedule_work(&g_wdi3.qmi_dl_work);
+
+	dev_info(ipa->dev,
+		 "u60_usb_gsi: %s ACTIVE on %s (speed=%u maxp=%u buf=%uB OUT ch14/ep%u rsc=%u ev=%u ch_db=%pad, IN ch28/ep%u rsc=%u ev=%u ch_db=%pad)\n",
+		 proto == IPA_U60_USB_GSI_RNDIS ? "GSI-RNDIS" : "GSI-ECM",
+		 netdev->name, g_usb_gsi.ep_info.speed,
+		 g_usb_gsi.ep_info.max_pkt_size, buf_len,
+		 g_usb_gsi.ep_info.out_epnum, g_usb_gsi.ep_info.out_rsc_idx,
+		 g_usb_gsi.rx_evt_ring_id, &g_usb_gsi.rx_ch_db_usb_iova,
+		 g_usb_gsi.ep_info.in_epnum, g_usb_gsi.ep_info.in_rsc_idx,
+		 g_usb_gsi.tx_evt_ring_id, &g_usb_gsi.tx_ch_db_usb_iova);
+
+	if (!u60_usb_gsi_check_gen_valid(&gen))
+		goto again;
+
+out_unlock:
+	mutex_unlock(&g_usb_gsi.lock);
+}
+
+int ipa_u60_usb_gsi_connect_atomic(struct usb_gadget *gadget,
+				   struct usb_ep *in_ep,
+				   struct usb_ep *out_ep,
+				   struct net_device *net,
+				   enum ipa_u60_usb_gsi_proto proto,
+				   u16 cdc_filter)
+{
+	unsigned long flags;
+
+	if (!READ_ONCE(u60_usb_gsi_enable) || !gadget || !in_ep ||
+	    !out_ep || !net)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&g_usb_gsi.state_lock, flags);
+	g_usb_gsi.desired_gen++;
+	g_usb_gsi.desired_active = true;
+	g_usb_gsi.bus_reset_seen = false;
+	g_usb_gsi.desired_proto = proto;
+	g_usb_gsi.desired_gadget = gadget;
+	g_usb_gsi.desired_in_ep = in_ep;
+	g_usb_gsi.desired_out_ep = out_ep;
+	g_usb_gsi.desired_netdev = net;
+	g_usb_gsi.cdc_filter = cdc_filter;
+	spin_unlock_irqrestore(&g_usb_gsi.state_lock, flags);
+
+	atomic64_inc(&g_usb_gsi.connects);
+	if (g_usb_gsi.wq)
+		queue_work(g_usb_gsi.wq, &g_usb_gsi.sm_work);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_connect_atomic);
+
+void ipa_u60_usb_gsi_disconnect_atomic(struct usb_gadget *gadget)
+{
+	struct usb_ep *in_ep, *out_ep;
+	bool was_desired, skip_endxfer;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_usb_gsi.state_lock, flags);
+	was_desired = g_usb_gsi.desired_active || READ_ONCE(g_usb_gsi.hw_connected);
+	in_ep = g_usb_gsi.desired_in_ep ? g_usb_gsi.desired_in_ep : g_usb_gsi.in_ep;
+	out_ep = g_usb_gsi.desired_out_ep ? g_usb_gsi.desired_out_ep : g_usb_gsi.out_ep;
+	skip_endxfer = g_usb_gsi.bus_reset_seen;
+	g_usb_gsi.desired_gen++;
+	g_usb_gsi.desired_active = false;
+	g_usb_gsi.desired_proto = IPA_U60_USB_GSI_NONE;
+	g_usb_gsi.desired_in_ep = NULL;
+	g_usb_gsi.desired_out_ep = NULL;
+	g_usb_gsi.desired_netdev = NULL;
+	g_usb_gsi.cdc_filter = 0;
+	WRITE_ONCE(g_usb_gsi.pipes_active, false);
+	spin_unlock_irqrestore(&g_usb_gsi.state_lock, flags);
+
+	if (!was_desired)
+		return;
+
+	if (gadget)
+		dwc3_u60_gsi_stop_transfers_atomic(gadget, in_ep, out_ep,
+						   skip_endxfer);
+
+	atomic64_inc(&g_usb_gsi.disconnects);
+	if (g_usb_gsi.wq)
+		queue_work(g_usb_gsi.wq, &g_usb_gsi.sm_work);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_disconnect_atomic);
+
+void ipa_u60_usb_gsi_notify_bus_reset_atomic(struct dwc3 *dwc)
+{
+	unsigned long flags;
+	bool active;
+
+	spin_lock_irqsave(&g_usb_gsi.state_lock, flags);
+	active = g_usb_gsi.desired_active || READ_ONCE(g_usb_gsi.hw_connected);
+	if (active) {
+		g_usb_gsi.bus_reset_seen = true;
+		g_usb_gsi.desired_gen++;
+		g_usb_gsi.desired_active = false;
+		g_usb_gsi.cdc_filter = 0;
+		WRITE_ONCE(g_usb_gsi.pipes_active, false);
+	}
+	spin_unlock_irqrestore(&g_usb_gsi.state_lock, flags);
+
+	if (!active)
+		return;
+
+	dwc3_qcom_u60_gsi_block_doorbell_atomic(dwc);
+	atomic64_inc(&g_usb_gsi.bus_resets);
+	if (g_usb_gsi.wq)
+		queue_work(g_usb_gsi.wq, &g_usb_gsi.sm_work);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_notify_bus_reset_atomic);
+
+void ipa_u60_usb_gsi_quiesce_sync(void)
+{
+	struct usb_gadget *gadget;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_usb_gsi.state_lock, flags);
+	gadget = g_usb_gsi.desired_gadget ? g_usb_gsi.desired_gadget :
+					    g_usb_gsi.gadget;
+	spin_unlock_irqrestore(&g_usb_gsi.state_lock, flags);
+
+	if (gadget || READ_ONCE(g_usb_gsi.desired_active) ||
+	    READ_ONCE(g_usb_gsi.hw_connected))
+		ipa_u60_usb_gsi_disconnect_atomic(gadget);
+
+	if (g_usb_gsi.wq)
+		flush_workqueue(g_usb_gsi.wq);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_quiesce_sync);
+
+void ipa_u60_usb_gsi_set_cdc_filter(struct net_device *net, u16 cdc_filter)
+{
+	WRITE_ONCE(g_usb_gsi.cdc_filter, cdc_filter);
+	if (net && cdc_filter && READ_ONCE(g_usb_gsi.pipes_active) &&
+	    READ_ONCE(g_usb_gsi.netdev) == net && netif_running(net))
+		netif_wake_queue(net);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_set_cdc_filter);
+
+void ipa_u60_usb_gsi_notify_lan_tx_completed(void)
+{
+	struct net_device *net = READ_ONCE(g_usb_gsi.netdev);
+
+	if (net && READ_ONCE(g_usb_gsi.pipes_active) &&
+	    netif_queue_stopped(net) && netif_carrier_ok(net))
+		netif_wake_queue(net);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_notify_lan_tx_completed);
+
+netdev_tx_t ipa_u60_usb_gsi_start_xmit(struct sk_buff *skb,
+				       struct net_device *net)
+{
+	struct ipa *ipa = READ_ONCE(g_wdi3.ipa);
+	struct ipa_endpoint *lan_tx_ep;
+	enum ipa_u60_usb_gsi_proto proto;
+	u16 cdc_filter;
+	u32 orig_len;
+	int ret;
+
+	if (unlikely(!skb))
+		return NETDEV_TX_OK;
+
+	if (unlikely(!ipa || !READ_ONCE(g_usb_gsi.pipes_active) ||
+		     READ_ONCE(g_usb_gsi.netdev) != net ||
+		     READ_ONCE(g_wdi3.suspended) ||
+		     READ_ONCE(g_wdi3.pm_suspending))) {
+		dev_kfree_skb_any(skb);
+		net->stats.tx_dropped++;
+		atomic64_inc(&g_usb_gsi.cpu_tx_drops);
+		return NETDEV_TX_OK;
+	}
+
+	lan_tx_ep = ipa->name_map[IPA_ENDPOINT_AP_LAN_TX];
+	if (unlikely(!lan_tx_ep ||
+		     !test_bit(lan_tx_ep->endpoint_id, ipa->enabled))) {
+		dev_kfree_skb_any(skb);
+		net->stats.tx_dropped++;
+		atomic64_inc(&g_usb_gsi.cpu_tx_drops);
+		return NETDEV_TX_OK;
+	}
+
+	proto = READ_ONCE(g_usb_gsi.proto);
+	cdc_filter = READ_ONCE(g_usb_gsi.cdc_filter);
+	if (unlikely(proto == IPA_U60_USB_GSI_RNDIS && cdc_filter == 0)) {
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	if (cdc_filter && !(cdc_filter & USB_CDC_PACKET_TYPE_PROMISCUOUS) &&
+	    skb->len >= ETH_ALEN && is_multicast_ether_addr(skb->data)) {
+		u16 need = is_broadcast_ether_addr(skb->data) ?
+			   USB_CDC_PACKET_TYPE_BROADCAST :
+			   USB_CDC_PACKET_TYPE_ALL_MULTICAST;
+
+		if (!(cdc_filter & need)) {
+			dev_kfree_skb_any(skb);
+			return NETDEV_TX_OK;
+		}
+	}
+
+	orig_len = skb->len;
+	if (proto == IPA_U60_USB_GSI_RNDIS) {
+		u32 msg_len = orig_len + sizeof(struct u60_rndis_pkt_hdr);
+		u32 pad = (4U - (msg_len & 3U)) & 3U;
+		struct u60_rndis_pkt_hdr *rh;
+
+		if (skb_cow_head(skb, sizeof(*rh))) {
+			dev_kfree_skb_any(skb);
+			net->stats.tx_dropped++;
+			atomic64_inc(&g_usb_gsi.cpu_tx_drops);
+			return NETDEV_TX_OK;
+		}
+		if (pad) {
+			if (skb_pad(skb, (int)pad)) {
+				net->stats.tx_dropped++;
+				atomic64_inc(&g_usb_gsi.cpu_tx_drops);
+				return NETDEV_TX_OK;
+			}
+			__skb_put(skb, pad);
+		}
+		rh = skb_push(skb, sizeof(*rh));
+		memset(rh, 0, sizeof(*rh));
+		rh->msg_type = cpu_to_le32(1U);
+		rh->msg_len = cpu_to_le32(msg_len + pad);
+		rh->data_offset = cpu_to_le32(36U);
+		rh->data_len = cpu_to_le32(orig_len);
+	}
+
+	ret = ipa_endpoint_skb_tx(lan_tx_ep, skb);
+	if (unlikely(ret == -EBUSY)) {
+		if (proto == IPA_U60_USB_GSI_RNDIS) {
+			skb_pull(skb, sizeof(struct u60_rndis_pkt_hdr));
+			skb_trim(skb, orig_len);
+		}
+		netif_stop_queue(net);
+		atomic64_inc(&g_usb_gsi.cpu_tx_busy);
+		return NETDEV_TX_BUSY;
+	}
+	if (unlikely(ret)) {
+		dev_kfree_skb_any(skb);
+		net->stats.tx_dropped++;
+		atomic64_inc(&g_usb_gsi.cpu_tx_drops);
+		return NETDEV_TX_OK;
+	}
+
+	netif_trans_update(net);
+	net->stats.tx_packets++;
+	net->stats.tx_bytes += orig_len;
+	atomic64_inc(&g_usb_gsi.cpu_tx_pkts);
+	atomic64_add(orig_len, &g_usb_gsi.cpu_tx_bytes);
+	return NETDEV_TX_OK;
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_start_xmit);
+
+bool ipa_u60_usb_gsi_rx_exception(struct ipa_endpoint *endpoint,
+				  const void *data2, u32 length)
+{
+	struct net_device *ndev = READ_ONCE(g_usb_gsi.netdev);
+	const struct ethhdr *eth;
+	struct ethhdr synth_eth;
+	bool l3_stripped = false;
+	struct sk_buff *skb;
+	u16 proto;
+
+	if (unlikely(!ndev || !(ndev->flags & IFF_UP) || length < ETH_HLEN)) {
+		atomic64_inc(&g_usb_gsi.cpu_rx_drops);
+		return true;
+	}
+
+	eth = data2;
+	proto = ntohs(eth->h_proto);
+
+	/* Defensive fallback if an un-deaggregated 44B RNDIS header ever leaks */
+	if (unlikely(!u60_wdi3_is_known_ethertype(proto) &&
+		     length >= sizeof(struct u60_rndis_pkt_hdr) + ETH_HLEN)) {
+		const struct u60_rndis_pkt_hdr *rh = data2;
+		u32 d_off = le32_to_cpu(rh->data_offset);
+		u32 d_len = le32_to_cpu(rh->data_len);
+
+		if (le32_to_cpu(rh->msg_type) == 1U &&
+		    8U + d_off >= sizeof(*rh) &&
+		    8U + d_off + ETH_HLEN <= length) {
+			data2 = (const u8 *)data2 + 8U + d_off;
+			length -= (8U + d_off);
+			if (d_len >= ETH_HLEN && d_len < length)
+				length = d_len;
+			eth = data2;
+			proto = ntohs(eth->h_proto);
+		}
+	}
+
+	if (unlikely(!u60_wdi3_is_known_ethertype(proto) &&
+		     length >= sizeof(struct iphdr))) {
+		const struct iphdr *iph = data2;
+
+		if (iph->version == 4 && iph->ihl >= 5 &&
+		    ntohs(iph->tot_len) == length &&
+		    is_valid_ether_addr(g_usb_gsi.host_mac) &&
+		    is_valid_ether_addr(ndev->dev_addr)) {
+			ether_addr_copy(synth_eth.h_dest, ndev->dev_addr);
+			ether_addr_copy(synth_eth.h_source, g_usb_gsi.host_mac);
+			synth_eth.h_proto = htons(ETH_P_IP);
+			eth = &synth_eth;
+			proto = ETH_P_IP;
+			l3_stripped = true;
+		}
+	}
+
+	if (!l3_stripped && is_valid_ether_addr(eth->h_source) &&
+	    !ether_addr_equal(g_usb_gsi.host_mac, eth->h_source))
+		ether_addr_copy(g_usb_gsi.host_mac, eth->h_source);
+
+	skb = netdev_alloc_skb_ip_align(ndev, length + (l3_stripped ? ETH_HLEN : 0));
+	if (unlikely(!skb)) {
+		atomic64_inc(&g_usb_gsi.cpu_rx_drops);
+		return true;
+	}
+
+	if (unlikely(l3_stripped))
+		skb_put_data(skb, &synth_eth, ETH_HLEN);
+	skb_put_data(skb, data2, length);
+
+	ndev->stats.rx_packets++;
+	ndev->stats.rx_bytes += skb->len;
+	atomic64_inc(&g_usb_gsi.cpu_rx_pkts);
+	atomic64_add(skb->len, &g_usb_gsi.cpu_rx_bytes);
+
+	skb->protocol = eth_type_trans(skb, ndev);
+	skb->ip_summed = CHECKSUM_NONE;
+	netif_receive_skb(skb);
+	return true;
+}
+EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_rx_exception);

@@ -3,6 +3,7 @@
 'require ui';
 'require rpc';
 'require fs';
+'require u60.power as powerInfo';
 'require poll';
 'require carbon.traffic as traffic';
 
@@ -410,12 +411,7 @@ const provider = {
 		else if (ratRaw.indexOf('LTE') >= 0 || ratRaw.indexOf('4G') >= 0) ratShort = hasCa ? '4G+' : '4G';
 		else if (!m.registered) ratShort = '搜网中';
 
-		let pwrMode = '电池供电';
-		const isDirect = (p.mode === 'direct' || p.bypass_active || (p.usb_online && !p.charging));
-		const isOtg = !!(p.otg_out || p.otg_reverse_charging || p.reverse_charge_mode);
-		if (isOtg) pwrMode = '反向快充';
-		else if (isDirect) pwrMode = '旁路直供';
-		else if (p.charging) pwrMode = (p.fast_charge || (p.usb_power_w && p.usb_power_w >= 12)) ? '快充中' : '充电中';
+		const flow = powerInfo.flow(p);
 
 		const rawSoc = typeof p.battery_pct === 'number' ? p.battery_pct : (typeof p.capacity === 'number' ? p.capacity : null);
 		const unread = typeof m.sms_unread === 'number' ? m.sms_unread : (typeof sms.unread === 'number' ? sms.unread : 0);
@@ -427,8 +423,8 @@ const provider = {
 			operator: m.operator_zh || m.operator || '5G 蜂窝网络',
 			bandDisplay: m.ca_bands || m.band || (m.registered ? ratShort : '未驻留'),
 			soc: rawSoc != null ? Math.round(rawSoc) : null,
-			powerMode: pwrMode,
-			chargingLike: !!(isDirect || p.charging || isOtg),
+			powerMode: flow.label,
+			chargingLike: flow.active,
 			unreadSms: unread
 		};
 	}),

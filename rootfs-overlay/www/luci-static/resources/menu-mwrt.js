@@ -2,6 +2,7 @@
 'require baseclass';
 'require ui';
 'require fs';
+'require u60.power as powerInfo';
 
 /*
  * menu-mwrt.js — Navigation, 4-Way Appearance, Spotlight (⌘K), & Device Telemetry
@@ -37,6 +38,209 @@ function installU60AutoDismiss(u) {
 		u.addNotification = wrapped;
 		if (window.L && window.L.ui) window.L.ui.addNotification = wrapped;
 	}
+}
+
+function installU60ConnMonitor(u) {
+	if (window.__u60ConnMon) return;
+	if (document.body && document.body.classList.contains('mwrt-login-body')) return;
+	window.__u60ConnMon = true;
+
+	var isOffline = false;
+	var failCount = 0;
+	var lostSince = 0;
+	var lastOkTs = Date.now();
+	var probing = false;
+	var uiTick = null;
+	var bannerEl = null;
+	var subEl = null;
+	var retryBtn = null;
+	var pillEl = null;
+
+	function fmtElapsed(ms) {
+		var sec = Math.max(1, Math.floor(ms / 1000));
+		if (sec < 60) return sec + 's';
+		var m = Math.floor(sec / 60);
+		var s = sec % 60;
+		return m + 'm ' + (s < 10 ? '0' + s : s) + 's';
+	}
+
+	function ensureDom() {
+		if (!pillEl) {
+			var topRight = document.querySelector('.mwrt-topbar-right') || document.getElementById('indicators');
+			if (topRight) {
+				pillEl = E('button', {
+					'type': 'button',
+					'id': 'mwrt-conn-pill',
+					'class': 'mwrt-conn-pill is-hidden',
+					'title': '与设备连接已断开，点击立即重连'
+				}, [
+					E('span', { 'class': 'mwrt-conn-dot', 'aria-hidden': 'true' }),
+					E('span', {}, [ '连接已断开' ])
+				]);
+				pillEl.addEventListener('click', function() { probeNow(true); });
+				topRight.insertBefore(pillEl, topRight.firstChild);
+			}
+		}
+		if (!bannerEl) {
+			var ws = document.querySelector('.mwrt-workspace');
+			var topbar = document.querySelector('.mwrt-topbar');
+			var mainEl = document.getElementById('maincontent');
+			subEl = E('div', { 'class': 'mwrt-conn-sub' }, [
+				'当前页面数据已停止刷新，请检查 Wi‑Fi 或 USB 连接，正在自动重连…'
+			]);
+			retryBtn = E('button', {
+				'type': 'button',
+				'class': 'mwrt-conn-retry'
+			}, [ '立即重连' ]);
+			retryBtn.addEventListener('click', function() { probeNow(true); });
+			bannerEl = E('div', {
+				'id': 'mwrt-conn-banner',
+				'class': 'mwrt-conn-banner is-hidden',
+				'role': 'alert',
+				'aria-live': 'polite'
+			}, [
+				E('div', { 'class': 'mwrt-conn-left' }, [
+					E('span', { 'class': 'mwrt-conn-dot', 'aria-hidden': 'true' }),
+					E('div', { 'class': 'mwrt-conn-text' }, [
+						E('div', { 'class': 'mwrt-conn-title' }, [ '与设备的连接已断开' ]),
+						subEl
+					])
+				]),
+				retryBtn
+			]);
+			if (ws && topbar && topbar.parentNode === ws) {
+				ws.insertBefore(bannerEl, topbar.nextSibling);
+			} else if (mainEl && mainEl.parentNode) {
+				mainEl.parentNode.insertBefore(bannerEl, mainEl);
+			}
+		}
+	}
+
+	function updateElapsedText() {
+		if (!isOffline || !subEl) return;
+		var elap = lostSince ? ('（已断开 ' + fmtElapsed(Date.now() - lostSince) + '）') : '';
+		subEl.textContent = '当前页面数据已停止刷新，请检查 Wi‑Fi 或 USB 连接，正在自动重连…' + elap;
+	}
+
+	function setOfflineState(offline) {
+		ensureDom();
+		if (offline) {
+			if (!isOffline) {
+				isOffline = true;
+				lostSince = Date.now();
+				if (document.body) document.body.classList.add('mwrt-is-offline');
+				if (bannerEl) bannerEl.classList.remove('is-hidden');
+				if (pillEl) pillEl.classList.remove('is-hidden');
+				if (!uiTick) uiTick = window.setInterval(updateElapsedText, 1000);
+			}
+			updateElapsedText();
+		} else if (isOffline) {
+			isOffline = false;
+			lostSince = 0;
+			if (uiTick) {
+				window.clearInterval(uiTick);
+				uiTick = null;
+			}
+			if (document.body) document.body.classList.remove('mwrt-is-offline');
+			if (bannerEl) bannerEl.classList.add('is-hidden');
+			if (pillEl) pillEl.classList.add('is-hidden');
+			if (retryBtn) {
+				retryBtn.disabled = false;
+				retryBtn.textContent = '立即重连';
+			}
+			try {
+				window.dispatchEvent(new CustomEvent('mwrt:refresh', {
+					detail: { markHandled: function() {} }
+				}));
+				if (window.L && L.Poll && typeof L.Poll.active === 'function' && L.Poll.active() && typeof L.Poll.step === 'function')
+					L.Poll.step();
+			} catch (e) {}
+			if (u && typeof u.addNotification === 'function') {
+				u.addNotification(null, E('p', {}, [ '已恢复与设备的连接，实时数据已同步刷新。' ]), 'info');
+			}
+		}
+	}
+
+	function probeNow(manual) {
+		if (probing) return;
+		if (!manual && document.visibilityState === 'hidden') return;
+		probing = true;
+		if (manual && retryBtn) {
+			retryBtn.disabled = true;
+			retryBtn.textContent = '重连中…';
+		}
+		var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+		var tid = ctrl ? window.setTimeout(function() { try { ctrl.abort(); } catch (e) {} }, 2600) : null;
+		var opts = { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' };
+		if (ctrl) opts.signal = ctrl.signal;
+
+		window.fetch('/u60/icon.svg?_hb=' + Date.now(), opts).then(function(r) {
+			if (tid) window.clearTimeout(tid);
+			var ct = (r && r.headers && r.headers.get('content-type')) || '';
+			if (r && r.ok && /svg/i.test(ct)) {
+				failCount = 0;
+				lastOkTs = Date.now();
+				setOfflineState(false);
+			} else {
+				throw new Error('BAD_PROBE');
+			}
+		}).catch(function() {
+			if (tid) window.clearTimeout(tid);
+			failCount++;
+			var need = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 1 : 2;
+			if (isOffline || manual || failCount >= need) {
+				setOfflineState(true);
+			}
+		}).finally(function() {
+			probing = false;
+			if (isOffline && retryBtn) {
+				retryBtn.disabled = false;
+				retryBtn.textContent = '立即重连';
+			}
+		});
+	}
+
+	if (window.L && L.Request && typeof L.Request.request === 'function' && !L.Request.__u60Hooked) {
+		L.Request.__u60Hooked = true;
+		var origReq = L.Request.request;
+		L.Request.request = function() {
+			var p = origReq.apply(this, arguments);
+			if (p && typeof p.then === 'function') {
+				p.then(function(res) {
+					if (res && res.status === 200) {
+						lastOkTs = Date.now();
+						if (isOffline) probeNow(false);
+					} else if (!res || res.status === 0 || res.status === 404 || res.status >= 502) {
+						probeNow(false);
+					}
+				}, function() {
+					probeNow(false);
+				});
+			}
+			return p;
+		};
+	}
+
+	window.addEventListener('offline', function() {
+		failCount = Math.max(failCount, 1);
+		probeNow(false);
+	});
+	window.addEventListener('online', function() {
+		probeNow(true);
+	});
+	document.addEventListener('visibilitychange', function() {
+		if (document.visibilityState === 'visible') {
+			if (!isOffline) failCount = 0;
+			probeNow(false);
+		}
+	});
+
+	window.setInterval(function() {
+		if (document.visibilityState === 'hidden') return;
+		if (isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false) || (Date.now() - lastOkTs) > 3800) {
+			probeNow(false);
+		}
+	}, 2500);
 }
 
 const SVG_ICONS = {
@@ -101,6 +305,7 @@ const ADVANCED_ONLY_CHILDREN = {
 return baseclass.extend({
 	__init__() {
 		installU60AutoDismiss(ui);
+		installU60ConnMonitor(ui);
 		try {
 			var menuTag = String(L.env.resource_version || '') + '-mwrt2';
 			if (L.session && L.session.getLocalData('u60MenuVer') !== menuTag) {
@@ -758,9 +963,7 @@ return baseclass.extend({
 			var sig = (m.rsrp != null) ? (m.rsrp + ' dBm / SINR ' + (m.sinr != null ? m.sinr + ' dB' : '—')) : '—';
 			var rawSoc = (p.battery_pct != null) ? p.battery_pct : p.capacity;
 			var batSoc = (rawSoc != null) ? (Math.round(rawSoc) + '%') : '—';
-			var pwrMode = (p.otg_out || p.otg_reverse_charging || p.reverse_charge_mode) ? '18W 反向供电中'
-				: ((p.mode === 'direct' || p.bypass_active || (p.usb_online && !p.charging)) ? '旁路直供'
-				: (p.charging ? '充电中' : '电池供电'));
+			var pwrMode = powerInfo.flow(p).label;
 			var temps = [
 				p.temp_cpu_c ? ('CPU ' + Math.round(p.temp_cpu_c) + '°C') : null,
 				p.temp_mdm_c ? ('基带 ' + Math.round(p.temp_mdm_c) + '°C') : null,

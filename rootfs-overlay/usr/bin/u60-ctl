@@ -20,6 +20,11 @@ const SMS_ARCH_FILE = `${STATE_DIR}/sms-archive.json`;
 const SMS_ARCH_LOCK = `${TMP_DIR}/u60-sms-archive.lock`;
 const DISM_FILE     = `${STATE_DIR}/dismissed_notifs.dat`;
 const APN_CFG       = `${STATE_DIR}/apn-cfg.json`;
+const LAST_APN_SIM  = `${STATE_DIR}/last-apn-sim.json`;
+const CHG_LIMIT_FILE = `${STATE_DIR}/charge_limit`;
+const CHG_LIMIT_MIN = 50;
+const CHG_LIMIT_MAX = 95;
+const CHG_LIMIT_DEFAULT = 80;
 const PLMN_JOB      = '/tmp/u60-plmn-select.json';
 const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
 const RAT_USER_SET   = '/data/openwrt-custom/state/nas-mode-user-set';
@@ -205,7 +210,6 @@ function apnProfilePlan(cfg, previous) {
 		return { status: 'session_only' };
 	}
 	let sim_changed = !!(saved && saved.token != token);
-	if (sim_changed) saved = null;
 	if (ethernet && !saved) return { status: 'session_only', config_changed: sim_changed };
 	let list = sh('qmicli -d qrtr://3 --wds-get-lte-attach-pdn-list');
 	let profiles = sh('qmicli -d qrtr://3 --wds-get-profile-list=3gpp');
@@ -223,12 +227,45 @@ function apnProfilePlan(cfg, previous) {
 	let apn = match(profile, /APN: '([^']*)'/);
 	if (!row || !apn || lc(row[2]) != lc(apn[1]) || match(row[2], /^(ims|sos|emergency)(\.|$)/i))
 		return { status: 'session_only', config_changed: sim_changed };
-	let before = { apn: row[2], pdp_type: row[1], token };
+	let carrier_of = function(s) {
+		let ef = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${s} imsi`);
+		if (!match(ef || '', /^[0-9a-fA-F]{16,24}$/)) return '';
+		let imsi = match(substr(ef, 2, 1), /^[0-9]$/) ? substr(ef, 2, 1) : '';
+		for (let i = 4; i + 1 < length(ef); i += 2) {
+			let lo = substr(ef, i + 1, 1), hi = substr(ef, i, 1);
+			if (match(lo, /^[0-9]$/)) imsi += lo;
+			if (match(hi, /^[0-9]$/)) imsi += hi;
+		}
+		if (length(imsi) < 14) return '';
+		if (match(imsi, /^460(00|02|04|07|08|13|20)/)) return 'CMCC';
+		if (match(imsi, /^460(01|06|09|10)/)) return 'CU';
+		if (match(imsi, /^460(03|05|11|12)/)) return 'CT';
+		if (match(imsi, /^46015/)) return 'CBN';
+		return match(imsi, /^(302|310|311|312|334|404|405)/) ? substr(imsi, 0, 6) : substr(imsi, 0, 5);
+	};
+	let carrier = carrier_of('external');
+	let before = { apn: row[2], pdp_type: row[1], token, ...(carrier ? { carrier } : {}) };
 	let expected = saved && (saved.applied || (previous.mode == 'manual' ? previous : null));
-	let stale_saved = !!(saved && (!expected || lc(before.apn) != lc(expected.apn) || before.pdp_type != expected.pdp_type));
+	let carrier_changed = !!(sim_changed && saved && saved.carrier && carrier && saved.carrier != carrier);
+	let stale_saved = !!(saved && (carrier_changed || !expected || lc(before.apn) != lc(expected.apn) || before.pdp_type != expected.pdp_type));
 	if (stale_saved) saved = null;
+	else if (sim_changed && saved) {
+		/* Same-carrier SIM swap: Qualcomm MCFG does not reload .mbn when carrier matches,
+		 * leaving CID 1 stuck on the previous SIM's manual APN. Re-bind baseline restore to new token. */
+		saved = {
+			apn: saved.apn,
+			pdp_type: saved.pdp_type,
+			token,
+			...(carrier ? { carrier } : (saved.carrier ? { carrier: saved.carrier } : {}))
+		};
+	}
 	if (ethernet && !saved) return { status: 'session_only', config_changed: sim_changed || stale_saved };
-	let original = saved || before;
+	let original = saved ? {
+		apn: saved.apn,
+		pdp_type: saved.pdp_type,
+		token,
+		...(saved.carrier ? { carrier: saved.carrier } : (carrier ? { carrier } : {}))
+	} : before;
 	let target = ethernet ? original : { apn: cfg.mode == 'manual' ? cfg.apn : original.apn, pdp_type: cfg.pdp_type };
 	if (!match(target.apn, /^[A-Za-z0-9._-]{0,100}$/) || !match(target.pdp_type, /^(IP|IPV6|IPV4V6)$/) ||
 	    match(target.apn, /^(ims|sos|emergency)(\.|$)/i)) return { error: 'apn_profile_protected' };
@@ -253,6 +290,149 @@ function readNasMode() {
 
 function matchesSelection(actual, mode, plmn) {
 	return actual && actual.mode == mode && (mode == 0 || mode == 2 || actual.plmn == plmn);
+}
+
+function decodeEfIccid(ef_hex) {
+	if (!match(ef_hex || '', /^[0-9a-fA-F]{18,24}$/)) return '';
+	let out = '';
+	let u = uc(ef_hex);
+	for (let i = 0; i + 1 < length(u) && i < 20; i += 2)
+		out += substr(u, i + 1, 1) + substr(u, i, 1);
+	out = replace(out, /F+$/, '');
+	return (length(out) >= 15) ? out : '';
+}
+
+function simCarrierFromSlot(slot) {
+	if (slot != 'internal' && slot != 'external') return '';
+	let ef = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} imsi`);
+	if (!match(ef || '', /^[0-9a-fA-F]{16,24}$/)) return '';
+	let imsi = match(substr(ef, 2, 1), /^[0-9]$/) ? substr(ef, 2, 1) : '';
+	for (let i = 4; i + 1 < length(ef); i += 2) {
+		let lo = substr(ef, i + 1, 1), hi = substr(ef, i, 1);
+		if (match(lo, /^[0-9]$/)) imsi += lo;
+		if (match(hi, /^[0-9]$/)) imsi += hi;
+	}
+	if (length(imsi) < 14) return '';
+	if (match(imsi, /^460(00|02|04|07|08|13|20)/)) return 'CMCC';
+	if (match(imsi, /^460(01|06|09|10)/)) return 'CU';
+	if (match(imsi, /^460(03|05|11|12)/)) return 'CT';
+	if (match(imsi, /^46015/)) return 'CBN';
+	return match(imsi, /^(302|310|311|312|334|404|405)/) ? substr(imsi, 0, 6) : substr(imsi, 0, 5);
+}
+
+function readActiveSimIdentity(fast_state_only) {
+	let st = safe_json_obj(fs.readfile(STATE_JSON));
+	let slot = sh('/usr/sbin/u60-sim current');
+	if (slot != 'external' && slot != 'internal') {
+		let st_slot = '' + (st.modem?.current_sim || '');
+		if (st_slot == 'external' || st_slot == 'internal') slot = st_slot;
+		else return { slot: '', iccid: '', carrier: '' };
+	}
+	if (fast_state_only && st.modem?.sim_state == 'ready' &&
+	    (!st.modem?.current_sim || st.modem.current_sim == slot) &&
+	    match('' + (st.modem?.iccid || ''), /^[0-9A-F]{15,22}$/)) {
+		let st_imsi = '' + (st.modem?.imsi || '');
+		let c = '';
+		if (length(st_imsi) >= 6) {
+			if (match(st_imsi, /^460(00|02|04|07|08|13|20)/)) c = 'CMCC';
+			else if (match(st_imsi, /^460(01|06|09|10)/)) c = 'CU';
+			else if (match(st_imsi, /^460(03|05|11|12)/)) c = 'CT';
+			else if (match(st_imsi, /^46015/)) c = 'CBN';
+			else c = match(st_imsi, /^(302|310|311|312|334|404|405)/) ? substr(st_imsi, 0, 6) : substr(st_imsi, 0, 5);
+		}
+		return { slot, iccid: '' + st.modem.iccid, carrier: c };
+	}
+	let iccid = '';
+	for (let attempt = 0; attempt < 2; attempt++) {
+		iccid = decodeEfIccid(sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} iccid`));
+		if (iccid) break;
+		if (attempt == 0) sleep(150);
+	}
+	if (!iccid && st.modem?.sim_state == 'ready' &&
+	    (!st.modem?.current_sim || st.modem.current_sim == slot) &&
+	    match('' + (st.modem?.iccid || ''), /^[0-9A-F]{15,22}$/)) {
+		iccid = '' + st.modem.iccid;
+	}
+	let carrier = iccid ? simCarrierFromSlot(slot) : '';
+	return { slot, iccid, carrier };
+}
+
+function normalizeApnEntry(obj) {
+	let raw = (type(obj) == 'object') ? obj : {};
+	let raw_pdp = uc(trim('' + (raw.pdp_type || 'IPV4V6')));
+	let pdp_type = (raw_pdp == 'IPV4' || raw_pdp == 'IP') ? 'IP'
+		: ((raw_pdp == 'IPV6') ? 'IPV6'
+		: ((raw_pdp == 'ETHERNET' || raw_pdp == 'ETH') ? 'Ethernet' : 'IPV4V6'));
+	let apn_cand = trim('' + (raw.apn || ''));
+	let mode = (lc(trim('' + (raw.mode || 'auto'))) == 'manual' && match(apn_cand, /^[A-Za-z0-9._-]{1,62}$/)) ? 'manual' : 'auto';
+	let apn = (mode == 'manual') ? apn_cand : '';
+	let auth = uc(trim('' + (raw.auth || 'NONE')));
+	if (auth != 'PAP' && auth != 'CHAP' && auth != 'BOTH') auth = 'NONE';
+	let username = (auth == 'NONE') ? '' : replace(trim('' + (raw.username || '')), /[,'"\r\n]/g, '');
+	let password = (auth == 'NONE') ? '' : replace(trim('' + (raw.password || '')), /[,'"\r\n]/g, '');
+	return { mode, apn, pdp_type, auth, username, password };
+}
+
+function isDefaultApnEntry(e) {
+	return e.mode == 'auto' && e.apn == '' && e.pdp_type == 'IPV4V6' &&
+	       e.auth == 'NONE' && e.username == '' && e.password == '';
+}
+
+function resolveApnForIccid(raw_cfg, cur_iccid, prev_hint) {
+	let cfg = (type(raw_cfg) == 'object') ? raw_cfg : {};
+	let profiles = {};
+	if (type(cfg.sim_profiles) == 'object') {
+		for (let k in keys(cfg.sim_profiles)) {
+			if (!match(k, /^[0-9A-F]{15,22}$/)) continue;
+			let pe = normalizeApnEntry(cfg.sim_profiles[k]);
+			if (!isDefaultApnEntry(pe)) profiles[k] = pe;
+		}
+	}
+	let has_top = (cfg.mode != null || cfg.apn != null || cfg.pdp_type != null || cfg.auth != null);
+	let top_entry = normalizeApnEntry(cfg);
+	let owner = match('' + (cfg.iccid || ''), /^[0-9A-F]{15,22}$/) ? ('' + cfg.iccid) : '';
+	if (!owner && has_top) {
+		let tok_id = decodeEfIccid('' + (cfg.profile_restore?.token || ''));
+		let hint_id = match('' + (prev_hint || ''), /^[0-9A-F]{15,22}$/) ? ('' + prev_hint) : '';
+		owner = tok_id || hint_id;
+	}
+	if (!cur_iccid) {
+		return { entry: top_entry, profiles, dirty: false, swapped: false };
+	}
+	if (owner && owner != cur_iccid) {
+		if (has_top && !isDefaultApnEntry(top_entry)) profiles[owner] = top_entry;
+		else delete profiles[owner];
+		let next_e = profiles[cur_iccid] ? normalizeApnEntry(profiles[cur_iccid]) : normalizeApnEntry({});
+		return { entry: next_e, profiles, dirty: true, swapped: true };
+	}
+	if (has_top && !isDefaultApnEntry(top_entry)) profiles[cur_iccid] = top_entry;
+	else delete profiles[cur_iccid];
+	let dirty = (has_top && cfg.iccid != cur_iccid);
+	return { entry: top_entry, profiles, dirty, swapped: false };
+}
+
+function lockFileRetry(path, mode_octal, tries, wait_ms) {
+	let fh = fs.open(path, 'a', mode_octal || 0600);
+	if (!fh) return null;
+	for (let i = 0; i < (tries || 1); i++) {
+		if (fh.lock('xn')) return fh;
+		if (i + 1 < (tries || 1)) sleep(wait_ms || 100);
+	}
+	fh.close();
+	return null;
+}
+
+function writeJsonAtomic(path, obj) {
+	let tmp = `${path}.tmp.${MY_PID}`;
+	let contents = sprintf('%J\n', obj);
+	let file = fs.open(tmp, 'w', 0600);
+	let wrote = file?.write(contents);
+	let closed = file?.close();
+	if (wrote != length(contents) || !closed || !fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return true;
 }
 
 function changeMode(choice, selection) {
@@ -1097,6 +1277,15 @@ function parse_chg_policy_val(raw) {
 	return 0;
 }
 
+function get_saved_chg_limit() {
+	let raw = fs.readfile(CHG_LIMIT_FILE);
+	if (raw != null) {
+		let v = int(trim(raw), 10);
+		if (v >= CHG_LIMIT_MIN && v <= CHG_LIMIT_MAX) return v;
+	}
+	return CHG_LIMIT_DEFAULT;
+}
+
 function get_saved_chg_policy() {
 	let raw = fs.readfile('/data/openwrt-custom/state/charge_policy');
 	if (raw != null) return parse_chg_policy_val(raw);
@@ -1134,10 +1323,10 @@ function apply_chg_policy_hw(pol) {
 	}
 
 	if (pol == 1) {
-		let has_zte_fg = fs.access('/sys/class/power/zte_power/battery_zte/fake_ratio');
+		let chg_lim = get_saved_chg_limit();
 		let cap = int(trim(fs.readfile('/sys/class/power_supply/battery/capacity') || fs.readfile('/data/openwrt-custom/state/last_battery_pct') || '100'), 10);
 		if (fs.access(rchg_p) && fs.access(rcur_p)) {
-			if (has_zte_fg ? (cap == 80) : (cap >= 80)) {
+			if (cap >= chg_lim) {
 				fs.writefile(rcur_p, '0\n');
 				fs.writefile(rchg_p, '1\n');
 			} else {
@@ -1639,21 +1828,97 @@ if (cmd == 'signaling') {
 	print(sprintf('%J\n', request));
 } else if (cmd == 'apn-get') {
 	let cfg = safe_json_obj(fs.readfile(APN_CFG));
+	let last_sim = safe_json_obj(fs.readfile(LAST_APN_SIM));
 	let st = safe_json_obj(fs.readfile(STATE_JSON));
-	let live_apn = st.modem?.data_apn || st.modem?.dnn || '';
-	let raw_pdp = uc(trim('' + (cfg.pdp_type || 'IPV4V6')));
-	let norm_pdp = (raw_pdp == 'IPV4' || raw_pdp == 'IP') ? 'IP'
-		: ((raw_pdp == 'IPV6') ? 'IPV6'
-		: ((raw_pdp == 'ETHERNET' || raw_pdp == 'ETH') ? 'Ethernet' : 'IPV4V6'));
+	let sim = readActiveSimIdentity(true);
+	let eff = resolveApnForIccid(cfg, sim.iccid, last_sim.iccid || '').entry;
+	let st_iccid = '' + (st.modem?.iccid || '');
+	let live_apn = (!sim.iccid || !st_iccid || st_iccid == sim.iccid) ? (st.modem?.data_apn || st.modem?.dnn || '') : '';
 	print(sprintf('%J\n', {
 		ok: true,
-		mode: (cfg.mode == 'manual') ? 'manual' : 'auto',
-		apn: '' + (cfg.apn || ''),
-		pdp_type: norm_pdp,
-		auth: '' + (cfg.auth || 'NONE'),
-		username: '' + (cfg.username || ''),
-		has_password: length('' + (cfg.password || '')) > 0,
+		iccid: sim.iccid,
+		mode: eff.mode,
+		apn: eff.apn,
+		pdp_type: eff.pdp_type,
+		auth: eff.auth,
+		username: eff.username,
+		has_password: length('' + (eff.password || '')) > 0,
 		live_apn
+	}));
+} else if (cmd == 'apn-sync') {
+	let consume_reattach = (ARGV[1] == '--consume-reattach');
+	let prev_arg = (!consume_reattach && ARGV[1]) ? trim('' + ARGV[1]) : trim('' + (ARGV[2] || ''));
+	fs.mkdir(fs.dirname(APN_CFG));
+	let lock = lockFileRetry(APN_CFG + '.lock', 0600, 25, 100);
+	if (!lock) {
+		print('{"ok":false,"error":"config_locked"}\n');
+		exit(1);
+	}
+	let sim = readActiveSimIdentity(false);
+	if (!sim.iccid) {
+		lock.close();
+		print('{"ok":false,"reason":"sim_not_ready"}\n');
+		exit(0);
+	}
+	let last_sim = safe_json_obj(fs.readfile(LAST_APN_SIM));
+	let cur = safe_json_obj(fs.readfile(APN_CFG));
+	let prev_iccid = (match(prev_arg, /^[0-9A-F]{15,22}$/) ? prev_arg : '') ||
+	                 (match('' + (last_sim.iccid || ''), /^[0-9A-F]{15,22}$/) ? ('' + last_sim.iccid) : '') ||
+	                 (match('' + (cur.iccid || ''), /^[0-9A-F]{15,22}$/) ? ('' + cur.iccid) : '') ||
+	                 decodeEfIccid('' + (cur.profile_restore?.token || ''));
+	let sim_swapped = !!(prev_iccid && prev_iccid != sim.iccid);
+	let same_carrier_swap = !!(sim_swapped && (!last_sim.carrier || !sim.carrier || last_sim.carrier == sim.carrier));
+	let res = resolveApnForIccid(cur, sim.iccid, prev_iccid);
+	let profiles = res.profiles;
+	if (!isDefaultApnEntry(res.entry)) profiles[sim.iccid] = res.entry;
+	else delete profiles[sim.iccid];
+	let next_cfg = {
+		...res.entry,
+		iccid: sim.iccid,
+		...(length(keys(profiles)) > 0 ? { sim_profiles: profiles } : {})
+	};
+	let cid1_changed = false;
+	let need_plan = !!(cur.profile_restore || res.dirty || !isDefaultApnEntry(res.entry));
+	if (need_plan) {
+		let at_lock = lockFileRetry('/tmp/u60-at.lock', 0600, 25, 200);
+		if (at_lock) {
+			let plan = apnProfilePlan(next_cfg, cur);
+			if (!plan.error) {
+				if (plan.changed && writeApnProfile(plan.target, plan.token))
+					cid1_changed = true;
+				if (res.dirty || plan.changed || plan.config_changed)
+					writeJsonAtomic(APN_CFG, next_cfg);
+			}
+			at_lock.close();
+		} else if (res.dirty) {
+			if (cur.profile_restore) next_cfg.profile_restore = cur.profile_restore;
+			writeJsonAtomic(APN_CFG, next_cfg);
+		}
+	}
+	let pending_reattach = (last_sim.pending_reattach_iccid == sim.iccid);
+	if (cid1_changed) pending_reattach = true;
+	if (sim_swapped && fs.access('/tmp/run/u60-5g-booted')) pending_reattach = true;
+	let reattach_needed = pending_reattach;
+	writeJsonAtomic(LAST_APN_SIM, {
+		iccid: sim.iccid,
+		slot: sim.slot,
+		carrier: sim.carrier,
+		pending_reattach_iccid: consume_reattach ? '' : (pending_reattach ? sim.iccid : ''),
+		updated: time()
+	});
+	lock.close();
+	print(sprintf('%J\n', {
+		ok: true,
+		iccid: sim.iccid,
+		slot: sim.slot,
+		carrier: sim.carrier,
+		sim_swapped,
+		same_carrier_swap,
+		cid1_changed,
+		reattach_needed,
+		mode: next_cfg.mode,
+		apn: next_cfg.apn,
+		pdp_type: next_cfg.pdp_type
 	}));
 } else if (cmd == 'apn-set') {
 	let raw = ARGV[1] || '';
@@ -1682,28 +1947,32 @@ if (cmd == 'signaling') {
 	}
 
 	fs.mkdir(fs.dirname(APN_CFG));
-	let lock = fs.open(APN_CFG + '.lock', 'a', 0600);
-	if (!lock || !lock.lock('xn')) {
-		if (lock) lock.close();
+	let lock = lockFileRetry(APN_CFG + '.lock', 0600, 15, 100);
+	if (!lock) {
 		print('{"ok":false,"error":"config_locked"}\n');
 		exit(1);
 	}
 
+	let sim = readActiveSimIdentity(false);
+	let last_sim = safe_json_obj(fs.readfile(LAST_APN_SIM));
 	let cur = safe_json_obj(fs.readfile(APN_CFG));
-	let mode = lc(trim('' + (p.mode ?? cur.mode ?? 'auto')));
+	let res = resolveApnForIccid(cur, sim.iccid, last_sim.iccid || '');
+	let base = res.entry;
+
+	let mode = lc(trim('' + (p.mode ?? base.mode ?? 'auto')));
 	if (mode != 'manual' && mode != 'auto') {
 		lock.close();
 		print('{"ok":false,"error":"invalid_mode"}\n');
 		exit(1);
 	}
-	let apn = (mode == 'manual') ? trim('' + (p.apn ?? cur.apn ?? '')) : '';
+	let apn = (mode == 'manual') ? trim('' + (p.apn ?? base.apn ?? '')) : '';
 	if (mode == 'manual' && !match(apn, /^[A-Za-z0-9._-]{1,62}$/)) {
 		lock.close();
 		print('{"ok":false,"error":"invalid_apn"}\n');
 		exit(1);
 	}
 
-	let pdp = uc(trim('' + (p.pdp_type ?? cur.pdp_type ?? 'IPV4V6')));
+	let pdp = uc(trim('' + (p.pdp_type ?? base.pdp_type ?? 'IPV4V6')));
 	if (pdp == 'IPV4') pdp = 'IP';
 	if (pdp == 'ETHERNET' || pdp == 'ETH') pdp = 'Ethernet';
 	if (pdp != 'IP' && pdp != 'IPV6' && pdp != 'IPV4V6' && pdp != 'Ethernet') {
@@ -1712,21 +1981,31 @@ if (cmd == 'signaling') {
 		exit(1);
 	}
 
-	let auth = uc(trim('' + (p.auth ?? cur.auth ?? 'NONE')));
+	let auth = uc(trim('' + (p.auth ?? base.auth ?? 'NONE')));
 	if (auth != 'PAP' && auth != 'CHAP' && auth != 'BOTH') auth = 'NONE';
 
-	let username = (auth == 'NONE') ? '' : replace(trim('' + (p.username ?? cur.username ?? '')), /[,'"\r\n]/g, '');
-	let raw_pw = (p.keep_password && (p.password == null || p.password === '')) ? (cur.password ?? '') : (p.password ?? cur.password ?? '');
+	let username = (auth == 'NONE') ? '' : replace(trim('' + (p.username ?? base.username ?? '')), /[,'"\r\n]/g, '');
+	let raw_pw = (p.keep_password && (p.password == null || p.password === '')) ? (base.password ?? '') : (p.password ?? base.password ?? '');
 	let password = (auth == 'NONE') ? '' : replace(trim('' + raw_pw), /[,'"\r\n]/g, '');
 
-	let next_cfg = { mode, apn, pdp_type: pdp, auth, username, password };
-	let unchanged = true;
-	for (let key in keys(next_cfg)) {
-		if (next_cfg[key] !== (cur[key] ?? '')) unchanged = false;
+	let next_entry = { mode, apn, pdp_type: pdp, auth, username, password };
+	let unchanged = !res.dirty;
+	for (let key in keys(next_entry)) {
+		if (next_entry[key] !== (base[key] ?? '')) unchanged = false;
 	}
+	let profiles = res.profiles;
+	if (sim.iccid) {
+		if (!isDefaultApnEntry(next_entry)) profiles[sim.iccid] = next_entry;
+		else delete profiles[sim.iccid];
+	}
+	let next_cfg = {
+		...next_entry,
+		...(sim.iccid ? { iccid: sim.iccid } : {}),
+		...(length(keys(profiles)) > 0 ? { sim_profiles: profiles } : {})
+	};
 
-	let at_lock = fs.open('/tmp/u60-at.lock', 'a');
-	if (!at_lock || !at_lock.lock('xn')) {
+	let at_lock = lockFileRetry('/tmp/u60-at.lock', 0600, 25, 200);
+	if (!at_lock) {
 		lock.close();
 		print('{"ok":false,"error":"busy"}\n');
 		exit(1);
@@ -1769,6 +2048,15 @@ if (cmd == 'signaling') {
 			print(sprintf('%J\n', { ok: false, error: 'config_write_failed', restored }));
 			exit(1);
 		}
+		if (sim.iccid) {
+			writeJsonAtomic(LAST_APN_SIM, {
+				iccid: sim.iccid,
+				slot: sim.slot,
+				carrier: sim.carrier,
+				pending_reattach_iccid: '',
+				updated: time()
+			});
+		}
 		at_lock.close();
 		/* The WDS session still carries the explicit APN and authentication. */
 		let mobile_enabled = !fs.stat('/data/openwrt-custom/state/mobile-data.disabled') &&
@@ -1789,10 +2077,85 @@ if (cmd == 'signaling') {
 		}
 		trigger_slow_refresh();
 	} else {
+		if (sim.iccid && last_sim.iccid != sim.iccid) {
+			writeJsonAtomic(LAST_APN_SIM, {
+				iccid: sim.iccid,
+				slot: sim.slot,
+				carrier: sim.carrier,
+				pending_reattach_iccid: '',
+				updated: time()
+			});
+		}
 		at_lock.close();
 	}
 	lock.close();
-	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply, profile_sync: plan.status }));
+	print(sprintf('%J\n', { ok: true, iccid: sim.iccid, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply, profile_sync: plan.status }));
+} else if (cmd == 'modem-bands') {
+	let st = safe_json(fs.readfile(STATE_JSON) || sh('/usr/sbin/u60-modemd --once') || '', {});
+	let m = st.modem || {};
+	let caps_p = '/tmp/run/u60-band-caps.json';
+	let caps = safe_json(fs.readfile(caps_p) || '', null);
+	let csv_to_arr = function(csv, max_b) {
+		let arr = [];
+		for (let tok in split('' + (csv || ''), /[^0-9]+/)) {
+			if (!tok) continue;
+			let n = int(tok, 10);
+			if (n >= 1 && n <= max_b && index(arr, n) < 0)
+				push(arr, n);
+		}
+		sort(arr, (a, b) => a - b);
+		return arr;
+	};
+	if (!caps || !caps.lte_band_caps || !caps.nr_band_caps) {
+		let qlock = fs.open('/tmp/run/u60-qmi.lock', 'w', 0600);
+		if (qlock) qlock.lock('x');
+		let dms_raw = sh('qmicli -d qrtr://3 --dms-get-band-capabilities');
+		if (qlock) qlock.close();
+		let parse_dms = function(raw_str, pfx_re, max_b) {
+			if (!raw_str) return '';
+			let nums = [];
+			for (let tok in split(lc(raw_str), /[,;\s]+/)) {
+				tok = trim(tok);
+				if (!tok) continue;
+				let mm = match(tok, pfx_re);
+				if (!mm) continue;
+				let bn = int(mm[2], 10);
+				if (bn >= 1 && bn <= max_b && index(nums, bn) < 0)
+					push(nums, bn);
+			}
+			sort(nums, (a, b) => a - b);
+			return join(',', map(nums, (n) => '' + n));
+		};
+		let mlte = match(dms_raw, /LTE bands \(extended\):\s*'([^']+)'/) ||
+		           match(dms_raw, /LTE bands:\s*'([^']+)'/);
+		let mnr  = match(dms_raw, /NR5G bands:\s*'([^']+)'/);
+		let lte_csv = mlte ? parse_dms(mlte[1], /^(eutran-)?([1-9][0-9]{0,2})$/, 256) : '';
+		let nr_csv  = mnr  ? parse_dms(mnr[1],  /^(nr5g-)?([1-9][0-9]{0,2})$/, 512)  : '';
+		if (lte_csv != '' || nr_csv != '') {
+			caps = { lte_band_caps: lte_csv, nr_band_caps: nr_csv, ts: time() };
+			fs.mkdir('/tmp/run');
+			fs.writefile(caps_p + '.tmp', sprintf('%J\n', caps));
+			fs.rename(caps_p + '.tmp', caps_p);
+		}
+	}
+	let lte_caps_csv = (caps && caps.lte_band_caps) || m.lte_band_caps || '';
+	let nr_caps_csv  = (caps && caps.nr_band_caps)  || m.nr_band_caps  || '';
+	print(sprintf('%J\n', {
+		ok: true,
+		lte_caps: csv_to_arr(lte_caps_csv, 256),
+		nr_caps: csv_to_arr(nr_caps_csv, 512),
+		lte_band_caps: lte_caps_csv,
+		nr_band_caps: nr_caps_csv,
+		lte_bands: m.lte_bands || '',
+		nr_sa_bands: m.nr_sa_bands || '',
+		nr_nsa_bands: m.nr_nsa_bands || ''
+	}));
+} else if (cmd == 'power') {
+	let st = safe_json(fs.readfile(STATE_JSON) || sh('/usr/sbin/u60-modemd --once') || '', {});
+	let p = st.power || {};
+	if (p.battery_power_w == null && p.bat_power_w != null)
+		p.battery_power_w = p.bat_power_w;
+	print(sprintf('%J\n', { ok: true, ...p }));
 } else if (cmd == 'set-bands') {
 	let lte = replace(ARGV[1] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let sa  = replace(ARGV[2] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
@@ -3155,6 +3518,34 @@ if (cmd == 'signaling') {
 	// Delegate all Type-C PR_Swap/DR_Swap, SY6998 online_mbb & UDC transitions exclusively
 	// to u60-modemd's single-owner state machine so CLI calls never race with daemon ticks.
 	print(sprintf('%J\n', { ok: true, rev_chg_mode: m }));
+} else if (cmd == 'charge-limit') {
+	let sub = lc(trim('' + (ARGV[1] ?? 'status')));
+	if (sub == '' || sub == 'status' || sub == 'get') {
+		print(sprintf('%J\n', {
+			ok: true,
+			chg_limit: get_saved_chg_limit()
+		}));
+	} else {
+		let lim = int(sub, 10);
+		if (lim < CHG_LIMIT_MIN || lim > CHG_LIMIT_MAX) {
+			print(sprintf('%J\n', {
+				ok: false,
+				error: 'invalid_limit',
+				chg_limit: get_saved_chg_limit()
+			}));
+		} else {
+			fs.mkdir('/data/openwrt-custom/state');
+			let saved = fs.writefile('/data/openwrt-custom/state/charge_limit', `${lim}\n`) != null;
+			let pol = get_saved_chg_policy();
+			let hw_ok = (pol == 1) ? apply_chg_policy_hw(pol) : true;
+			trigger_slow_refresh();
+			print(sprintf('%J\n', {
+				ok: saved && hw_ok,
+				chg_limit: lim,
+				chg_policy: pol
+			}));
+		}
+	}
 } else if (cmd == 'charge-policy') {
 	let sub = lc(trim('' + (ARGV[1] ?? 'status')));
 	if (sub == 'status' || sub == 'get') {
@@ -3167,6 +3558,7 @@ if (cmd == 'signaling') {
 			ok: true,
 			chg_policy: pol,
 			charge_policy: pol,
+			chg_limit: get_saved_chg_limit(),
 			chg_suspend: (pol == 2),
 			charge_suspend: (pol == 2),
 			zte_customer_mode: cm,
@@ -3184,6 +3576,7 @@ if (cmd == 'signaling') {
 			ok: saved && hw_ok,
 			chg_policy: pol,
 			charge_policy: pol,
+			chg_limit: get_saved_chg_limit(),
 			chg_suspend: (pol == 2),
 			charge_suspend: (pol == 2)
 		}));
@@ -3305,6 +3698,15 @@ if (cmd == 'signaling') {
 	}
 	spawn_detached(`/usr/sbin/u60-wifi-mgr set-channel ${band} ${ch}`, '/tmp/u60-wifi-chan.log');
 	print(sprintf('%J\n', { ok: true, band, channel: ch }));
+} else if (cmd == 'wifi-set-htmode') {
+	let band = replace(lc(trim('' + (ARGV[1] || '5g'))), /[^0-9a-z]/g, '');
+	let ht = replace(uc(trim('' + (ARGV[2] || ''))), /[^0-9A-Z]/g, '');
+	if ((band != '2g' && band != '5g' && band != '6g') || !ht) {
+		print('{"ok":false,"error":"invalid_htmode"}\n');
+		exit(1);
+	}
+	spawn_detached(`/usr/sbin/u60-wifi-mgr set-htmode ${band} ${ht}`, '/tmp/u60-wifi-chan.log');
+	print(sprintf('%J\n', { ok: true, band, htmode: ht }));
 } else if (cmd == 'wifi-rep-scan') {
 	spawn_detached('flock -n /tmp/u60-rep-scan.flock sh -c "rm -f /tmp/u60-rep-scan-done; /usr/sbin/u60-wifi-mgr scan > /tmp/u60-rep-scan.json.tmp && mv /tmp/u60-rep-scan.json.tmp /tmp/u60-rep-scan.json; echo 1 > /tmp/u60-rep-scan-done"', '/tmp/u60-rep-scan.log');
 	print('{"ok":true,"scanning":true}\n');

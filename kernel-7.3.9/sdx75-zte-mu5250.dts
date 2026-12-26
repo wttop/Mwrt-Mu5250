@@ -801,6 +801,8 @@
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 		};
 
@@ -823,6 +825,8 @@
 			regulator-min-microvolt = <864000>;
 			regulator-max-microvolt = <912000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 		};
 
@@ -831,6 +835,8 @@
 			regulator-min-microvolt = <1770000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 		};
 
@@ -839,6 +845,9 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 			regulator-boot-on;
 			regulator-always-on;
 		};
@@ -869,6 +878,8 @@
 			regulator-min-microvolt = <3008000>;
 			regulator-max-microvolt = <3088000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 		};
 
@@ -953,7 +964,9 @@
 };
 
 &{/reboot-mode} {
+	mode-poweroff = <0x20>;
 	mode-normal = <0x21>;
+	mode-panic = <0x22>;
 };
 
 /* Clear XBL's default TCSR 0x10 Sahara RAMDUMP cookie at boot so warm-reset/WDT never hangs in Sahara */
@@ -1077,6 +1090,30 @@
 		};
 	};
 
+	pcie0_sleep_state: pcie0-sleep-state {
+		perst-pins {
+			pins = "gpio44";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		/* Disconnect 1.8V pull-up when WCN7850 is powered off (0V on CLKREQ#) */
+		clkreq-pins {
+			pins = "gpio43";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		wake-pins {
+			pins = "gpio42";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
 	wlan_en_default: wlan-en-default-state {
 		pins = "gpio80";
 		function = "gpio";
@@ -1105,29 +1142,84 @@
 			drive-strength = <10>;
 			bias-disable;
 		};
+
+		pwr-pins {
+			pins = "gpio83", "gpio89";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 
 	qpic_lcd_sleep: qpic-lcd-sleep-state {
+		/* Drive EBI2 CS#/RS LOW (0V) so GPIO99 never back-feeds unpowered ST77926 */
 		cs-rs-pins {
 			pins = "gpio99", "gpio101";
-			function = "ebi2_lcd";
+			function = "gpio";
 			drive-strength = <2>;
-			bias-disable;
+			bias-pull-down;
+			output-low;
 		};
 
 		te-pins {
 			pins = "gpio98";
-			function = "ebi2_lcd_te";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		pwr-pins {
+			pins = "gpio83", "gpio89";
+			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
 		};
 	};
 
-	ts_int_default: ts-int-default-state {
-		pins = "gpio121";
+	bl_pins_default: bl-pins-default-state {
+		pins = "gpio84", "gpio86";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-up;
+		bias-disable;
+	};
+
+	ts_int_default: ts-int-default-state {
+		int-pins {
+			pins = "gpio121";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		rst-pins {
+			pins = "gpio108";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	ts_int_sleep: ts-int-sleep-state {
+		int-pins {
+			pins = "gpio121";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		rst-pins {
+			pins = "gpio108";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+
+	nfc_csn_default: nfc-csn-default-state {
+		pins = "gpio119";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	sy6998_int_default: sy6998-int-default-state {
@@ -1159,8 +1251,9 @@
 	status = "okay";
 };
 
-/* USB 3.x + eUSB2 Dynamic Dual-Role OTG (CDC-NCM 192.168.0.1 Peripheral + xHCI 1G/2.5G/5G RJ45 Host) */
+/* USB 3.x + eUSB2 Dynamic Dual-Role OTG (GSI-RNDIS/ECM 192.168.0.1 Peripheral + xHCI 1G/2.5G/5G RJ45 Host) */
 &usb {
+	dma-coherent;
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
@@ -1431,7 +1524,8 @@
 		wake-gpios = <&tlmm 42 GPIO_ACTIVE_HIGH>;
 
 		pinctrl-0 = <&pcie0_default_state>;
-		pinctrl-names = "default";
+		pinctrl-1 = <&pcie0_sleep_state>;
+		pinctrl-names = "default", "sleep";
 
 		status = "okay";
 
@@ -1561,6 +1655,8 @@
 		reg = <0x5b>;
 		pwr-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
 		shdn-gpios = <&tlmm 84 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&bl_pins_default>;
 		isel-range = <2>;
 	};
 
@@ -1570,9 +1666,9 @@
 		interrupts-extended = <&tlmm 121 IRQ_TYPE_EDGE_FALLING>;
 		irq-gpios = <&tlmm 121 GPIO_ACTIVE_LOW>;
 		rst-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
+		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&ts_int_default>;
-		wakeup-source;
+		pinctrl-1 = <&ts_int_sleep>;
 	};
 };
 
@@ -1596,5 +1692,7 @@
 /* i2c-3 (99c000.i2c): Fudan Micro FM11NT082C Onboard NFC Tag EEPROM (0x57, CSN TLMM GPIO 119) */
 &i2c7 {
 	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_i2c7_data_clk>, <&nfc_csn_default>;
 	status = "okay";
 };

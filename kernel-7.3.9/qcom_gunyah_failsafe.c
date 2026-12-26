@@ -654,9 +654,22 @@ static void u60_syscore_resume(void *data)
 	u60_s2idle_restore_early();
 }
 
+static void u60_syscore_shutdown(void *data)
+{
+	if (system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_HALT) {
+		long ctrl_rc = 0, st_rc = 0;
+		unsigned long st_state = 0;
+
+		gh_wdt_disable_for_suspend(&ctrl_rc, &st_rc, &st_state);
+		pr_info("u60-failsafe: EL2 Gunyah WDT disarmed for poweroff (ctrl=%ld st=%ld/0x%lx)\n",
+			ctrl_rc, st_rc, st_state);
+	}
+}
+
 static const struct syscore_ops u60_syscore_ops = {
 	.suspend = u60_syscore_suspend,
 	.resume = u60_syscore_resume,
+	.shutdown = u60_syscore_shutdown,
 };
 
 static struct syscore u60_syscore = {
@@ -711,8 +724,14 @@ static int u60_wdt_reboot_notify(struct notifier_block *nb,
 
 	WRITE_ONCE(u60_in_suspend, 1);
 	timer_delete_sync(&u60_wdt_timer);
-	arm_smccc_1_1_smc(GH_VIRT_WDT_SET_TIME, 3500, 5000, &res);
-	arm_smccc_1_1_smc(GH_VIRT_WDT_PET, 0, 0, &res);
+	if (action == SYS_POWER_OFF || action == SYS_HALT) {
+		/* Allow device_shutdown() (eMMC cache flush) to finish; syscore_shutdown disarms WDT before PSCI SYSTEM_OFF */
+		arm_smccc_1_1_smc(GH_VIRT_WDT_SET_TIME, 12000, 15000, &res);
+		arm_smccc_1_1_smc(GH_VIRT_WDT_PET, 0, 0, &res);
+	} else {
+		arm_smccc_1_1_smc(GH_VIRT_WDT_SET_TIME, 3500, 5000, &res);
+		arm_smccc_1_1_smc(GH_VIRT_WDT_PET, 0, 0, &res);
+	}
 	return NOTIFY_DONE;
 }
 

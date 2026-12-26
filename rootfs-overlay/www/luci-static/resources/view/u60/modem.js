@@ -2,6 +2,7 @@
 'require view';
 'require dom';
 'require fs';
+'require u60.power as powerInfo';
 'require poll';
 'require ui';
 
@@ -267,19 +268,6 @@ return view.extend({
 		var hwSection = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ 'SIM 卡 · 设备信息 · 电源与温控' ])
 		]);
-		var rcm = Number((p.rev_chg_mode != null ? p.rev_chg_mode : p.reverse_charge_mode) || 0);
-		var cpol = Number((p.chg_policy != null ? p.chg_policy : p.charge_policy) || 0);
-		var directLbl = (cpol === 2)
-			? '旁路直供（USB 零电流直供电）'
-			: ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
-				? '旁路直供（80% 久充保护）'
-				: ((p.battery_pct != null && p.battery_pct >= 100) ? '已充满（USB 直供保电）' : '旁路直供（充电保护）'));
-		var pModeMap = {
-			'otg': (rcm === 2) ? '18W 快充供电' : '反向供电 (OTG)',
-			'direct': directLbl,
-			'charging': '正在充电',
-			'battery': '电池供电'
-		};
 		var infoRows = [
 			[ '调制解调器平台', 'Qualcomm Snapdragon X75 (SDX75 / 5G-Advanced)' ],
 			[ '运营商标识 (PLMN / NITZ / SPN)', (m.operator_zh || '--') + (m.spn ? '  ·  EF_SPN: ' + m.spn : '') + (m.nitz_long ? '  ·  NITZ/EONS: ' + m.nitz_long : '') + (m.op_source ? ' (' + m.op_source + ')' : '') ],
@@ -287,7 +275,7 @@ return view.extend({
 			[ 'SIM 卡标识 (ICCID / IMSI)', 'ICCID: ' + (m.iccid || '--') + '  ·  IMSI: ' + (m.imsi || '--') ],
 			[ '网络制式策略', ({ 'auto': '自动 (5G/4G/3G)', '5g_4g': '5G / 4G 自动切换', '5g_sa': '仅 5G SA 独立组网', '4g_only': '仅 4G LTE' })[m.mode_pref] || (m.mode_pref || '自动') ],
 			[ '高铁抗多普勒模式', airMode ? '射频已关闭' : (m.hst_mode ? ('工作中（基带自动触发 · ' + (m.hst_5g && m.hst_lte ? '5G+4G' : (m.hst_5g ? '5G NR' : '4G LTE')) + '）') : '待命（SDX75 基带自动检测触发）') ],
-			[ '电源与供电状态', (p.battery_pct != null ? p.battery_pct + '%' : '--') + ' · ' + (pModeMap[p.mode] || p.status || '') + ' · 电压 ' + (p.voltage_mv || 0) + ' mV · 功率 ' + (p.power_w || 0) + ' W' ],
+			[ '电源与供电状态', (p.battery_pct != null ? p.battery_pct + '%' : '--') + ' · ' + powerInfo.detail(p) ],
 			[ '硬件温度监测', '处理器 ' + (p.temp_cpu_c || '--') + ' °C  ·  基带射频 ' + (p.temp_mdm_c || '--') + ' °C  ·  电池 ' + (p.temp_bat_c || '--') + ' °C' ]
 		];
 		var hwTbl = E('table', { 'class': 'table' });

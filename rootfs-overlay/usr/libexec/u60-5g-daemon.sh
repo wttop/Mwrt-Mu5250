@@ -43,8 +43,8 @@ cleanup() {
 trap cleanup INT TERM
 
 log() {
-	logger -t u60-5g "$*" 2>/dev/null || :
-	printf '[u60-5g] %s\n' "$*" >&2
+	# procd already forwards stderr at daemon.err. Use it only if syslog fails.
+	logger -t u60-5g "$*" 2>/dev/null || printf '[u60-5g] %s\n' "$*" >&2
 }
 
 optimize_modem_once() {
@@ -219,7 +219,101 @@ else
 	/usr/sbin/u60-ipa-ctl vnd rmnet_ipa0 1 rmnet_data0 >/dev/null 2>&1 || :
 fi
 
-# Pre-read user APN & PDP / PDU protocol configuration so IPA endpoint & mux channel match IP vs L2 Ethernet PDU
+rm -f "$STATE_FILE" /tmp/run/u60-5g.iccid
+mkdir -p /tmp/run /tmp/resolv.conf.d
+
+# Enable IPv6 forwarding across all interfaces before bringing up rmnet_data0
+sysctl -qw net.ipv4.ip_forward=1
+sysctl -qw net.ipv6.conf.all.forwarding=1
+sysctl -qw net.ipv6.conf.default.forwarding=1
+
+# Honor persistent user SIM slot preference (/data/openwrt-custom/state/sim-pref) if present
+SIM_PREF_FILE="/data/openwrt-custom/state/sim-pref"
+if [ -s "$SIM_PREF_FILE" ] && [ -x /usr/sbin/u60-sim ]; then
+	want_sim="$(tr -d ' \t\r\n' < "$SIM_PREF_FILE" 2>/dev/null || :)"
+	if [ "$want_sim" = "external" ] || [ "$want_sim" = "internal" ]; then
+		cur_sim="$(/usr/sbin/u60-sim current 2>/dev/null || :)"
+		if [ -n "$cur_sim" ] && [ "$cur_sim" != "unknown" ] && [ "$cur_sim" != "$want_sim" ]; then
+			log "Restoring preferred SIM slot: $want_sim (was $cur_sim)"
+			/usr/sbin/u60-sim set "$want_sim" >/dev/null 2>&1 || :
+		fi
+	fi
+fi
+
+# Resolve live GW provisioning BEFORE reading APN config so SIM hot-swap never pre-loads
+# the previous card's APN while waiting for the newly inserted card to initialize.
+SUB=0
+if [ -x /usr/sbin/u60-sim ]; then
+	logged_wait=0
+	while :; do
+		sim_st="$(/usr/sbin/u60-sim status 2>/dev/null || echo unknown)"
+		case "$sim_st" in
+			external) SUB=1; break ;;
+			internal) SUB=2; break ;;
+			both)
+				if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then
+					SUB=2
+				else
+					SUB=1
+				fi
+				break
+				;;
+			*)
+				if [ "$logged_wait" = "0" ]; then
+					log "Waiting for an active SIM subscription (status=$sim_st)..."
+					logged_wait=1
+				fi
+				sleep 5 &
+				wait $! || exit 0
+				;;
+		esac
+	done
+fi
+
+uim_slot="external"
+[ "$SUB" = "2" ] && uim_slot="internal"
+
+# Sync per-ICCID APN profile & restore Modem EFS CID 1 if previous same-carrier SIM modified it
+cur_sim_iccid=""
+cid1_changed="false"
+reattach_needed="false"
+if [ -x /usr/bin/u60-ctl ]; then
+	sync_json="$(/usr/bin/u60-ctl apn-sync --consume-reattach 2>/dev/null || :)"
+	if [ -n "$sync_json" ]; then
+		cur_sim_iccid="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.iccid' 2>/dev/null || :)"
+		cid1_changed="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.cid1_changed' 2>/dev/null || echo false)"
+		reattach_needed="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.reattach_needed' 2>/dev/null || echo false)"
+	fi
+fi
+if [ -z "$cur_sim_iccid" ] && [ -x /usr/sbin/u60-nas-ctl ]; then
+	ef_iccid="$(/usr/sbin/u60-nas-ctl uim-read-ef "$uim_slot" iccid 2>/dev/null || :)"
+	cur_sim_iccid="$(printf '%s\n' "$ef_iccid" | awk '/^[0-9a-fA-F]{18,24}$/ {
+		u = toupper($0); s = ""
+		for (i = 1; i + 1 <= length(u) && i <= 20; i += 2)
+			s = s substr(u, i + 1, 1) substr(u, i, 1)
+		sub(/F+$/, "", s)
+		if (length(s) >= 15) print s
+	}')"
+fi
+
+# On live SIM hot-swap / eSIM profile switch (especially same-carrier swaps where Qualcomm MCFG
+# does not reload .mbn or drop Initial Attach PDN) or after restoring CID 1, perform a clean
+# RF LPM detach/re-attach so NAS negotiates a fresh attach APN for the current SIM.
+if [ "$reattach_needed" = "true" ] || [ "$reattach_needed" = "1" ]; then
+	if [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && \
+	   ! grep -qE '"call_state":"(dialing|alerting|incoming|active|holding|waiting)"' /tmp/u60-voice-state.json 2>/dev/null; then
+		log "Refreshing modem NAS attach context for SIM ${cur_sim_iccid:-unknown} (cid1_restored=$cid1_changed)..."
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 25 ] || exit 1; sleep 0.2; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' >/dev/null 2>&1 ) || :
+		sleep 1
+		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 25 ] || exit 1; sleep 0.2; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 ) || :
+		sleep 1
+	fi
+fi
+
+# Arm MPSS OTA QoS capture (0xB800 5GSM + 0xB0E2 LTE ESM) BEFORE establishing PDU session
+run_qmi_diag arm-ambr >/dev/null 2>&1 || :
+
+# Read per-ICCID APN & PDP / PDU protocol configuration so IPA endpoint & mux channel match IP vs L2 Ethernet PDU
 APN_CFG="/data/openwrt-custom/state/apn-cfg.json"
 IP_FAM=46
 cfg_mode="auto"
@@ -229,12 +323,15 @@ cfg_auth="NONE"
 cfg_user=""
 cfg_pass=""
 if [ -s "$APN_CFG" ]; then
-	cfg_mode="$(jsonfilter -i "$APN_CFG" -e '@.mode' 2>/dev/null || echo auto)"
-	cfg_apn="$(jsonfilter -i "$APN_CFG" -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
-	cfg_pdp="$(jsonfilter -i "$APN_CFG" -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
-	cfg_auth="$(jsonfilter -i "$APN_CFG" -e '@.auth' 2>/dev/null || echo NONE)"
-	cfg_user="$(jsonfilter -i "$APN_CFG" -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
-	cfg_pass="$(jsonfilter -i "$APN_CFG" -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
+	cfg_iccid="$(jsonfilter -i "$APN_CFG" -e '@.iccid' 2>/dev/null || :)"
+	if [ -z "$cur_sim_iccid" ] || [ -z "$cfg_iccid" ] || [ "$cfg_iccid" = "$cur_sim_iccid" ]; then
+		cfg_mode="$(jsonfilter -i "$APN_CFG" -e '@.mode' 2>/dev/null || echo auto)"
+		cfg_apn="$(jsonfilter -i "$APN_CFG" -e '@.apn' 2>/dev/null | tr -cd 'A-Za-z0-9._-' || :)"
+		cfg_pdp="$(jsonfilter -i "$APN_CFG" -e '@.pdp_type' 2>/dev/null || echo IPV4V6)"
+		cfg_auth="$(jsonfilter -i "$APN_CFG" -e '@.auth' 2>/dev/null || echo NONE)"
+		cfg_user="$(jsonfilter -i "$APN_CFG" -e '@.username' 2>/dev/null | tr -d "',\"\r\n" || :)"
+		cfg_pass="$(jsonfilter -i "$APN_CFG" -e '@.password' 2>/dev/null | tr -d "',\"\r\n" || :)"
+	fi
 	case "$cfg_pdp" in
 		IP|IPV4|ip|ipv4)                 cfg_pdp="IP";       IP_FAM=4 ;;
 		IPV6|ipv6)                       cfg_pdp="IPV6";     IP_FAM=6 ;;
@@ -300,58 +397,6 @@ if [ -f /tmp/run/u60-post-ssr ]; then
 	COLD_FLAG="--cold-init"
 fi
 
-rm -f "$STATE_FILE"
-mkdir -p /tmp/run /tmp/resolv.conf.d
-
-# Enable IPv6 forwarding across all interfaces before bringing up rmnet_data0
-sysctl -qw net.ipv4.ip_forward=1
-sysctl -qw net.ipv6.conf.all.forwarding=1
-sysctl -qw net.ipv6.conf.default.forwarding=1
-
-# Arm MPSS OTA QoS capture (0xB800 5GSM + 0xB0E2 LTE ESM) BEFORE establishing PDU session
-run_qmi_diag arm-ambr >/dev/null 2>&1 || :
-
-# Honor persistent user SIM slot preference (/data/openwrt-custom/state/sim-pref) if present
-SIM_PREF_FILE="/data/openwrt-custom/state/sim-pref"
-if [ -s "$SIM_PREF_FILE" ] && [ -x /usr/sbin/u60-sim ]; then
-	want_sim="$(tr -d ' \t\r\n' < "$SIM_PREF_FILE" 2>/dev/null || :)"
-	if [ "$want_sim" = "external" ] || [ "$want_sim" = "internal" ]; then
-		cur_sim="$(/usr/sbin/u60-sim current 2>/dev/null || :)"
-		if [ -n "$cur_sim" ] && [ "$cur_sim" != "unknown" ] && [ "$cur_sim" != "$want_sim" ]; then
-			log "Restoring preferred SIM slot: $want_sim (was $cur_sim)"
-			/usr/sbin/u60-sim set "$want_sim" >/dev/null 2>&1 || :
-		fi
-	fi
-fi
-
-# Resolve live GW provisioning once per dial (wait peacefully if no SIM is inserted so procd never respawn-locks)
-SUB=0
-if [ -x /usr/sbin/u60-sim ]; then
-	logged_wait=0
-	while :; do
-		sim_st="$(/usr/sbin/u60-sim status 2>/dev/null || echo unknown)"
-		case "$sim_st" in
-			external) SUB=1; break ;;
-			internal) SUB=2; break ;;
-			both)
-				if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then
-					SUB=2
-				else
-					SUB=1
-				fi
-				break
-				;;
-			*)
-				if [ "$logged_wait" = "0" ]; then
-					log "Waiting for an active SIM subscription (status=$sim_st)..."
-					logged_wait=1
-				fi
-				sleep 5 &
-				wait $! || exit 0
-				;;
-		esac
-	done
-fi
 PROFILE=1
 [ "$SUB" = "2" ] && PROFILE=0
 unset U60_CALL_USER U60_CALL_PASS U60_CALL_AUTH
@@ -361,22 +406,27 @@ APN_ARGS=""
 auto_apn=""
 if [ "$cfg_mode" != "manual" ] || [ -z "$cfg_apn" ]; then
 	imsi_cur=""
-	uim_slot="external"
-	[ "$SUB" = "2" ] && uim_slot="internal"
 	if [ -x /usr/sbin/u60-nas-ctl ]; then
-		ef_hex="$(/usr/sbin/u60-nas-ctl uim-read-ef "$uim_slot" imsi 2>/dev/null || :)"
-		imsi_cur="$(printf '%s\n' "$ef_hex" | awk '/^[0-9a-fA-F]{16,}$/ {
-			s = substr($0, 3, 1)
-			for (i = 5; i + 1 <= length($0); i += 2) {
-				lo = substr($0, i + 1, 1); hi = substr($0, i, 1)
-				if (lo ~ /^[0-9]$/) s = s lo
-				if (hi ~ /^[0-9]$/) s = s hi
-			}
-			if (length(s) >= 14) print s
-		}')"
+		for _ef_try in 1 2; do
+			ef_hex="$(/usr/sbin/u60-nas-ctl uim-read-ef "$uim_slot" imsi 2>/dev/null || :)"
+			imsi_cur="$(printf '%s\n' "$ef_hex" | awk '/^[0-9a-fA-F]{16,}$/ {
+				s = substr($0, 3, 1)
+				for (i = 5; i + 1 <= length($0); i += 2) {
+					lo = substr($0, i + 1, 1); hi = substr($0, i, 1)
+					if (lo ~ /^[0-9]$/) s = s lo
+					if (hi ~ /^[0-9]$/) s = s hi
+				}
+				if (length(s) >= 14) print s
+			}')"
+			[ -n "$imsi_cur" ] && break
+			sleep 0.2
+		done
 	fi
 	if [ -z "$imsi_cur" ] && [ -s /tmp/u60-state.json ]; then
-		imsi_cur="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.imsi' 2>/dev/null || :)"
+		st_iccid="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.iccid' 2>/dev/null || :)"
+		if [ -z "$cur_sim_iccid" ] || [ "$st_iccid" = "$cur_sim_iccid" ]; then
+			imsi_cur="$(jsonfilter -i /tmp/u60-state.json -e '@.modem.imsi' 2>/dev/null || :)"
+		fi
 	fi
 	case "$imsi_cur" in
 		46000*|46002*|46004*|46007*|46008*|46013*|46020*) auto_apn="cmnet" ;;
@@ -429,19 +479,16 @@ if [ "$IP_FAM" = "12" ]; then
 	PROFILE=24
 	[ -n "$eth_apn" ] && APN_ARGS="--apn=$eth_apn"
 	log "Applying 5G L2 Ethernet PDU configuration: cid=24 apn=${eth_apn:-auto} auth=$cfg_auth sub=$SUB"
-elif [ -s "$APN_CFG" ]; then
-	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
-		# Scope custom APNs to the WDS data call; never overwrite stored 3GPP Profile 1
-		# which may belong to IMS / SOS or other dedicated modem services.
-		PROFILE=0
-		export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
-		APN_ARGS="--apn=$cfg_apn"
-		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
-	elif [ -n "$auto_apn" ]; then
-		PROFILE=0
-		export U60_CALL_AUTH=NONE
-		APN_ARGS="--apn=$auto_apn"
-	fi
+elif [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
+	# Scope custom APNs to the WDS data call; CID 1 attach sync is managed per-ICCID by u60-ctl.
+	PROFILE=0
+	export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
+	APN_ARGS="--apn=$cfg_apn"
+	log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB iccid=${cur_sim_iccid:-unknown}"
+elif [ "$SUB" = "2" ] && [ -n "$auto_apn" ]; then
+	PROFILE=0
+	export U60_CALL_AUTH=NONE
+	APN_ARGS="--apn=$auto_apn"
 fi
 
 # Wait for NAS PS registration before launching WDS start_network so cold-boot RF search
@@ -472,7 +519,9 @@ while [ "$nas_wait" -lt 25 ]; do
 	wait $! || exit 0
 done
 
-log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
+[ -n "$cur_sim_iccid" ] && printf '%s\n' "$cur_sim_iccid" > /tmp/run/u60-5g.iccid 2>/dev/null || rm -f /tmp/run/u60-5g.iccid
+: > /tmp/run/u60-5g-booted 2>/dev/null || :
+log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE iccid=${cur_sim_iccid:-unknown})"
 # shellcheck disable=SC2086
 /usr/sbin/u60-qmi-wwan --node=3 --ep-iface="$EP_IFACE" --mux-id="$MUX_ID" --profile="$PROFILE" --subscription="$SUB" \
 	--ip-family="$IP_FAM" $APN_ARGS \
@@ -928,7 +977,8 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 	# Case 1: Total WAN stall (or IPv4 bearer dead when IPv4 is active)
 	if { [ "$v4_need" = "1" ] && [ "$v4_ok" = "0" ] && { [ "$v6_need" = "0" ] || [ "$v6_ok" = "0" ]; }; } || \
 	   { [ "$v4_need" = "0" ] && [ "$v6_need" = "1" ] && [ "$v6_ok" = "0" ]; }; then
-		if [ "$post_rx" -gt "$cur_rx" ]; then
+		# Offloaded replies can arrive while probes run without advancing rmnet RX.
+		if [ "$post_rx" -gt "$cur_rx" ] || [ "$prev_hw_rx" -gt "$cur_hw_rx" ]; then
 			idle_ticks=0
 			stall_strikes=0
 			continue
@@ -940,7 +990,10 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 			_wake_ok=0
 			[ "$v4_need" = "1" ] && run_direct_ping -4 -I rmnet_data0 -c 1 -W 1 223.5.5.5 >/dev/null 2>&1 && _wake_ok=1
 			[ "$_wake_ok" = "0" ] && [ "$v6_need" = "1" ] && run_direct_ping -6 -I rmnet_data0 -c 1 -W 1 2400:3200::1 >/dev/null 2>&1 && _wake_ok=1
-			if [ "$_wake_ok" = "0" ]; then
+			# Recheck both paths after the wake delay and the final ping.
+			prev_rx="$(cat /sys/class/net/rmnet_data0/statistics/rx_packets 2>/dev/null || echo "$post_rx")"
+			prev_hw_rx="$(read_wdi3_dl_pkts)"
+			if [ "$_wake_ok" = "0" ] && [ "$prev_rx" -le "$cur_rx" ] && [ "$prev_hw_rx" -le "$cur_hw_rx" ]; then
 				recycle_qmi_session "Confirmed post-idle cellular PDU tunnel stall; recycling u60-qmi-wwan immediately"
 			fi
 			idle_ticks=0

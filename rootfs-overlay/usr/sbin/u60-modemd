@@ -12,6 +12,7 @@ const ORIG_IMEI   = '/data/openwrt-custom/state/original-imei.txt';
 const ORIG_IMEI2  = '/data/openwrt-custom/state/original-imei2.txt';
 const IMEI2_CACHE = '/data/openwrt-custom/state/imei2.txt';
 const AMBR_CACHE  = '/data/openwrt-custom/state/ambr-cache.json';
+const AMBR_WM     = '/tmp/run/u60-ambr-watermark.json';
 const TRAF_CFG    = '/data/openwrt-custom/state/traffic-cfg.json';
 const TRAF_LEDGER = '/data/openwrt-custom/state/traffic-ledger.json';
 const TRAF_OLD    = '/data/openwrt-custom/state/traffic.dat';
@@ -325,6 +326,7 @@ let cached_slow = {
 	imei: '', imei2: '', original_imei: '', original_imei2: '', iccid: '', imsi: '', sim_state: 'ready',
 	spn: '', spn_b2: 0, nitz_long: '', nitz_short: '', pnn_long: '', zh_long: '', eons_long: '', op_source: '',
 	mode_pref: 'auto', net_sel_mode: 'auto', lte_bands: '', nr_sa_bands: '', nr_nsa_bands: '',
+	lte_band_caps: '', nr_band_caps: '',
 	hst_mode: false, hst_lte: 0, hst_5g: 0,
 	sms_count: 0, sms_latest_sender: '', sms_latest_text: '', sms_latest_time: '', sms_meta: []
 };
@@ -461,7 +463,8 @@ function read_live_5g_env() {
 		else if (l == 'READY=1') ready = true;
 	}
 	if (!iface) iface = (pdu_type == 'Ethernet') ? 'rmnet_eth0' : 'rmnet_data0';
-	return { dns1, dns2, apn, pdu_type, iface, ready, wds_sub };
+	let iccid = trim(read_first('/tmp/run/u60-5g.iccid', ''));
+	return { dns1, dns2, apn, pdu_type, iface, ready, wds_sub, iccid };
 }
 
 function decode_iccid_bcd(bytes) {
@@ -576,8 +579,27 @@ function poll_operator_names() {
 	return null;
 }
 
+function invalidate_ambr_watermark(next_iccid) {
+	let max_ts = invalidated_diag_ts;
+	if (last_valid_diag_ts != '' && last_valid_diag_ts > max_ts)
+		max_ts = last_valid_diag_ts;
+	let wm = safe_json(read_first(AMBR_WM, ''), {});
+	if (wm.max_invalid_ts && wm.max_invalid_ts > max_ts)
+		max_ts = wm.max_invalid_ts;
+	let aj = safe_json(sh(`${QMI_DIAG} ambr`), {});
+	let live_ts = '' + (aj?.diag_ts || '');
+	if (match(live_ts, /^[0-9a-f]{16}$/i) && lc(live_ts) != '0000000000000000' && lc(live_ts) > max_ts)
+		max_ts = lc(live_ts);
+	invalidated_diag_ts = max_ts;
+	if (max_ts != '') {
+		fs.mkdir('/tmp/run');
+		fs.writefile(AMBR_WM + '.tmp', sprintf('%J\n', { iccid: next_iccid || '', max_invalid_ts: max_ts }));
+		fs.rename(AMBR_WM + '.tmp', AMBR_WM);
+	}
+}
+
 function clear_sim_session_cache(sim_st) {
-	if (last_valid_diag_ts != '')
+	if (last_valid_diag_ts != '' && last_valid_diag_ts > invalidated_diag_ts)
 		invalidated_diag_ts = last_valid_diag_ts;
 	cached_slow.qci = 0;
 	cached_slow.qci2 = 0;
@@ -629,12 +651,17 @@ function poll_sim_hotswap() {
 	ext_sim_ready    = !!sj.ext_ready;
 	int_sim_ready    = !!sj.int_ready;
 
+	let prev_was_fb = (prev_iccid == 'SIM-READY' || prev_iccid == 'SIM-INT-READY' || substr(prev_iccid || '', 0, 5) == 'IMSI-');
+	let old_real_iccid = (!prev_was_fb && prev_iccid) ? prev_iccid : '';
 	let changed = (prev_sim_session != null && prev_sim_session != sim_session) ||
 	              (prev_current_sim != null && prev_current_sim != current_sim);
 	prev_sim_session = sim_session;
 	prev_current_sim = current_sim;
 	if (changed) {
 		prev_iccid = '';
+		fs.unlink('/tmp/run/u60-5g.env');
+		fs.unlink('/tmp/run/u60-5g.iccid');
+		invalidate_ambr_watermark('');
 		clear_sim_session_cache('initializing');
 		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
 	}
@@ -643,7 +670,12 @@ function poll_sim_hotswap() {
 	let skip_ef = (!changed && prev_iccid && !prev_is_fb && !fs.access('/tmp/.u60-force-slow') && ((++g_sim_ef_ticks % 8) != 0));
 	let u = (sim_session == 'none') ? { state: 'absent', iccid: '', real: false } : read_uim_iccid(changed ? '' : prev_iccid, skip_ef);
 	if (u.state != 'ready') {
-		let was_ready = (prev_iccid != null && prev_iccid != '');
+		let was_ready = (prev_iccid != null && prev_iccid != '') || old_real_iccid != '';
+		if (was_ready) {
+			fs.unlink('/tmp/run/u60-5g.env');
+			fs.unlink('/tmp/run/u60-5g.iccid');
+			invalidate_ambr_watermark('');
+		}
 		clear_sim_session_cache(u.state);
 		prev_iccid = '';
 		cached_modem.registered = false;
@@ -696,11 +728,12 @@ function poll_sim_hotswap() {
 	cached_slow.iccid = cur_iccid;
 
 	if (swapped) {
-		// Hot-swap or Dual-SIM switch detected
+		// Hot-swap, eUICC profile switch, or Dual-SIM switch detected
 		g_unreg_strikes = 0;
 		g_last_op_plmn_key = '';
-		if (last_valid_diag_ts != '')
-			invalidated_diag_ts = last_valid_diag_ts;
+		fs.unlink('/tmp/run/u60-5g.env');
+		fs.unlink('/tmp/run/u60-5g.iccid');
+		invalidate_ambr_watermark(cur_iccid);
 		cached_slow.qci = 0;
 		cached_slow.qci2 = 0;
 		cached_slow.ambr_dl_mbps = 0;
@@ -722,6 +755,12 @@ function poll_sim_hotswap() {
 		cached_slow.sms_latest_sender = '';
 		cached_slow.sms_latest_text = '';
 		cached_slow.sms_latest_time = '';
+
+		// Sync per-ICCID APN & restore CID 1 before bouncing u60-5g
+		if (u.real && match(cur_iccid, /^[0-9A-F]{15,22}$/)) {
+			let prev_arg = match(old_real_iccid, /^[0-9A-F]{15,22}$/) ? old_real_iccid : '';
+			system(`/usr/bin/u60-ctl apn-sync '${prev_arg}' >/dev/null 2>&1`);
+		}
 
 		// Arm OTA QoS switch + SMS routes, re-verify 5G VoNR IMS NVs after MCFG settle, and bounce u60-5g
 		system(`${QMI_DIAG} arm-ambr >/dev/null 2>&1`);
@@ -755,7 +794,9 @@ function apn_alias_group(s) {
 
 function poll_ambr_live() {
 	let env5g = read_live_5g_env();
-	let live_apn = env5g.apn;
+	let real_sim = match(cached_slow.iccid || '', /^[0-9A-F]{15,22}$/);
+	let env_matches_sim = env5g.ready && (!env5g.iccid || !real_sim || env5g.iccid == cached_slow.iccid);
+	let live_apn = env_matches_sim ? env5g.apn : '';
 
 	if (cached_slow.sim_state != 'ready' || !cached_modem.registered) {
 		cached_slow.qci = 0;
@@ -766,24 +807,38 @@ function poll_ambr_live() {
 		return false;
 	}
 
-	let ambr_raw = sh(`${QMI_DIAG} ambr`);
-	let aj = safe_json(ambr_raw, {});
+	let wm = safe_json(read_first(AMBR_WM, ''), {});
+	let max_inv_ts = invalidated_diag_ts;
+	if (wm.max_invalid_ts && wm.max_invalid_ts > max_inv_ts)
+		max_inv_ts = wm.max_invalid_ts;
+
+	let aj = env_matches_sim ? safe_json(sh(`${QMI_DIAG} ambr`), {}) : null;
 	if (aj && aj.ok) {
-		let dts = aj.diag_ts || '';
+		let dts = lc('' + (aj.diag_ts || ''));
 		let raw_dnn = aj.dnn || '';
 		let short_dnn = normalize_apn_name(raw_dnn);
 		let norm_live = normalize_apn_name(live_apn);
 		let stale = false;
 
-		// Guard 1: Reject pre-swap MPSS zlog packet with identical DIAG timestamp
-		if (dts != '' && invalidated_diag_ts != '' && dts == invalidated_diag_ts)
+		// Guard 1: Reject all pre-swap MPSS zlog slots (timestamps <= persisted swap watermark)
+		if (dts != '' && dts != '0000000000000000' && max_inv_ts != '' && dts <= max_inv_ts)
 			stale = true;
 
-		// Guard 2: Cross-verify 3GPP DNN home MCC against current SIM IMSI MCC
-		let m_mcc = match(lc(raw_dnn), /\.mcc([0-9]{3})\./);
-		if (m_mcc && length(cached_slow.imsi) >= 6) {
+		// Guard 2: Cross-verify 3GPP DNN home MCC (and MNC when non-roaming) against current SIM IMSI
+		let m_plmn = match(lc(raw_dnn), /\.mnc([0-9]{2,3})\.mcc([0-9]{3})\./);
+		if (m_plmn && length(cached_slow.imsi) >= 6) {
 			let sim_mcc = substr(cached_slow.imsi, 0, 3);
-			if (m_mcc[1] != sim_mcc)
+			if (m_plmn[2] != sim_mcc) {
+				stale = true;
+			} else if (!cached_modem.roaming) {
+				let mnc_len = (length(m_plmn[1]) == 3 && match(sim_mcc, /^(302|310|311|312|334|404|405)$/)) ? 3 : 2;
+				let sim_mnc = substr(cached_slow.imsi, 3, mnc_len);
+				if (int(m_plmn[1], 10) != int(sim_mnc, 10))
+					stale = true;
+			}
+		} else {
+			let m_mcc = match(lc(raw_dnn), /\.mcc([0-9]{3})\./);
+			if (m_mcc && length(cached_slow.imsi) >= 6 && m_mcc[1] != substr(cached_slow.imsi, 0, 3))
 				stale = true;
 		}
 
@@ -793,7 +848,7 @@ function poll_ambr_live() {
 			stale = true;
 
 		if (!stale) {
-			if (dts != '') last_valid_diag_ts = dts;
+			if (dts != '' && dts != '0000000000000000') last_valid_diag_ts = dts;
 			cached_slow.qci = aj.qci || 0;
 			cached_slow.qci2 = aj.qci2 || 0;
 			cached_slow.ambr_dl_mbps = aj.dl_mbps || 0;
@@ -1639,7 +1694,45 @@ function poll_modem_slow() {
 	}
 	cached_slow.original_imei2 = read_first(ORIG_IMEI2, cached_slow.imei2);
 
-	// 2. Mode & Band Lock Preferences
+	// 2. Mode & Band Lock Preferences (+ once-per-boot DMS Hardware Band Capabilities)
+	if (cached_slow.lte_band_caps == '' || cached_slow.nr_band_caps == '') {
+		let caps_cache_p = '/tmp/run/u60-band-caps.json';
+		let caps_obj = safe_json(fs.readfile(caps_cache_p) || '', null);
+		if (!caps_obj || !caps_obj.lte_band_caps || !caps_obj.nr_band_caps) {
+			let dms_raw = sh('qmicli -d qrtr://3 --dms-get-band-capabilities');
+			let parse_cap_csv = function(raw_str, pfx_re, max_b) {
+				if (!raw_str) return '';
+				let nums = [];
+				for (let tok in split(lc(raw_str), /[,;\s]+/)) {
+					tok = trim(tok);
+					if (!tok) continue;
+					let mm = match(tok, pfx_re);
+					if (!mm) continue;
+					let bn = int(mm[2], 10);
+					if (bn >= 1 && bn <= max_b && index(nums, bn) < 0)
+						push(nums, bn);
+				}
+				if (!length(nums)) return '';
+				sort(nums, (a, b) => a - b);
+				return join(',', map(nums, (n) => '' + n));
+			};
+			let mlte = match(dms_raw, /LTE bands \(extended\):\s*'([^']+)'/) ||
+			           match(dms_raw, /LTE bands:\s*'([^']+)'/);
+			let mnr  = match(dms_raw, /NR5G bands:\s*'([^']+)'/);
+			let lte_csv = mlte ? parse_cap_csv(mlte[1], /^(eutran-)?([1-9][0-9]{0,2})$/, 256) : '';
+			let nr_csv  = mnr  ? parse_cap_csv(mnr[1],  /^(nr5g-)?([1-9][0-9]{0,2})$/, 512)  : '';
+			if (lte_csv != '' || nr_csv != '') {
+				caps_obj = { lte_band_caps: lte_csv, nr_band_caps: nr_csv, ts: time() };
+				fs.mkdir('/tmp/run');
+				fs.writefile(caps_cache_p + '.tmp', sprintf('%J\n', caps_obj));
+				fs.rename(caps_cache_p + '.tmp', caps_cache_p);
+			}
+		}
+		if (caps_obj) {
+			if (caps_obj.lte_band_caps) cached_slow.lte_band_caps = caps_obj.lte_band_caps;
+			if (caps_obj.nr_band_caps)  cached_slow.nr_band_caps  = caps_obj.nr_band_caps;
+		}
+	}
 	if (active_sim_slot_name() == 'internal') {
 		let npf = safe_json(sh('/usr/sbin/u60-nas-ctl nas-poll internal --with-prefs'), {});
 		if (npf && npf.ok) {
@@ -1928,6 +2021,10 @@ let g_last_eco_net_s = 0;
 const REV_CHG_FILE = '/tmp/u60-rev-chg.mode';
 const PB_ONLINE_SYSFS = '/sys/class/power/zte_power/powerbank_zte/online_mbb';
 const CHG_POLICY_FILE = '/data/openwrt-custom/state/charge_policy';
+const CHG_LIMIT_FILE = '/data/openwrt-custom/state/charge_limit';
+const CHG_LIMIT_MIN = 50;
+const CHG_LIMIT_MAX = 95;
+const CHG_LIMIT_DEFAULT = 80;
 const ZTE_CUST_MODE_SYSFS = '/sys/class/power/zte_power/battery_zte/customer_mode';
 const ZTE_UI_POL_SYSFS = '/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode';
 const ZTE_FAKE_RATIO_SYSFS = '/sys/class/power/zte_power/battery_zte/fake_ratio';
@@ -1954,6 +2051,7 @@ function sync_stock_percent_file(bat_pct) {
 }
 
 let g_applied_chg_pol = -1;
+let g_applied_chg_limit = -1;
 let g_last_chg_apply_s = 0;
 let g_last_lcm_ext_s = 0;
 let g_prev_chg_usb_on = null;
@@ -1967,6 +2065,15 @@ function get_chg_policy() {
 	if (read_num(QCOM_RCHG_SYSFS, 0) > 0 && read_num(QCOM_RCUR_SYSFS, 1000000) <= 0)
 		return 2;
 	return (read_num(QCOM_CHG_LIM_SYSFS, 0) > 0) ? 2 : 0;
+}
+
+function get_chg_limit() {
+	let raw = fs.readfile(CHG_LIMIT_FILE);
+	if (raw != null) {
+		let v = int(trim(raw));
+		if (v >= CHG_LIMIT_MIN && v <= CHG_LIMIT_MAX) return v;
+	}
+	return CHG_LIMIT_DEFAULT;
 }
 
 function apply_chg_policy_sysfs(pol, bat_pct) {
@@ -1987,12 +2094,12 @@ function apply_chg_policy_sysfs(pol, bat_pct) {
 		return;
 	}
 	if (pol == 1) {
-		let has_zte_fg = fs.access(ZTE_FAKE_RATIO_SYSFS);
+		let chg_lim = get_chg_limit();
 		if (fs.access(QCOM_RCHG_SYSFS) && fs.access(QCOM_RCUR_SYSFS)) {
-			if (has_zte_fg ? (bat_pct == 80) : (bat_pct >= 80)) {
+			if (bat_pct >= chg_lim) {
 				if (read_num(QCOM_RCUR_SYSFS, 1000000) != 0) fs.writefile(QCOM_RCUR_SYSFS, '0\n');
 				if (read_num(QCOM_RCHG_SYSFS, 0) != 1) fs.writefile(QCOM_RCHG_SYSFS, '1\n');
-			} else if (bat_pct <= 78 || (has_zte_fg && bat_pct > 80)) {
+			} else if (bat_pct <= chg_lim - 2) {
 				if (read_num(QCOM_RCHG_SYSFS, 0) != 0) fs.writefile(QCOM_RCHG_SYSFS, '0\n');
 				if (read_num(QCOM_RCUR_SYSFS, 1000000) <= 0) fs.writefile(QCOM_RCUR_SYSFS, '1000000\n');
 			}
@@ -2026,6 +2133,14 @@ const USB_PM_CONTROLS = [
 	'/sys/devices/platform/soc/ff4000.hsphy/power/control'
 ];
 
+function bind_udc_awake_uc(gpath, udc_name) {
+	if (!udc_name || !gpath) return false;
+	let pm = '/sys/bus/platform/devices/a600000.dwc3/power/control';
+	if (fs.access(pm)) fs.writefile(pm, 'on\n');
+	fs.writefile(`${gpath}/UDC`, udc_name + '\n');
+	return (read_first(`${gpath}/UDC`, '') != '');
+}
+
 function get_usb_dev_pfx(br_mac) {
 	let ids = fs.readfile('/tmp/.u60-usb-ids') || '';
 	let m = match(ids, /USB_DEV_PFX='?([0-9a-fA-F:]{14})'?/);
@@ -2046,6 +2161,8 @@ function sync_usb_runtime_pm(configured) {
 		for (let p in USB_PM_CONTROLS) {
 			if (fs.access(p)) fs.writefile(p, 'auto\n');
 		}
+		if (fs.access('/sys/bus/platform/devices/a600000.dwc3/power/control'))
+			fs.writefile('/sys/bus/platform/devices/a600000.dwc3/power/control', 'on\n');
 	}
 	let want = configured ? 1 : 0;
 	if (g_usb_pm_state == want) return;
@@ -2160,7 +2277,7 @@ let g_usb_idle_probe_fails = 0;
 let g_wifi_down_since = 0;
 
 function pulse_usb_udc_async(uif) {
-	system(`flock -n /dev/.u60-usb-bind.flock /bin/sh -c 'read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; echo super-speed-plus > /sys/kernel/config/usb_gadget/g1/max_speed 2>/dev/null; echo 0x0210 > /sys/kernel/config/usb_gadget/g1/bcdUSB 2>/dev/null; sleep 2; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; act="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null)"; [ -n "$act" ] || act="${uif}"; ip link set dev "$act" master br-lan txqueuelen 2000 up 2>/dev/null' </dev/null >/dev/null 2>&1 &`);
+	system(`flock -n /dev/.u60-usb-bind.flock /bin/sh -c 'read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; [ -f /sys/bus/platform/devices/a600000.dwc3/power/control ] && echo on > /sys/bus/platform/devices/a600000.dwc3/power/control 2>/dev/null; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; echo super-speed-plus > /sys/kernel/config/usb_gadget/g1/max_speed 2>/dev/null; echo 0x0210 > /sys/kernel/config/usb_gadget/g1/bcdUSB 2>/dev/null; sleep 2; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; act="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null)"; [ -n "$act" ] || act="${uif}"; ip link set dev "$act" master br-lan txqueuelen 2000 up 2>/dev/null' </dev/null >/dev/null 2>&1 &`);
 }
 
 function is_usb_bind_locked() {
@@ -2309,6 +2426,7 @@ function ensure_usb_lan_bridged() {
 			}
 		}
 
+		let usb_bridged = false;
 		for (let uif in target_ifs) {
 			if (!netdev_present(uif)) {
 				delete g_usb_had_brport[uif];
@@ -2334,6 +2452,7 @@ function ensure_usb_lan_bridged() {
 					lost_brport = !!g_usb_had_brport[uif];
 					system(`ip link set dev ${uif} master br-lan txqueuelen 2000 >/dev/null 2>&1`);
 					in_br = fs.access(`/sys/class/net/${uif}/brport`);
+					if (in_br) usb_bridged = true;
 				}
 				if (in_br) {
 					g_usb_had_brport[uif] = true;
@@ -2354,6 +2473,9 @@ function ensure_usb_lan_bridged() {
 				g_usb_rebind_last_s = cur_mono_s;
 				pulse_usb_udc_async(uif);
 			}
+		}
+		if (usb_bridged && !fs.access('/dev/ipa') && fs.access('/usr/sbin/u60-ipa-accel')) {
+			system('/usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 &');
 		}
 	}
 
@@ -2395,8 +2517,17 @@ function ensure_usb_lan_bridged() {
 	}
 }
 
+function is_usb_gsi_enabled() {
+	if (fs.access('/data/openwrt-custom/state/usb_force_ncm') ||
+	    fs.access('/data/openwrt-custom/state/usb_force_ecm') ||
+	    fs.access('/data/openwrt-custom/state/usb_force_rndis'))
+		return false;
+	let v = lc(read_first('/sys/module/ipa/parameters/u60_usb_gsi_enable', 'n'));
+	return (v == 'y' || v == '1');
+}
+
 function check_usb_in_pipe_stall(now_s) {
-	if (is_usb_bind_locked() || read_num(PB_ONLINE_SYSFS, 0) == 1 || is_usb_in_host_mode()) return;
+	if (is_usb_gsi_enabled() || is_usb_bind_locked() || read_num(PB_ONLINE_SYSFS, 0) == 1 || is_usb_in_host_mode()) return;
 	let udc_st = read_first('/sys/class/udc/a600000.dwc3/state', '');
 	if (udc_st != 'configured') {
 		g_usb_stat_if = '';
@@ -2532,6 +2663,11 @@ function manage_usb_typec_and_lan() {
 			g_usb_mode_chg_ms = now_ms;
 		if (rev_mode > 0)
 			sync_peer_sink_chg_guard(false);
+		if (fs.access('/sys/class/typec/port0/preferred_role', 2)) {
+			let want_pref = (rev_mode == 1) ? 'source' : 'sink';
+			if (index(read_first('/sys/class/typec/port0/preferred_role', ''), `[${want_pref}]`) < 0)
+				fs.writefile('/sys/class/typec/port0/preferred_role', want_pref + '\n');
+		}
 		g_usb_prev_mode = rev_mode;
 	}
 
@@ -2555,7 +2691,7 @@ function manage_usb_typec_and_lan() {
 		if (length(udc_list) > 0 && !is_usb_bind_locked() &&
 		    fs.access('/sys/kernel/config/usb_gadget/g1/UDC') &&
 		    read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') == '') {
-			fs.writefile('/sys/kernel/config/usb_gadget/g1/UDC', udc_list[0] + '\n');
+			bind_udc_awake_uc('/sys/kernel/config/usb_gadget/g1', udc_list[0]);
 		}
 		ensure_usb_lan_bridged();
 		return;
@@ -2626,13 +2762,16 @@ function manage_usb_typec_and_lan() {
 		}
 		let has_net = is_gadget_usb0() || netdev_present('ecm0') || netdev_present('rndis0') || netdev_present('ncm0');
 		let f1_tgt = (gbase != '') ? (fs.readlink(`${gbase}/g1/configs/c.1/f1`) || '') : '';
+		let f2_tgt = (gbase != '') ? (fs.readlink(`${gbase}/g1/configs/c.2/f1`) || '') : '';
 		let act_if = (gbase != '') ? read_first(`${gbase}/g1/configs/c.1/f1/ifname`, '') : '';
 		let act_sysfs_ok = (act_if != '' && index(act_if, '(') < 0 && index(act_if, ' ') < 0 && fs.access(`/sys/class/net/${act_if}`));
 		let cur_bcd = (gbase != '') ? lc(read_first(`${gbase}/g1/bcdDevice`, '')) : '';
 		let cur_mspd = (gbase != '') ? read_first(`${gbase}/g1/max_speed`, '') : '';
 		let spd_ok = (cur_mspd == '' || cur_mspd == 'super-speed-plus');
+		let force_ncm = fs.access('/data/openwrt-custom/state/usb_force_ncm');
 		let force_ecm = fs.access('/data/openwrt-custom/state/usb_force_ecm');
 		let force_rndis = fs.access('/data/openwrt-custom/state/usb_force_rndis');
+		let use_gsi = is_usb_gsi_enabled();
 
 		let want_args = '0x19d2 0x1408 ncm';
 		let fn_ok = false;
@@ -2644,6 +2783,13 @@ function manage_usb_typec_and_lan() {
 		} else if (force_ecm) {
 			want_args = '0x19d2 0x1405 ecm';
 			fn_ok = (act_sysfs_ok && cur_bcd == '0x0519' && spd_ok && index(f1_tgt, 'ecm.ecm') >= 0);
+		} else if (force_ncm) {
+			want_args = '0x19d2 0x1408 ncm';
+			fn_ok = (act_sysfs_ok && cur_bcd == '0x0519' && spd_ok && index(f1_tgt, 'ncm.0') >= 0);
+		} else if (use_gsi) {
+			want_args = '0x19d2 0x1442 gsi_dual';
+			fn_ok = (act_sysfs_ok && cur_bcd == '0x0520' && spd_ok &&
+			         index(f1_tgt, 'rndis.rndis') >= 0 && index(f2_tgt, 'ecm.ecm') >= 0);
 		} else if (!partner_attached) {
 			// Cable unplugged: reset to 4.2 Gbps SuperSpeedPlus CDC-NCM (0x1408) so next plug-in starts at full speed
 			want_args = '0x19d2 0x1408 ncm';
@@ -2664,8 +2810,7 @@ function manage_usb_typec_and_lan() {
 				g_usb_rebind_last_s = now_s;
 				let rebound = false;
 				if (!is_legacy_gsi && has_net && length(gadgets) > 0) {
-					fs.writefile(`${gbase}/${gadgets[0]}/UDC`, udc_name + '\n');
-					rebound = (read_first(`${gbase}/${gadgets[0]}/UDC`, '') != '');
+					rebound = bind_udc_awake_uc(`${gbase}/${gadgets[0]}`, udc_name);
 				}
 				if (!rebound) {
 					let env_pfx = is_legacy_gsi ? 'FORCE_REBIND=1 from_adb="y"' : 'from_adb="y"';
@@ -2877,13 +3022,14 @@ function manage_usb_typec_and_lan() {
 			ensure_lan_gadget_comp(true);
 		}
 
-		// 3. One-Way Protocol Fallback (Default: 1.2+ Gbps CDC-NCM 0x1408):
+		// 3. One-Way Protocol Fallback (Software CDC-NCM 0x1408 mode only; Dual-Config GSI handles all OSes natively):
 		//    - Configured on CDC-NCM with no carrier >=6s -> switch once to CDC-ECM (0x1405) for legacy Android
 		//    - Mode 0 sink PC host stays CONNECTED/addressed without SET_CONFIGURATION >=6s -> switch once to RNDIS (0x1403)
 		//    NEVER loops back during the session; resets to CDC-NCM on cable unplug.
-		if (!allow_diag && !pb_attached &&
+		if (!is_usb_gsi_enabled() && !allow_diag && !pb_attached &&
 		    (now_s - g_usb_role_settle_s) >= 3 &&
 		    !is_usb_bind_locked() &&
+		    !fs.access('/data/openwrt-custom/state/usb_force_ncm') &&
 		    !fs.access('/data/openwrt-custom/state/usb_force_ecm') &&
 		    !fs.access('/data/openwrt-custom/state/usb_force_rndis') &&
 		    sh('pidof usb_switch u60-usb-switch.sh') == '') {
@@ -3278,11 +3424,21 @@ function build_full_state(ui_active) {
 		pb_req_mv = int(pm_req[1]);
 		pb_req_ma = int(pm_req[2]);
 	}
-	let otg_out    = ((has_p0_now || cc_now) && index(typec_role, '[source]') >= 0) ||
-	                 (index(usb_uev_now, 'USB_OTG_MBB=1') >= 0) ||
-	                 pb_evt_now ||
-	                 pb_active;
+	let d_role_now = read_first('/sys/class/typec/port0/data_role', '');
+	let udc_st_now = read_first('/sys/class/udc/a600000.dwc3/state', '');
+	let typec_is_src = ((has_p0_now || cc_now) && index(typec_role, '[source]') >= 0) ||
+	                   (index(usb_uev_now, 'USB_OTG_MBB=1') >= 0) ||
+	                   pb_evt_now ||
+	                   pb_active;
+	// When Reverse Charging is OFF (rev_chg_mode == 0) and U60 Pro is acting as a USB
+	// Network Gadget ([device] / UDC configured, e.g. C-C to iPhone Air which declined
+	// PR_Swap->source while also not charging itself), U60 Pro is in LAN-only battery
+	// mode ("USB 仅供网"), NOT OTG reverse-powering mode!
+	let is_lan_dev_only = (rev_chg_mode == 0 && !pb_evt_now && !pb_active &&
+	                       (index(d_role_now, '[device]') >= 0 || udc_st_now == 'configured'));
+	let otg_out    = typec_is_src && !is_lan_dev_only;
 	let chg_pol    = get_chg_policy();
+	let chg_lim    = get_chg_limit();
 	let zte_cust   = read_num(ZTE_CUST_MODE_SYSFS, 1);
 	let zte_uipol  = read_num(ZTE_UI_POL_SYSFS, 0);
 	let qcom_lim   = read_num(QCOM_CHG_LIM_SYSFS, 0);
@@ -3290,29 +3446,29 @@ function build_full_state(ui_active) {
 	let qcom_rcur  = read_num(QCOM_RCUR_SYSFS, 1000000);
 
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now' && !g_usb_peer_no_sink_chg) {
-		let usb_in_now = usb_on && !otg_out;
+		let usb_in_now = usb_on && !typec_is_src;
 		let usb_plug_edge = (g_prev_chg_usb_on === false && usb_in_now);
 		g_prev_chg_usb_on = usb_in_now;
-		let need_pol_sync = (g_applied_chg_pol != chg_pol) || (qcom_lim > 0);
+		let need_pol_sync = (g_applied_chg_pol != chg_pol) || (g_applied_chg_limit != chg_lim) || (qcom_lim > 0);
 		if (chg_pol == 0) {
 			if (qcom_rchg != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
 			    (usb_in_now && bat_pct < 99 && bat_st == 'Discharging' && i_ma < -100) ||
 			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
 				need_pol_sync = true;
 		} else if (chg_pol == 1) {
-			let has_zte_fg = fs.access(ZTE_FAKE_RATIO_SYSFS);
 			if (zte_uipol != 0 || (usb_in_now && zte_cust != 2) ||
-			    (usb_in_now && (has_zte_fg ? (bat_pct == 80) : (bat_pct >= 80)) && (qcom_rchg != 1 || qcom_rcur != 0)) ||
-			    ((!usb_in_now || bat_pct <= 78 || (has_zte_fg && bat_pct > 80)) && qcom_rchg != 0))
+			    (usb_in_now && (bat_pct >= chg_lim) && (qcom_rchg != 1 || qcom_rcur != 0)) ||
+			    ((!usb_in_now || bat_pct <= chg_lim - 2) && qcom_rchg != 0))
 				need_pol_sync = true;
 		} else if (chg_pol == 2) {
 			if (qcom_rchg != 1 || qcom_rcur != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
 			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
 				need_pol_sync = true;
 		}
-		if (need_pol_sync && (g_applied_chg_pol != chg_pol || usb_plug_edge || g_last_chg_apply_s <= 0 || (mono_s - g_last_chg_apply_s) >= 5 || mono_s < g_last_chg_apply_s)) {
+		if (need_pol_sync && (g_applied_chg_pol != chg_pol || g_applied_chg_limit != chg_lim || usb_plug_edge || g_last_chg_apply_s <= 0 || (mono_s - g_last_chg_apply_s) >= 5 || mono_s < g_last_chg_apply_s)) {
 			apply_chg_policy_sysfs(chg_pol, usb_in_now ? bat_pct : 0);
 			g_applied_chg_pol = chg_pol;
+			g_applied_chg_limit = chg_lim;
 			g_last_chg_apply_s = mono_s;
 			if (chg_pol == 0 || chg_pol == 2) g_last_lcm_ext_s = mono_s;
 			zte_cust  = read_num(ZTE_CUST_MODE_SYSFS, (chg_pol == 1) ? 2 : 1);
@@ -3330,14 +3486,14 @@ function build_full_state(ui_active) {
 	let hw_zero_bp = (qcom_rchg > 0 && qcom_rcur <= 0);
 	let chg_susp   = (chg_pol == 2) || hw_zero_bp || (zte_uipol == 5) || (qcom_lim > 0);
 
-	let ext_usb_in = usb_on && !otg_out && !g_usb_peer_no_sink_chg;
+	let ext_usb_in = usb_on && !typec_is_src && !otg_out && !g_usb_peer_no_sink_chg;
 	let zte_hold_bypass = false;
 	if (ext_usb_in) {
 		if (chg_pol == 2 || hw_zero_bp) {
 			if (i_ma <= 45)
 				zte_hold_bypass = true;
 		} else if (chg_pol == 1 || zte_cust == 2) {
-			if (bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
+			if (bat_pct >= chg_lim && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
 				zte_hold_bypass = true;
 		} else if (bat_pct >= 100 && (bat_st == 'Full' || bat_st == 'Not charging' || st_mbb == 3 || i_ma <= 45)) {
 			zte_hold_bypass = true;
@@ -3353,7 +3509,7 @@ function build_full_state(ui_active) {
 	} else if (ext_usb_in && (zte_hold_bypass || bat_st == 'Full' || bat_st == 'Not charging')) {
 		p_mode = 'direct';
 		if (chg_pol == 2) bat_st = 'Direct Bypass';
-		else if (chg_pol == 1 || zte_cust == 2) bat_st = 'Protected (80%)';
+		else if (chg_pol == 1 || zte_cust == 2) bat_st = 'Protected (' + chg_lim + '%)';
 		else if (bat_pct >= 100) bat_st = 'Full';
 	} else if (ext_usb_in && (bat_st == 'Charging' || i_ma > 45 || (bat_pct < 100 && !chg_susp && bat_st != 'Discharging'))) {
 		p_mode = 'charging';
@@ -3539,7 +3695,7 @@ function build_full_state(ui_active) {
 	}
 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now') {
 		let want_wifi_up = !wifi_idle_sleeping && !!(r2.enabled || r5.enabled || r6.enabled || wj.repeater?.enabled);
-		let has_any_lan = g_has_usb_partner || (usb_on && !otg_out) || ap_up || want_wifi_up;
+		let has_any_lan = g_has_usb_partner || (usb_on && !typec_is_src && !otg_out) || ap_up || want_wifi_up;
 		if (has_any_lan) {
 			g_radio_off_idle_since = 0;
 		} else if (!ui_active && rev_chg_mode == 0 && !fs.access('/tmp/u60-wifi-applying')) {
@@ -3558,9 +3714,14 @@ function build_full_state(ui_active) {
 	let bmode   = read_first('/data/openwrt-custom/state/boot_mode', 'persistent');
 	let cpu_pct = poll_cpu_pct();
 
-	// Cell lock & APN saved state
+	// Cell lock & APN saved state (strictly scoped to active SIM ICCID)
 	let lock_obj = safe_json(read_first(LOCK_STATE, ''), { lte_locked: false, nr_locked: false });
-	let apn_obj  = safe_json(read_first('/data/openwrt-custom/state/apn-cfg.json', ''), {});
+	let apn_raw  = safe_json(read_first('/data/openwrt-custom/state/apn-cfg.json', ''), {});
+	let apn_obj  = apn_raw;
+	if (match(cached_slow.iccid || '', /^[0-9A-F]{15,22}$/) && apn_raw.iccid && apn_raw.iccid != cached_slow.iccid) {
+		apn_obj = (type(apn_raw.sim_profiles) == 'object' && type(apn_raw.sim_profiles[cached_slow.iccid]) == 'object')
+			? apn_raw.sim_profiles[cached_slow.iccid] : {};
+	}
 	let apn_mode = (apn_obj.mode == 'manual' && apn_obj.apn) ? 'manual' : 'auto';
 	let cfg_apn  = (apn_mode == 'manual') ? ('' + apn_obj.apn) : '';
 	let raw_pdp  = uc(trim('' + (apn_obj.pdp_type || 'IPV4V6')));
@@ -3778,6 +3939,7 @@ function build_full_state(ui_active) {
 		otg_out,
 		rev_chg_mode,
 		chg_policy: chg_pol,
+		chg_limit: chg_lim,
 		voltage_mv: v_mv,
 		power_w: p_w,
 		temp_cpu_c: t_cpu,
@@ -3838,7 +4000,8 @@ function build_full_state(ui_active) {
 			ambr_dl_mbps: cached_slow.ambr_dl_mbps,
 			ambr_ul_mbps: cached_slow.ambr_ul_mbps,
 			dnn: cached_slow.dnn,
-			data_apn: env5g.ready ? (env5g.apn || cached_slow.dnn) : '',
+			data_apn: (env5g.ready && (!env5g.iccid || !match(cached_slow.iccid || '', /^[0-9A-F]{15,22}$/) || env5g.iccid == cached_slow.iccid))
+				? (env5g.apn || cached_slow.dnn) : '',
 			ambr_source: cached_slow.ambr_source,
 			imei: cached_slow.imei,
 			original_imei: cached_slow.original_imei,
@@ -3854,6 +4017,8 @@ function build_full_state(ui_active) {
 			lte_bands: cached_slow.lte_bands,
 			nr_sa_bands: cached_slow.nr_sa_bands,
 			nr_nsa_bands: cached_slow.nr_nsa_bands,
+			lte_band_caps: cached_slow.lte_band_caps,
+			nr_band_caps: cached_slow.nr_band_caps,
 			cell_lock: lock_obj,
 			sms_count: cached_slow.sms_count,
 			sms_unread,
@@ -3891,6 +4056,7 @@ function build_full_state(ui_active) {
 			reverse_charge_mode: rev_chg_mode,
 			chg_policy: chg_pol,
 			charge_policy: chg_pol,
+			chg_limit: chg_lim,
 			zte_customer_mode: zte_cust,
 			zte_ui_policy: zte_uipol,
 			qcom_restrict_chg: qcom_rchg,
@@ -3905,6 +4071,7 @@ function build_full_state(ui_active) {
 			usb_current_ma: usb_i_ma,
 			usb_power_w: usb_p_w,
 			bat_power_w: bat_p_w,
+			battery_power_w: bat_p_w,
 			otg_power_w: otg_p_w,
 			power_w: p_w,
 			temp_bat_c: t_bat,
@@ -4179,21 +4346,25 @@ while (true) {
 			if (had_sync_on_susp)
 				fs.writefile('/sys/power/sync_on_suspend', '0\n');
 			let read_rtc_s = () => read_num('/sys/class/rtc/rtc0/since_epoch', 0);
-			let maint_anchor_s = now_monotonic_s();
-			let maint_rtc_s = read_rtc_s();
 			let entered_any = false;
 			let short_bounces = 0;
 			while (g_want_s2idle_now && !has_fast_wake(time())) {
 				let wl_clear = false;
-				for (let w = 0; w < 4; w++) {
+				for (let w = 0; w < 12; w++) {
 					if (!has_any_active_wakelock()) {
 						wl_clear = true;
 						break;
 					}
 					if (has_fast_wake(time())) break;
-					sleep(250);
+					sleep(200);
 				}
-				if (!wl_clear || has_fast_wake(time())) break;
+				if (!wl_clear || has_fast_wake(time())) {
+					if (has_fast_wake(time())) {
+						g_idle_ready_since = 0;
+						g_want_s2idle_now = false;
+					}
+					break;
+				}
 				if (fs.access('/sys/kernel/u60_failsafe/confirm'))
 					fs.writefile('/sys/kernel/u60_failsafe/confirm', '240\n');
 				if (fs.access('/sys/kernel/u60_failsafe/sleep_floor')) {
@@ -4203,10 +4374,10 @@ while (true) {
 					if (cur_sf != want_sf)
 						fs.writefile('/sys/kernel/u60_failsafe/sleep_floor', want_sf + '\n');
 				}
-				if (fs.access('/sys/class/rtc/rtc0/wakealarm')) {
+				// Gunyah EL2 WDT is hardware-paused across s2idle by qcom_gunyah_failsafe.c;
+				// clear any stale RTC wakealarm so we never self-wake every 30 minutes.
+				if (fs.access('/sys/class/rtc/rtc0/wakealarm'))
 					fs.writefile('/sys/class/rtc/rtc0/wakealarm', '0\n');
-					fs.writefile('/sys/class/rtc/rtc0/wakealarm', '+1800\n');
-				}
 				let pre_up_s = int(split(read_first('/proc/uptime', '0'), /\s+/)[0] || 0);
 				let pre_rtc_s = read_rtc_s();
 				let sf = fs.open('/sys/power/state', 'w');
@@ -4234,31 +4405,30 @@ while (true) {
 						break;
 					}
 				}
-				if (has_fast_wake(time()) || has_any_active_wakelock()) {
+				if (has_fast_wake(time())) {
 					if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
 					g_idle_ready_since = 0;
 					g_want_s2idle_now = false;
 					break;
 				}
-				for (let k = 0; k < 4 && !has_fast_wake(time()) && !has_any_active_wakelock(); k++)
+				// Give event-driven daemons (SMS / Voice / Type-C) 400ms to latch wake markers if
+				// actionable; transient kernel wakelocks drain at top of loop WITHOUT resetting
+				// g_idle_ready_since (avoiding 10-minute Stage 1 penalty on background wakeups).
+				for (let k = 0; k < 4 && !has_fast_wake(time()); k++)
 					sleep(100);
-				if (has_fast_wake(time()) || has_any_active_wakelock()) {
+				if (has_fast_wake(time())) {
+					if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
 					g_idle_ready_since = 0;
+					g_want_s2idle_now = false;
 					break;
 				}
-				if (slept_s < 3) {
+				if (slept_s < 2) {
 					short_bounces++;
-					if (short_bounces >= 2)
+					if (short_bounces >= 3)
 						break;
 				} else {
 					short_bounces = 0;
 				}
-				let cur_maint_s = now_monotonic_s();
-				let cur_rtc_s = read_rtc_s();
-				let maint_elapsed = cur_maint_s - maint_anchor_s;
-				if (maint_rtc_s > 0 && cur_rtc_s >= maint_rtc_s && (cur_rtc_s - maint_rtc_s) > maint_elapsed)
-					maint_elapsed = cur_rtc_s - maint_rtc_s;
-				if (maint_elapsed >= 1800 || cur_maint_s < maint_anchor_s) break;
 			}
 			if (had_sync_on_susp)
 				fs.writefile('/sys/power/sync_on_suspend', '1\n');

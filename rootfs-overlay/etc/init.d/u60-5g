@@ -32,7 +32,7 @@ stop_service() {
 		ip -6 addr flush dev "$_wdev" scope global 2>/dev/null || :
 		ip link set dev "$_wdev" down 2>/dev/null || :
 	done
-	rm -f /tmp/run/u60-5g.env
+	rm -f /tmp/run/u60-5g.env /tmp/run/u60-5g.iccid
 	: > /tmp/.u60-force-slow 2>/dev/null || :
 }
 

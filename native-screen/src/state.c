@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <linux/rtnetlink.h>
+#endif
 
 #ifdef __APPLE__
 #define st_mtim st_mtimespec
@@ -335,6 +340,7 @@ void state_init(u60_state_t *s)
     s->warn_pct = 80;
     s->data_enabled = (access("/data/openwrt-custom/state/mobile-data.disabled", F_OK) != 0);
     s->voice_enabled = 1;
+    s->chg_limit = 80;
     snprintf(s->voice_state, sizeof(s->voice_state), "idle");
     s->st_src = 0;   /* cnspeed (全球网测) */
     s->st_mode = 0;  /* both (上下行) */
@@ -430,6 +436,18 @@ static int same_mode_pref(const char *a, const char *b)
     return mode_pref_code(a) == mode_pref_code(b);
 }
 
+static int json_get_opt_double(const char *json, const char *key, double *out)
+{
+    char buf[48];
+    if (!json_get(json, key, buf, sizeof(buf))) return 0;
+    if (!buf[0] || !strcmp(buf, "null")) return 0;
+    char *end = NULL;
+    double val = strtod(buf, &end);
+    if (end == buf) return 0;
+    *out = val;
+    return 1;
+}
+
 static void parse_wifi_radio(const char *radios_js, const char *key, u60_state_t *s, int idx, uint32_t now_ms)
 {
     char rbuf[1024], lbuf[512], v[32];
@@ -455,19 +473,32 @@ static void parse_wifi_radio(const char *radios_js, const char *key, u60_state_t
         s->wf_txp[idx] = live_txp;
     }
 
+    int live_bw = s->wf_bw[idx] > 0 ? s->wf_bw[idx] : (idx == 0 ? 40 : (idx == 1 ? 80 : 320));
     if (json_get(rbuf, "htmode", v, sizeof(v))) {
-        if (strstr(v, "320")) s->wf_bw[idx] = 320;
-        else if (strstr(v, "160")) s->wf_bw[idx] = 160;
-        else if (strstr(v, "80"))  s->wf_bw[idx] = 80;
-        else if (strstr(v, "40"))  s->wf_bw[idx] = 40;
-        else s->wf_bw[idx] = 20;
+        if (strstr(v, "320")) live_bw = 320;
+        else if (strstr(v, "160")) live_bw = 160;
+        else if (strstr(v, "80"))  live_bw = 80;
+        else if (strstr(v, "40"))  live_bw = 40;
+        else live_bw = 20;
     }
     if (json_get(rbuf, "live", lbuf, sizeof(lbuf)) && strcmp(lbuf, "null") != 0) {
         live_ch = (int)json_get_int(lbuf, "channel", live_ch);
-        s->wf_bw[idx] = (int)json_get_int(lbuf, "width_mhz", s->wf_bw[idx]);
+        live_bw = (int)json_get_int(lbuf, "width_mhz", live_bw);
+    }
+    uint32_t settle_ms = live_en ? 2000u : 600u;
+    if (ms_before(now_ms, s->wf_cfg_pend_until) && s->wf_pend_bw[idx] > 0) {
+        if ((now_ms - s->wf_cfg_cmd_ms) >= settle_ms && live_bw == s->wf_pend_bw[idx]) {
+            s->wf_pend_bw[idx] = 0;
+            s->wf_bw[idx] = live_bw;
+        } else {
+            s->wf_bw[idx] = s->wf_pend_bw[idx];
+        }
+    } else {
+        s->wf_pend_bw[idx] = 0;
+        s->wf_bw[idx] = live_bw;
     }
     if (ms_before(now_ms, s->wf_cfg_pend_until) && s->wf_pend_ch[idx] > 0) {
-        if ((now_ms - s->wf_cfg_cmd_ms) >= 2000 && live_ch == s->wf_pend_ch[idx]) {
+        if ((now_ms - s->wf_cfg_cmd_ms) >= settle_ms && live_ch == s->wf_pend_ch[idx]) {
             s->wf_pend_ch[idx] = 0;
             s->wf_ch[idx] = live_ch;
         } else {
@@ -889,22 +920,97 @@ static int poll_better_speedtest(u60_state_t *s, uint32_t now_ms)
     return changed;
 }
 
-static int poll_lan_ipv4(u60_state_t *s)
+int state_lan_open(u60_state_t *s)
 {
-    char addr[INET_ADDRSTRLEN] = "--";
+    int watch = -1;
+#ifdef __linux__
+    /* Subscribe first so even a late br-lan creation cannot race the snapshot. */
+    struct sockaddr_nl nl = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_IPV4_IFADDR };
+    watch = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (watch >= 0 && bind(watch, (struct sockaddr *)&nl, sizeof(nl)) < 0) {
+        close(watch);
+        watch = -1;
+    }
+    if (watch < 0)
+        perror("u60-screen-ui: LAN address subscription");
+#endif
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd >= 0) {
         struct ifreq req = { .ifr_name = "br-lan" };
         if (ioctl(fd, SIOCGIFADDR, &req) == 0) {
             const struct sockaddr_in *ip = (const struct sockaddr_in *)&req.ifr_addr;
-            inet_ntop(AF_INET, &ip->sin_addr, addr, sizeof(addr));
+            inet_ntop(AF_INET, &ip->sin_addr, s->lan_ipv4, sizeof(s->lan_ipv4));
         }
         close(fd);
     }
-    if (!strcmp(s->lan_ipv4, addr))
-        return 0;
-    snprintf(s->lan_ipv4, sizeof(s->lan_ipv4), "%s", addr);
-    return 1;
+    return watch;
+}
+
+#ifdef __linux__
+static void lan_addr_event(u60_state_t *s, const struct nlmsghdr *msg)
+{
+    if ((msg->nlmsg_type != RTM_NEWADDR && msg->nlmsg_type != RTM_DELADDR) ||
+        msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+        return;
+    const struct ifaddrmsg *ifa = NLMSG_DATA(msg);
+    if (ifa->ifa_family != AF_INET || (ifa->ifa_flags & IFA_F_SECONDARY))
+        return;
+
+    int len = IFA_PAYLOAD(msg);
+    int lan = 0;
+    int has_label = 0;
+    const void *local = NULL;
+    for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        if (a->rta_type == IFA_LABEL) {
+            has_label = 1;
+            if (RTA_PAYLOAD(a) == sizeof("br-lan"))
+                lan = !memcmp(RTA_DATA(a), "br-lan", sizeof("br-lan"));
+        }
+        if (a->rta_type == IFA_LOCAL && RTA_PAYLOAD(a) == sizeof(struct in_addr))
+            local = RTA_DATA(a);
+    }
+    if (!has_label) {
+        unsigned int br_idx = if_nametoindex("br-lan");
+        if (br_idx > 0 && ifa->ifa_index == br_idx)
+            lan = 1;
+    }
+    char addr[INET_ADDRSTRLEN];
+    if (!lan || !local || !inet_ntop(AF_INET, local, addr, sizeof(addr)))
+        return;
+    if (msg->nlmsg_type == RTM_NEWADDR)
+        snprintf(s->lan_ipv4, sizeof(s->lan_ipv4), "%s", addr);
+    else if (!strcmp(s->lan_ipv4, addr))
+        strcpy(s->lan_ipv4, "--");
+}
+#endif
+
+int state_lan_drain(u60_state_t *s, int fd)
+{
+#ifdef __linux__
+    char before[sizeof(s->lan_ipv4)];
+    memcpy(before, s->lan_ipv4, sizeof(before));
+    for (;;) {
+        union { struct nlmsghdr hdr; char bytes[4096]; } buf;
+        struct sockaddr_nl from = {0};
+        socklen_t size = sizeof(from);
+        ssize_t n = recvfrom(fd, &buf, sizeof(buf), MSG_DONTWAIT | MSG_TRUNC,
+                             (struct sockaddr *)&from, &size);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno != ENOBUFS) return -1;
+            strcpy(s->lan_ipv4, "--");
+            continue;
+        }
+        if (!n) return -1;
+        if (from.nl_pid || (size_t)n > sizeof(buf)) continue;
+        for (struct nlmsghdr *msg = &buf.hdr; NLMSG_OK(msg, n); msg = NLMSG_NEXT(msg, n))
+            lan_addr_event(s, msg);
+    }
+    return strcmp(before, s->lan_ipv4) != 0;
+#else
+    return 0;
+#endif
 }
 
 int state_poll(u60_state_t *s, uint32_t now_ms)
@@ -1276,7 +1382,6 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
     if (g_last_poll_ms != 0 && (now_ms - g_last_poll_ms) < 1000)
         return changed;
     g_last_poll_ms = now_ms;
-    changed |= poll_lan_ipv4(s);
 
     static char js[49152];
     if (read_file_buf(STATE_PATH, js, sizeof(js)) > 20) {
@@ -1477,6 +1582,23 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             }
             s->chg_suspend = (s->chg_policy == 2);
         }
+        {
+            int live_cl = (int)read_sysfs_long("/data/openwrt-custom/state/charge_limit", 0);
+            if (live_cl < 50 || live_cl > 95) live_cl = 80;
+            live_cl = (int)json_get_int(js, "chg_limit", live_cl);
+            if (live_cl < 50 || live_cl > 95) live_cl = 80;
+            if (ms_before(now_ms, s->chg_lim_pend_until)) {
+                if ((now_ms - s->chg_lim_cmd_ms) >= 1200 && live_cl == s->chg_lim_pend_val) {
+                    s->chg_lim_pend_until = 0;
+                    s->chg_limit = live_cl;
+                } else {
+                    s->chg_limit = s->chg_lim_pend_val;
+                }
+            } else {
+                s->chg_lim_pend_until = 0;
+                s->chg_limit = live_cl;
+            }
+        }
         json_get(js, "power_mode", s->power_mode, sizeof(s->power_mode));
         if (ms_before(now_ms, s->chg_pol_pend_until) && s->chg_policy == 2 && s->plugged && !s->otg_out) {
             s->charging = 0;
@@ -1637,7 +1759,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 while (s->carrier_n < MAX_CARRIERS && (p = next_obj(p, lim)) != NULL) {
                     const char *e = find_obj_end(p);
                     if (!e) break;
-                    char item[256];
+                    char item[320];
                     size_t l = (size_t)(e - p + 1);
                     if (l >= sizeof(item)) l = sizeof(item) - 1;
                     memcpy(item, p, l); item[l] = 0;
@@ -1645,9 +1767,15 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                     memset(c, 0, sizeof(*c));
                     json_get(item, "rat", c->rat, sizeof(c->rat));
                     json_get(item, "band", c->band, sizeof(c->band));
-                    c->arfcn  = (int)json_get_int(item, "arfcn", 0);
-                    c->pci    = (int)json_get_int(item, "pci", 0);
-                    c->bw_mhz = (int)json_get_int(item, "bandwidth_mhz", 0);
+                    c->arfcn    = (int)json_get_int(item, "arfcn", 0);
+                    c->pci      = (int)json_get_int(item, "pci", 0);
+                    c->bw_mhz   = (int)json_get_int(item, "bandwidth_mhz", 0);
+                    c->state    = (int)json_get_int(item, "state", 0);
+                    c->ul       = (int)json_get_int(item, "ul", 0);
+                    c->has_rsrp = json_get_opt_double(item, "rsrp", &c->rsrp);
+                    c->has_rsrq = json_get_opt_double(item, "rsrq", &c->rsrq);
+                    c->has_sinr = json_get_opt_double(item, "sinr", &c->sinr);
+                    c->has_rssi = json_get_opt_double(item, "rssi", &c->rssi);
                     p = e + 1;
                 }
             }
@@ -1868,6 +1996,11 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         else if (hw_zero_bp || read_sysfs_long("/sys/class/power_supply/battery/charge_control_limit", 0) > 0)
             s->chg_policy = 2;
     }
+    if (!ms_before(now_ms, s->chg_lim_pend_until)) {
+        long saved_cl = read_sysfs_long("/data/openwrt-custom/state/charge_limit", -1);
+        if (saved_cl >= 50 && saved_cl <= 95)
+            s->chg_limit = (int)saved_cl;
+    }
     s->chg_suspend = (s->chg_policy == 2) ||
                      hw_zero_bp ||
                      (read_sysfs_long("/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode", 0) == 5) ||
@@ -1894,7 +2027,7 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                 if (s->chg_policy == 2 || hw_zero_bp) {
                     if (cur_ma <= 45 || ms_before(now_ms, s->chg_pol_pend_until)) hold_bypass = 1;
                 } else if (s->chg_policy == 1 || zte_cm == 2) {
-                    if (s->bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || cur_ma <= 45)) hold_bypass = 1;
+                    if (s->bat_pct >= s->chg_limit && (st_mbb == 3 || ev_chg == 4 || cur_ma <= 45)) hold_bypass = 1;
                 } else if (s->bat_pct >= 100 && (live_full || st_mbb == 3 || cur_ma <= 45)) {
                     hold_bypass = 1;
                 } else if ((zte_up == 5 || s->chg_suspend) && cur_ma <= 45) {
@@ -2187,6 +2320,7 @@ void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms)
     s->wf_pend_txp = dbm;
     s->wf_pend_cc[0] = '\0';
     memset(s->wf_pend_ch, 0, sizeof(s->wf_pend_ch));
+    memset(s->wf_pend_bw, 0, sizeof(s->wf_pend_bw));
     s->wf_cfg_cmd_ms = now_ms;
     s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
     char cmd[256];
@@ -2202,6 +2336,7 @@ void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms)
     snprintf(s->wf_pend_cc, sizeof(s->wf_pend_cc), "%s", cc);
     s->wf_pend_txp = 0;
     memset(s->wf_pend_ch, 0, sizeof(s->wf_pend_ch));
+    memset(s->wf_pend_bw, 0, sizeof(s->wf_pend_bw));
     s->wf_cfg_cmd_ms = now_ms;
     s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
     if (!strcmp(cc, "CN") && s->wf_en[2]) {
@@ -2235,20 +2370,48 @@ void state_act_wifi_set_channel(u60_state_t *s, int band_idx, int ch, uint32_t n
     if (!s || band_idx < 0 || band_idx > 2 || ch <= 0) return;
     static const char *const bkeys[3] = { "2g", "5g", "6g" };
     s->wf_ch[band_idx] = ch;
-    if (band_idx == 1 && ch >= 149 && s->wf_bw[1] > 80)
-        s->wf_bw[1] = 80;
-    if (s->wf_en[band_idx]) {
-        s->wf_pend_ch[band_idx] = ch;
-        s->wf_pend_txp = 0;
-        s->wf_pend_cc[0] = '\0';
-        s->wf_cfg_cmd_ms = now_ms;
-        s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
-    } else {
-        s->wf_pend_ch[band_idx] = 0;
+    if (band_idx == 1) {
+        if (ch == 165 && s->wf_bw[1] > 20) {
+            s->wf_bw[1] = 20;
+            s->wf_pend_bw[1] = 20;
+        } else if (ch >= 149 && s->wf_bw[1] > 80) {
+            s->wf_bw[1] = 80;
+            s->wf_pend_bw[1] = 80;
+        }
     }
+    s->wf_pend_ch[band_idx] = ch;
+    s->wf_pend_txp = 0;
+    s->wf_pend_cc[0] = '\0';
+    s->wf_cfg_cmd_ms = now_ms;
+    s->wf_cfg_pend_until = ms_deadline(now_ms, s->wf_en[band_idx] ? 12000 : 3500);
     build_wifi_qr_payload(s);
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-set-channel %s %d", bkeys[band_idx], ch);
+    run_bg(cmd);
+}
+
+void state_act_wifi_set_bw(u60_state_t *s, int band_idx, int bw_mhz, uint32_t now_ms)
+{
+    if (!s || band_idx < 0 || band_idx > 2 || bw_mhz <= 0) return;
+    static const char *const bkeys[3] = { "2g", "5g", "6g" };
+    s->wf_bw[band_idx] = bw_mhz;
+    s->wf_pend_bw[band_idx] = bw_mhz;
+    if (band_idx == 1) {
+        int cur_ch = s->wf_ch[1] > 0 ? s->wf_ch[1] : 36;
+        if (bw_mhz == 160 && (cur_ch >= 132 || (!strcmp(s->wifi_country, "CN") && cur_ch >= 100))) {
+            s->wf_ch[1] = 36;
+            s->wf_pend_ch[1] = 36;
+        } else if (bw_mhz > 20 && cur_ch == 165) {
+            s->wf_ch[1] = 149;
+            s->wf_pend_ch[1] = 149;
+        }
+    }
+    s->wf_pend_txp = 0;
+    s->wf_pend_cc[0] = '\0';
+    s->wf_cfg_cmd_ms = now_ms;
+    s->wf_cfg_pend_until = ms_deadline(now_ms, s->wf_en[band_idx] ? 12000 : 3500);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl wifi-set-htmode %s EHT%d", bkeys[band_idx], bw_mhz);
     run_bg(cmd);
 }
 
@@ -2712,6 +2875,22 @@ void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms)
     }
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl charge-policy %d", pol);
+    run_bg(cmd);
+}
+
+void state_act_chg_limit_set(u60_state_t *s, int lim, uint32_t now_ms)
+{
+    if (!s) return;
+    if (lim < 50) lim = 50;
+    if (lim > 95) lim = 95;
+    s->chg_limit = lim;
+    if (now_ms > 0) {
+        s->chg_lim_pend_val = lim;
+        s->chg_lim_cmd_ms = now_ms;
+        s->chg_lim_pend_until = ms_deadline(now_ms, 3000);
+    }
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl charge-limit %d", lim);
     run_bg(cmd);
 }
 
