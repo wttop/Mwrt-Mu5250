@@ -3412,6 +3412,7 @@
   let lastVoiceInCall = false;
   let lastVoiceVmActive = false;
   let lastVmUnread = -1;
+  let lastVmTotal = -1;
 
   function isVmAudioPlaying() {
     const els = document.querySelectorAll('.vm-audio-el');
@@ -3502,8 +3503,10 @@
     if (curTab === 'hub' && hubSub === 'voice') {
       const ae = document.activeElement;
       const isEditingVoiceCfg = !!(ae && ae.id && (ae.id === 'vc-vm-cnum' || ae.id.startsWith('vc-sip-')));
-      if (lastVmUnread >= 0 && vmUnread !== lastVmUnread && !isVmAudioPlaying() && !isEditingVoiceCfg) {
+      const vmTotNow = (v.vm_total != null) ? Number(v.vm_total) : (Array.isArray(v.voicemails) ? v.voicemails.length : 0);
+      if (((lastVmUnread >= 0 && vmUnread !== lastVmUnread) || (lastVmTotal >= 0 && vmTotNow !== lastVmTotal)) && !isVmAudioPlaying() && !isEditingVoiceCfg) {
         lastVmUnread = vmUnread;
+        lastVmTotal = vmTotNow;
         loadHubData();
         return;
       }
@@ -3692,11 +3695,12 @@
       lastVoiceCallState = cst;
       lastVoiceInCall = inCall;
       lastVoiceVmActive = vmAct;
-      lastVmUnread = vmUnreadBadge;
-      const secOk = !!window.isSecureContext;
-      const host = location.hostname || '192.168.0.1';
       const hist = Array.isArray(v.history) ? v.history : [];
       const vms = Array.isArray(v.voicemails) ? v.voicemails : [];
+      lastVmUnread = vmUnreadBadge;
+      lastVmTotal = vms.length;
+      const secOk = !!window.isSecureContext;
+      const host = location.hostname || '192.168.0.1';
       const ringSec = (v.vm_ring_sec != null) ? Number(v.vm_ring_sec) : 20;
       const keys = [
         ['1', ''], ['2', 'ABC'], ['3', 'DEF'],
@@ -3843,10 +3847,10 @@
           <button class="btn-primary full" id="vc-save-vm-btn" style="margin-bottom:14px;">保存语音信箱设置</button>
 
           <div class="row-between" style="padding-top:10px;border-top:1px solid rgba(148,163,184,0.14);margin-bottom:8px;">
-            <b style="font-size:14px;">留言收件箱 (${vms.length})</b>
+            <b style="font-size:14px;" id="vc-vm-inbox-title">留言收件箱 (${vms.length})</b>
             <div style="display:flex;gap:6px;">
-              ${vmUnreadBadge > 0 ? `<button class="icon-btn" id="vc-vm-readall">全部已读</button>` : ''}
-              ${vms.length > 0 ? `<button class="icon-btn" id="vc-vm-clear">清空留言</button>` : ''}
+              ${vmUnreadBadge > 0 ? `<button type="button" class="icon-btn" id="vc-vm-readall">全部已读</button>` : ''}
+              ${vms.length > 0 ? `<button type="button" class="icon-btn" id="vc-vm-clear">清空留言</button>` : ''}
             </div>
           </div>
           ${vms.length === 0
@@ -4108,28 +4112,31 @@
         if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
       };
       const vmClear = document.getElementById('vc-vm-clear');
-      if (vmClear) vmClear.onclick = async () => {
+      if (vmClear) vmClear.onclick = async (ev) => {
+        if (ev && ev.preventDefault) ev.preventDefault();
         vmClear.disabled = true;
         document.querySelectorAll('.vm-audio-el').forEach(a => {
-          if (!a.paused) { try { a.pause(); } catch (e) {} }
+          try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {}
         });
         const prevVd = voiceData ? JSON.parse(JSON.stringify(voiceData)) : null;
         const prevSv = (state && state.voice) ? JSON.parse(JSON.stringify(state.voice)) : null;
         const nowTs = Date.now();
-        vmReadOptimisticUntil = nowTs + 5000;
-        vmDeleteOptimisticUntil = nowTs + 5000;
+        vmReadOptimisticUntil = nowTs + 8000;
+        vmDeleteOptimisticUntil = nowTs + 8000;
         voiceDataTs = nowTs;
         voiceData = Object.assign({}, getMergedVoice(), { voicemails: [], vm_unread: 0, vm_total: 0 });
         if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: [], vm_unread: 0, vm_total: 0 });
         lastVmUnread = 0;
+        lastVmTotal = 0;
         updateHubBadgesLive();
         if (curTab === 'hub' && hubSub === 'voice') renderHub();
         const r = await api('voice_vm_delete', { id: 'all' }).catch(() => null);
         if (r && r.ok !== false) {
           applyFreshVoiceData(r);
           lastVmUnread = Number(r.vm_unread || 0);
+          lastVmTotal = Number(r.vm_total || 0);
           updateHubBadgesLive();
-          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          if (curTab === 'hub' && hubSub === 'voice') renderHub();
           toast('已清空全部语音留言');
           pollStatus(false);
         } else {
@@ -4142,31 +4149,52 @@
         }
       };
       document.querySelectorAll('.vc-vm-del-btn').forEach(btn => {
-        btn.onclick = async () => {
+        btn.onclick = async (ev) => {
+          if (ev && ev.preventDefault) ev.preventDefault();
           const delId = btn.dataset.vmid;
           if (!delId) return;
           btn.disabled = true;
           const cardEl = btn.closest('.vm-card-el');
           const audEl = cardEl && cardEl.querySelector('.vm-audio-el');
-          if (audEl && !audEl.paused) { try { audEl.pause(); } catch (e) {} }
+          if (audEl) {
+            try { audEl.pause(); audEl.removeAttribute('src'); audEl.load(); } catch (e) {}
+          }
           const prevVd = voiceData ? JSON.parse(JSON.stringify(voiceData)) : null;
           const prevSv = (state && state.voice) ? JSON.parse(JSON.stringify(state.voice)) : null;
           const curMerged = getMergedVoice();
           const nextVms = (Array.isArray(curMerged.voicemails) ? curMerged.voicemails : []).filter(it => it && it.id !== delId);
           const nextUnr = nextVms.filter(it => (it.unread != null) ? !!it.unread : !it.read).length;
           const nowTs = Date.now();
-          vmReadOptimisticUntil = nowTs + 5000;
-          vmDeleteOptimisticUntil = nowTs + 5000;
+          vmReadOptimisticUntil = nowTs + 8000;
+          vmDeleteOptimisticUntil = nowTs + 8000;
           voiceDataTs = nowTs;
           voiceData = Object.assign({}, curMerged, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
           if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
           lastVmUnread = nextUnr;
+          lastVmTotal = nextVms.length;
           updateHubBadgesLive();
-          if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
+          if (curTab === 'hub' && hubSub === 'voice') {
+            if (!isVmAudioPlaying()) {
+              renderHub();
+            } else {
+              if (cardEl && cardEl.parentNode) cardEl.remove();
+              const titleEl = document.getElementById('vc-vm-inbox-title');
+              if (titleEl) titleEl.textContent = `留言收件箱 (${nextVms.length})`;
+              if (nextUnr === 0) {
+                const ra = document.getElementById('vc-vm-readall');
+                if (ra) ra.remove();
+              }
+              if (nextVms.length === 0) {
+                const cl = document.getElementById('vc-vm-clear');
+                if (cl) cl.remove();
+              }
+            }
+          }
           const r = await api('voice_vm_delete', { id: delId }).catch(() => null);
           if (r && r.ok !== false) {
             applyFreshVoiceData(r);
             lastVmUnread = Number(r.vm_unread || 0);
+            lastVmTotal = Array.isArray(r.voicemails) ? r.voicemails.length : nextVms.length;
             updateHubBadgesLive();
             if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
             toast('已删除该条留言');

@@ -631,6 +631,9 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, 
 		`owe_ptk_workaround=1`,
 		`auth_algs=1`,
 		`bss_transition=1`);
+	if (is_ml && (colocated || (mlo_opts && mlo_opts.mld_addr))) {
+		push(lines, 'rnr=1');
+	}
 
 	if (band == '2g') {
 		let ch2 = normalize_2g_channel(r.channel || 11, country);
@@ -1982,28 +1985,47 @@ function generate_runtime_configs() {
 	if (can_mlo) {
 		let macs = read_factory_macs();
 		let force_sae = (slot0 == '6g' || slot2 == '6g');
-		fs.writefile(`${HAPD_DIR}/wlan2-link0.conf`, build_hapd_conf('wlan2', slot0, cfg.radios[slot0], cfg.country_code, true, hbs_5g_6g, false, {
+		// Determine whether slot2 (5G/6G high-band) requires 60s DFS CAC before beaconing.
+		// When slot2 is non-DFS (e.g. 5G EHT80 ch 36..48 / 149..165 or 6G), assign slot2 as
+		// primary link 0 (vdev 0, mld_addr == bssid == mac5) so 5G/6G starts first and phones
+		// associate directly on the high-throughput band; when slot2 requires 60s DFS CAC
+		// (e.g. 5G EHT160), keep 2.4G as link 0 for instant t=0s service while 5G runs CAC.
+		let slot2_is_dfs = false;
+		if (slot2 == '5g') {
+			let r5c = cfg.radios['5g'];
+			let ht5 = r5c.htmode || 'EHT80';
+			let ch5 = normalize_5g_channel(r5c.channel || 36, ht5, cfg.country_code);
+			if (ht5 == 'EHT160' || ht5 == 'HE160' || (ch5 >= 52 && ch5 <= 144))
+				slot2_is_dfs = true;
+		}
+		let l0_band = slot2_is_dfs ? slot0 : slot2;
+		let l1_band = slot2_is_dfs ? slot2 : slot0;
+		let l0_bssid = (l0_band == '2g') ? macs.mac2 : macs.mac5;
+		let l1_bssid = (l1_band == '2g') ? macs.mac2 : macs.mac5;
+		if (l0_bssid == l1_bssid) l1_bssid = macs.mac2;
+
+		fs.writefile(`${HAPD_DIR}/wlan2-link0.conf`, build_hapd_conf('wlan2', l0_band, cfg.radios[l0_band], cfg.country_code, true, hbs_5g_6g, false, {
 			mld_addr: macs.mac5,
-			bssid: macs.mac2,
+			bssid: l0_bssid,
 			force_sae
 		}));
 		fs.writefile(`${HAPD_DIR}/wlan2-link0.meta`, sprintf('%J\n', {
-			band: slot0,
-			txpower: cfg.radios[slot0].txpower,
+			band: l0_band,
+			txpower: cfg.radios[l0_band].txpower,
 			country: cfg.country_code,
 			mlo: true,
 			link_id: 0,
 			netdev: 'wlan2',
 			ctrl_iface: 'wlan2_link0'
 		}));
-		fs.writefile(`${HAPD_DIR}/wlan2-link1.conf`, build_hapd_conf('wlan2', slot2, cfg.radios[slot2], cfg.country_code, true, hbs_5g_6g, false, {
+		fs.writefile(`${HAPD_DIR}/wlan2-link1.conf`, build_hapd_conf('wlan2', l1_band, cfg.radios[l1_band], cfg.country_code, true, hbs_5g_6g, false, {
 			mld_addr: macs.mac5,
-			bssid: macs.mac5,
+			bssid: l1_bssid,
 			force_sae
 		}));
 		fs.writefile(`${HAPD_DIR}/wlan2-link1.meta`, sprintf('%J\n', {
-			band: slot2,
-			txpower: cfg.radios[slot2].txpower,
+			band: l1_band,
+			txpower: cfg.radios[l1_band].txpower,
 			country: cfg.country_code,
 			mlo: true,
 			link_id: 1,
@@ -2141,8 +2163,16 @@ function get_live_status(opts) {
 	let merge_or_push_wifi_client = function(item) {
 		let prev = wifi_client_by_mac[item.mac];
 		if (prev) {
-			if (index(prev.band, item.band) < 0)
-				prev.band = index(prev.band, 'MLO') >= 0 ? replace(prev.band, /\)$/, `+${item.band})`) : `MLO (${prev.band}+${item.band})`;
+			if (index(prev.band, item.band) < 0) {
+				let has2 = (index(prev.band, '2.4G') >= 0 || item.band == '2.4G');
+				let has5 = (index(prev.band, '5G') >= 0 || item.band == '5G');
+				let has6 = (index(prev.band, '6G') >= 0 || item.band == '6G');
+				let parts = [];
+				if (has2) push(parts, '2.4G');
+				if (has5) push(parts, '5G');
+				if (has6) push(parts, '6G');
+				prev.band = `MLO (${join('+', parts)})`;
+			}
 			prev.mlo = true;
 			if (item.signal_dbm > prev.signal_dbm && item.signal_dbm < 0)
 				prev.signal_dbm = item.signal_dbm;
@@ -2814,6 +2844,9 @@ function apply_wifi() {
 	sh_rc('[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime');
 	sh_rc('[ ! -c /dev/ipa ] && [ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync');
 
+	if (expected > 0 && ok)
+		sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak');
+
 	fs.unlink(APPLYING_FILE);
 	invalidate_wifi_status_cache(true);
 	fs.writefile('/tmp/.u60-force-slow', '1');
@@ -2841,8 +2874,39 @@ function apply_wifi_checked() {
 		if (((want_cnt > 0 && got_cnt == 0) || (want_6g && !st.radios['6g'].active)) && fs.access('/tmp/u60_wifi.bak')) {
 			let bak_cfg = fs.readfile('/tmp/u60_wifi.bak') || '';
 			if (bak_cfg != '' && bak_cfg != cur_cfg) {
+				// Preserve user's newly saved SSID, key, encryption, hidden, txpower & idle_off_min
+				// while rolling back ONLY the incompatible RF band/channel/htmode/MLO topology!
+				let saved_user = {
+					idle_off_min: ctx.get('u60_wifi', 'global', 'idle_off_min'),
+					radios: {}
+				};
+				for (let b in ['2g', '5g', '6g']) {
+					let sec = `radio_${b}`;
+					saved_user.radios[b] = {
+						ssid: ctx.get('u60_wifi', sec, 'ssid'),
+						key: ctx.get('u60_wifi', sec, 'key'),
+						encryption: ctx.get('u60_wifi', sec, 'encryption'),
+						hidden: ctx.get('u60_wifi', sec, 'hidden'),
+						txpower: ctx.get('u60_wifi', sec, 'txpower')
+					};
+				}
 				sh_rc('cp -f /tmp/u60_wifi.bak /etc/config/u60_wifi');
-				let warn_msg = '新无线参数（如 6GHz 频段或信道组合）未能启动 AP，已自动回退到上一份可用配置';
+				let rctx = uci.cursor();
+				rctx.load('u60_wifi');
+				if (saved_user.idle_off_min != null)
+					rctx.set('u60_wifi', 'global', 'idle_off_min', saved_user.idle_off_min);
+				for (let b in ['2g', '5g', '6g']) {
+					let sec = `radio_${b}`;
+					let su = saved_user.radios[b];
+					if (!su || !rctx.get('u60_wifi', sec)) continue;
+					for (let fld in ['ssid', 'key', 'encryption', 'hidden', 'txpower']) {
+						if (su[fld] != null && su[fld] != '')
+							rctx.set('u60_wifi', sec, fld, su[fld]);
+					}
+				}
+				rctx.commit('u60_wifi');
+				sh_rc('cp -f /etc/config/u60_wifi /tmp/u60_wifi.bak; sync');
+				let warn_msg = '新无线频段或信道组合未能启动 AP，已回退射频频段参数（SSID、密码与功率设置已保留）';
 				let rb_ts = bump_cfg_stamp();
 				write_json_private(ROLLBACK_STATE_FILE, { ts: rb_ts, warning: warn_msg });
 				st = apply_wifi();

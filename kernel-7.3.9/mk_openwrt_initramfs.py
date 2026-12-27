@@ -1036,25 +1036,32 @@ for _eif in /sys/class/net/eth[0-9]*; do
     ip link set dev "${_eif##*/}" master br-lan txqueuelen 2000 up 2>/dev/null || true
 done
 
-if [ "$BOOT_MODE" = "prod" ] && [ -x /sbin/abctl ]; then
-    chown 0:6 /dev/mmcblk0 /dev/mmcblk0p46 2>/dev/null || true
-    chmod 0660 /dev/mmcblk0 /dev/mmcblk0p46 2>/dev/null || true
-    _bslot="$(/sbin/abctl --boot_slot 2>/dev/null | tr -d ' \t\r\n' || true)"
-    case "$_bslot" in
-        _a|_b)
-            if /sbin/abctl --set_success >/dev/null 2>&1; then
-                _rci_sel="$(/sbin/abctl --print_rci 2>/dev/null | awk -F': ' '/boot_set\.selected_set:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
-                klog "A/B abctl --set_success OK (boot_slot=$_bslot selected_set=${_rci_sel:-?})"
-            else
-                klog "WARN: abctl --set_success returned non-zero on slot $_bslot"
-            fi
-            ;;
-    esac
-fi
-
-echo "0" > "$STATE_DIR/boot_fail_count" 2>/dev/null || true
 echo "HEALTHY_MAINLINE_$(uname -r) $(date -Iseconds 2>/dev/null || date)" > "$STATE_DIR/last_boot_status" 2>/dev/null || true
 echo "none" > "$STATE_DIR/last_fallback_reason" 2>/dev/null || true
+# Defer A/B slot success confirmation and boot_fail_count reset by ~25s after
+# BOOT_HEALTHY (~35s total uptime, after S22u60-wifi & 5G services settle) so
+# early post-boot hard-reset loops still trigger automatic fallback to Slot A.
+(
+    sleep 25
+    if [ -n "${RUNNER_PID:-}" ] && kill -0 "$RUNNER_PID" 2>/dev/null; then
+        if [ "$BOOT_MODE" = "prod" ] && [ -x /sbin/abctl ]; then
+            chown 0:6 /dev/mmcblk0 /dev/mmcblk0p46 2>/dev/null || true
+            chmod 0660 /dev/mmcblk0 /dev/mmcblk0p46 2>/dev/null || true
+            _bslot="$(/sbin/abctl --boot_slot 2>/dev/null | tr -d ' \t\r\n' || true)"
+            case "$_bslot" in
+                _a|_b)
+                    if /sbin/abctl --set_success >/dev/null 2>&1; then
+                        _rci_sel="$(/sbin/abctl --print_rci 2>/dev/null | awk -F': ' '/boot_set\.selected_set:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+                        klog "A/B abctl --set_success OK after 25s post-boot settle (boot_slot=$_bslot selected_set=${_rci_sel:-?})"
+                    else
+                        klog "WARN: abctl --set_success returned non-zero on slot $_bslot"
+                    fi
+                    ;;
+            esac
+        fi
+        echo "0" > "$STATE_DIR/boot_fail_count" 2>/dev/null || true
+    fi
+) </dev/null >/dev/null 2>&1 &
 if [ ! -f "$STATE_DIR/ipa-accel.disabled" ] && [ -x /usr/bin/nsenter ] && [ -f /tmp/.u60-custom-procd.pid ]; then
     (
         _ppid="$(cat /tmp/.u60-custom-procd.pid 2>/dev/null || true)"

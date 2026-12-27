@@ -2927,39 +2927,43 @@ static int u60_wdi3_ensure_peer_dl_route_locked(struct ipa *ipa,
 	    !is_valid_ether_addr(sta_mac))
 		return -EINVAL;
 
-	if (ap_mac && is_valid_ether_addr(ap_mac)) {
-		ether_addr_copy(eff_ap_mac, ap_mac);
-	} else {
-		memset(eff_ap_mac, 0, ETH_ALEN);
-		rcu_read_lock();
-		for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
-			if (READ_ONCE(g_wdi3.peers[i].valid) &&
-			    ether_addr_equal(g_wdi3.peers[i].mac, sta_mac)) {
-				u8 vid = g_wdi3.peers[i].vdev_id;
-				int j;
+	memset(eff_ap_mac, 0, ETH_ALEN);
+	rcu_read_lock();
+	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
+		if (READ_ONCE(g_wdi3.peers[i].valid) &&
+		    !g_wdi3.peers[i].is_sta &&
+		    ether_addr_equal(g_wdi3.peers[i].mac, sta_mac)) {
+			u8 vid = g_wdi3.peers[i].vdev_id;
+			int j;
 
-				for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
-					if (READ_ONCE(g_wdi3.vdevs[j].valid) &&
-					    g_wdi3.vdevs[j].vdev_id == vid) {
-						ether_addr_copy(eff_ap_mac,
-								g_wdi3.vdevs[j].mac);
-						break;
-					}
-				}
-				break;
-			}
-		}
-		if (!is_valid_ether_addr(eff_ap_mac)) {
-			for (i = 0; i < U60_WDI3_MAX_VDEVS; i++) {
-				if (READ_ONCE(g_wdi3.vdevs[i].valid) &&
-				    is_valid_ether_addr(g_wdi3.vdevs[i].mac)) {
-					ether_addr_copy(eff_ap_mac, g_wdi3.vdevs[i].mac);
+			for (j = 0; j < U60_WDI3_MAX_VDEVS; j++) {
+				if (READ_ONCE(g_wdi3.vdevs[j].valid) &&
+				    !g_wdi3.vdevs[j].is_sta &&
+				    g_wdi3.vdevs[j].vdev_id == vid &&
+				    is_valid_ether_addr(g_wdi3.vdevs[j].mac)) {
+					ether_addr_copy(eff_ap_mac,
+							g_wdi3.vdevs[j].mac);
 					break;
 				}
 			}
+			break;
 		}
-		rcu_read_unlock();
 	}
+	if (!is_valid_ether_addr(eff_ap_mac) &&
+	    ap_mac && is_valid_ether_addr(ap_mac)) {
+		ether_addr_copy(eff_ap_mac, ap_mac);
+	}
+	if (!is_valid_ether_addr(eff_ap_mac)) {
+		for (i = 0; i < U60_WDI3_MAX_VDEVS; i++) {
+			if (READ_ONCE(g_wdi3.vdevs[i].valid) &&
+			    !g_wdi3.vdevs[i].is_sta &&
+			    is_valid_ether_addr(g_wdi3.vdevs[i].mac)) {
+				ether_addr_copy(eff_ap_mac, g_wdi3.vdevs[i].mac);
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
 	if (!is_valid_ether_addr(eff_ap_mac))
 		return -ENOENT;
 
@@ -4105,6 +4109,18 @@ static void u60_wdi3_peer_purge_work_fn(struct work_struct *work)
 			memset(c, 0, sizeof(*c));
 		}
 	}
+	if (g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending) {
+		for (i = 0; i < (u32)U60_AP_DL_RT_MAX_SLOTS; i++) {
+			if (!g_wdi3.dl_rt_slots[i].valid)
+				continue;
+			if (!u60_wdi3_has_authorized_peer_mac(
+				    g_wdi3.dl_rt_slots[i].sta_mac))
+				continue;
+			(void)u60_wdi3_ensure_peer_dl_route_locked(
+				g_wdi3.ipa, g_wdi3.dl_rt_slots[i].sta_mac,
+				NULL, NULL);
+		}
+	}
 	if (changed && g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending)
 		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
 	if (bi_changed && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending)
@@ -4891,6 +4907,10 @@ static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
 			free_idx = i;
 	}
 	if (add && free_idx >= 0) {
+		bool vdev_changed = !is_sta &&
+				    g_wdi3.peers[free_idx].valid &&
+				    g_wdi3.peers[free_idx].vdev_id != vdev_id;
+
 		ether_addr_copy(g_wdi3.peers[free_idx].mac, sta_mac);
 		if (mld_mac && is_valid_ether_addr(mld_mac)) {
 			ether_addr_copy(g_wdi3.peers[free_idx].mld_mac, mld_mac);
@@ -4905,8 +4925,14 @@ static void u60_wdi3_sync_peer_common(u8 vdev_id, u16 peer_id, u16 ast_hash,
 		g_wdi3.peers[free_idx].ast_hash = ast_hash;
 		g_wdi3.peers[free_idx].last_active_jiffies = jiffies;
 		g_wdi3.peers[free_idx].is_sta = is_sta;
+		if (vdev_changed)
+			g_wdi3.purge_pending = true;
 		smp_wmb();
 		WRITE_ONCE(g_wdi3.peers[free_idx].valid, true);
+		spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
+		if (vdev_changed)
+			schedule_work(&g_wdi3.peer_purge_work);
+		return;
 	}
 	spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
 }

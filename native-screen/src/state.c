@@ -2323,9 +2323,9 @@ void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms)
     memset(s->wf_pend_bw, 0, sizeof(s->wf_pend_bw));
     s->wf_cfg_cmd_ms = now_ms;
     s->wf_cfg_pend_until = ms_deadline(now_ms, 12000);
-    char cmd[256];
+    char cmd[192];
     snprintf(cmd, sizeof(cmd),
-             "uci set u60_wifi.radio_2g.txpower=%d; uci set u60_wifi.radio_5g.txpower=%d; uci set u60_wifi.radio_6g.txpower=%d; uci commit u60_wifi; /usr/sbin/u60-wifi-mgr apply",
+             "/usr/sbin/u60-wifi-mgr set '{\"radios\":{\"2g\":{\"txpower\":%d},\"5g\":{\"txpower\":%d},\"6g\":{\"txpower\":%d}}}' >/dev/null",
              dbm, dbm, dbm);
     run_bg(cmd);
 }
@@ -2346,12 +2346,20 @@ void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms)
         s->wf_pend_until[2] = ms_deadline(now_ms, 12000);
         s->wf_cmd_ms = now_ms;
     }
-    char sq_cc[32];
-    shell_sq_escape(sq_cc, sizeof(sq_cc), cc);
-    char cmd[240];
-    snprintf(cmd, sizeof(cmd),
-             "uci set u60_wifi.global.country_code=%s; %suci commit u60_wifi; /usr/sbin/u60-wifi-mgr apply",
-             sq_cc, (!strcmp(cc, "CN")) ? "uci set u60_wifi.radio_6g.enabled=0; " : "");
+    char safe_cc[8] = {0};
+    int k = 0;
+    for (int i = 0; cc && cc[i] && k < 4; i++) {
+        if ((cc[i] >= 'A' && cc[i] <= 'Z') || (cc[i] >= 'a' && cc[i] <= 'z') || (cc[i] >= '0' && cc[i] <= '9'))
+            safe_cc[k++] = cc[i];
+    }
+    if (!safe_cc[0]) snprintf(safe_cc, sizeof(safe_cc), "CN");
+    char cmd[224];
+    if (!strcmp(safe_cc, "CN"))
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/sbin/u60-wifi-mgr set '{\"country_code\":\"CN\",\"radios\":{\"6g\":{\"enabled\":false}}}' >/dev/null");
+    else
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/sbin/u60-wifi-mgr set '{\"country_code\":\"%s\"}' >/dev/null", safe_cc);
     run_bg(cmd);
 }
 

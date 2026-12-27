@@ -3625,13 +3625,19 @@ if (cmd == 'signaling') {
 	trigger_slow_refresh();
 	print(sprintf('%J\n', res));
 } else if (cmd == 'voice-clear-history') {
-	print(sprintf('%J\n', voice_ctl({ cmd: 'clear_history' })));
+	let res = voice_ctl({ cmd: 'clear_history' });
+	trigger_slow_refresh();
+	print(sprintf('%J\n', res));
 } else if (cmd == 'voice-divert-vm') {
 	print(sprintf('%J\n', voice_ctl({ cmd: 'divert_voicemail' })));
 } else if (cmd == 'voice-vm-read') {
-	print(sprintf('%J\n', voice_ctl({ cmd: 'vm_read', id: '' + (ARGV[1] || 'all') })));
+	let res = voice_ctl({ cmd: 'vm_read', id: '' + (ARGV[1] || 'all') });
+	trigger_slow_refresh();
+	print(sprintf('%J\n', res));
 } else if (cmd == 'voice-vm-delete') {
-	print(sprintf('%J\n', voice_ctl({ cmd: 'vm_delete', id: '' + (ARGV[1] || '') })));
+	let res = voice_ctl({ cmd: 'vm_delete', id: '' + (ARGV[1] || '') });
+	trigger_slow_refresh();
+	print(sprintf('%J\n', res));
 } else if (cmd == 'voice-client-log') {
 	let msg = substr('' + (ARGV[1] || ''), 0, 2048);
 	let prev = fs.readfile('/tmp/u60-voice-client.log') || '';

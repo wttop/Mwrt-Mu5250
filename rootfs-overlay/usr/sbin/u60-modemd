@@ -2898,16 +2898,21 @@ function manage_usb_typec_and_lan() {
 	if (d_is_host && is_usb_phone_device())
 		g_usb_peer_is_phone = true;
 
+	if (d_is_host && index(p_role, '[source]') >= 0)
+		g_usb_swapped_from_src_host = true;
+
 	let attach_age_ms = (g_usb_attach_ms > 0 && now_ms >= g_usb_attach_ms) ? (now_ms - g_usb_attach_ms) : 0;
 	let prswap_age_ms = (g_usb_prswap_ms > 0 && now_ms >= g_usb_prswap_ms) ? (now_ms - g_usb_prswap_ms) : 999999;
 	let drswap_age_ms = (g_usb_drswap_ms > 0 && now_ms >= g_usb_drswap_ms) ? (now_ms - g_usb_drswap_ms) : 999999;
 	let mode_switched = (g_usb_mode_chg_ms > 0 && g_usb_mode_chg_ms >= g_usb_attach_ms);
 
 	// Prevent U60 Pro (10,000 mAh) from drawing battery-charging power from an iPhone / DRP phone
-	// when Reverse Charging is Off (Mode 0) and the phone accepted PR_Swap -> sink (5V <= 0.9A..1.5A).
-	let want_sink_guard = (rev_mode == 0 && index(p_role, '[sink]') >= 0 && !host_periph && (
-		((g_usb_peer_is_phone || g_usb_swapped_from_src_host) && usb_vmax_uv <= 5500000 && max_src_ua <= 1500000) ||
-		(pd_opmode && usb_vmax_uv <= 5500000 && ucsi_i_ua > 0 && ucsi_i_ua <= 900000)
+	// when Reverse Charging is Off (Mode 0) and the phone accepted PR_Swap -> sink (5V <= 1.5A).
+	// Note: qcom_battmgr often reports /sys/class/power_supply/usb/current_max = 3000000 even on 5V
+	// phone VBUS, so rely on ucsi_i_ua + 5V voltage ceiling rather than inflated usb_imax_ua.
+	let want_sink_guard = (rev_mode == 0 && index(p_role, '[sink]') >= 0 && !host_periph && usb_vmax_uv <= 5500000 && (
+		((g_usb_peer_is_phone || g_usb_swapped_from_src_host || d_is_host) && (ucsi_i_ua <= 1500000)) ||
+		(pd_opmode && ucsi_i_ua > 0 && ucsi_i_ua <= 1500000)
 	));
 	sync_peer_sink_chg_guard(want_sink_guard);
 
@@ -2966,11 +2971,15 @@ function manage_usb_typec_and_lan() {
 				return;
 			}
 		}
+		// Only treat >5V (>=8V) wall-powered PD splitters as ext_pd_splitter when no xHCI hub/NIC
+		// enumerated yet; qcom_battmgr reports usb/current_max = 3000000 even on 5V iPhone VBUS when
+		// PMIC autonomously swaps to [sink]+[host] via preferred_role=sink, which previously blocked
+		// DR_Swap -> device on direct C-to-C iPhone connections in Mode 0!
 		let ext_pd_splitter = (index(p_role, '[sink]') >= 0 && !g_usb_peer_is_phone &&
 		                       !g_usb_swapped_from_src_host &&
-		                       (usb_vmax_uv >= 8000000 || max_src_ua >= 2000000));
+		                       (usb_vmax_uv >= 8000000 || ucsi_i_ua >= 2000000));
 		let pr_attempted = (index(p_role, '[sink]') >= 0) || (g_usb_prswap_tries >= 1);
-		let dr_ok_m0 = g_usb_peer_is_phone || (attach_age_ms >= 2200);
+		let dr_ok_m0 = g_usb_peer_is_phone || mode_switched || (attach_age_ms >= 2200);
 		if (pd_opmode && ucsi_partner && d_is_host && !ext_pd_splitter &&
 		    pr_attempted && dr_ok_m0 && prswap_age_ms >= 500) {
 			g_usb_dev_since_s = 0;

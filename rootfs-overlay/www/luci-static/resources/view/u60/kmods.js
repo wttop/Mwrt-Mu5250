@@ -483,9 +483,9 @@ return view.extend({
 		return E('div', { 'class': 'ukm-card' }, [
 			E('div', { 'class': 'ukm-row-between' }, [
 				E('div', {}, [
-					E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-						E('div', { 'class': 'ukm-sec-title' }, [
-							'Qualcomm SDX75 IPAv6.0 + WCN7850 WDI3 硬件转发加速'
+					E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:nowrap;min-width:0;' }, [
+						E('div', { 'class': 'ukm-sec-title', 'style': 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, [
+							'SDX75 IPAv6.0 + WDI3 硬件转发加速'
 						]),
 						badgeEl
 					]),

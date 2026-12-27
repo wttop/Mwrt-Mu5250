@@ -66,6 +66,7 @@ struct ath12k_u60_wdi3 {
 	bool hif_suspended;
 
 	u32 active_ap_vdev_mask;
+	u32 offload_sent_vdev_mask;
 	struct ath12k *ap_ar[16];
 };
 
@@ -507,8 +508,13 @@ static int ath12k_u60_wdi3_on_pipes_activated(void *priv,
 
 	/* 3. Notify FW for any AP vdevs that started before IPA became ready */
 	for (vid = 0; vid < 16; vid++) {
-		if ((wdi3->active_ap_vdev_mask & BIT(vid)) && wdi3->ap_ar[vid])
-			(void)ath12k_u60_wmi_send_ipa_offload(wdi3->ap_ar[vid], vid, true);
+		if ((wdi3->active_ap_vdev_mask & BIT(vid)) &&
+		    !(wdi3->offload_sent_vdev_mask & BIT(vid)) &&
+		    wdi3->ap_ar[vid]) {
+			if (!ath12k_u60_wmi_send_ipa_offload(wdi3->ap_ar[vid],
+							     vid, true))
+				wdi3->offload_sent_vdev_mask |= BIT(vid);
+		}
 	}
 
 	if (READ_ONCE(dp->u60_rx_works_ready) &&
@@ -766,6 +772,7 @@ int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
 		return 0;
 
 	wdi3->hif_suspended = false;
+	wdi3->offload_sent_vdev_mask = 0;
 	ath12k_u60_wdi3_map_reo3(ab);
 
 	/* 1. Send HTT_SRING_SETUP for HTT_HOST2_TO_FW_RXBUF_RING (SW2RXDMA_BUF2) */
@@ -887,7 +894,6 @@ void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart)
 	vif = ath12k_ahvif_to_vif(ahvif);
 	wdev = ieee80211_vif_to_wdev(vif);
 	if (arvif->vdev_id < 16) {
-		bool first = !(wdi3->active_ap_vdev_mask & BIT(arvif->vdev_id));
 		bool was_activated = wdi3->pipes_activated;
 
 		wdi3->active_ap_vdev_mask |= BIT(arvif->vdev_id);
@@ -900,9 +906,12 @@ void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart)
 			ath12k_u60_wdi3_reserve_tcl_bank(ab);
 			ath12k_u60_wdi3_set_reo_remap(ab, true);
 		}
-		if ((first || !restart) && was_activated && wdi3->pipes_activated)
-			(void)ath12k_u60_wmi_send_ipa_offload(arvif->ar,
-							      arvif->vdev_id, true);
+		if (!(wdi3->offload_sent_vdev_mask & BIT(arvif->vdev_id)) &&
+		    was_activated && wdi3->pipes_activated) {
+			if (!ath12k_u60_wmi_send_ipa_offload(arvif->ar,
+							     arvif->vdev_id, true))
+				wdi3->offload_sent_vdev_mask |= BIT(arvif->vdev_id);
+		}
 	} else if (wdev && wdev->netdev) {
 		ipa_u60_wdi3_register_vdev(wdev->netdev, arvif->vdev_id, arvif->bssid);
 	}
@@ -925,8 +934,9 @@ void ath12k_u60_wdi3_on_vdev_delete(struct ath12k_link_vif *arvif)
 	 * on_pipes_paused() restores WCN7850 REO host ring remap while UMAC is active.
 	 */
 	ipa_u60_wdi3_unregister_vdev(arvif->vdev_id);
-	if (arvif->vdev_id < 16 && (wdi3->active_ap_vdev_mask & BIT(arvif->vdev_id))) {
+	if (arvif->vdev_id < 16) {
 		wdi3->active_ap_vdev_mask &= ~BIT(arvif->vdev_id);
+		wdi3->offload_sent_vdev_mask &= ~BIT(arvif->vdev_id);
 		wdi3->ap_ar[arvif->vdev_id] = NULL;
 	}
 }
@@ -998,6 +1008,42 @@ static void ath12k_u60_wdi3_lookup_and_sync_peer(struct ath12k_link_vif *arvif,
 						  link_id, add, is_sta);
 }
 
+static int ath12k_u60_wdi3_arvif_band_rank(struct ieee80211_hw *hw,
+					   struct ieee80211_vif *vif,
+					   struct ath12k_link_vif *arvif,
+					   bool is_assoc)
+{
+	struct ieee80211_bss_conf *bss_conf = NULL;
+	const struct ieee80211_channel *chan = NULL;
+	int rank = 5;
+
+	if (!arvif || !arvif->is_created || !arvif->is_started)
+		return 0;
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    (!arvif->is_up || arvif->u60_cac_running))
+		return 0;
+
+	if (arvif->link_id < ARRAY_SIZE(vif->link_conf))
+		bss_conf = wiphy_dereference(hw->wiphy,
+					     vif->link_conf[arvif->link_id]);
+	if (!bss_conf)
+		bss_conf = &vif->bss_conf;
+	if (bss_conf)
+		chan = bss_conf->chanreq.oper.chan;
+
+	if (chan) {
+		if (chan->band == NL80211_BAND_6GHZ)
+			rank = 30;
+		else if (chan->band == NL80211_BAND_5GHZ)
+			rank = 20;
+		else if (chan->band == NL80211_BAND_2GHZ)
+			rank = 10;
+	}
+	if (is_assoc)
+		rank += 1;
+	return rank;
+}
+
 void ath12k_u60_wdi3_on_peer_evicted(const u8 *addr)
 {
 	ipa_u60_wdi3_sync_peer(0, 0, 0, addr, false);
@@ -1028,13 +1074,14 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 			struct ath12k_link_vif *mld_arvif = NULL;
 			const u8 *mld_laddr = NULL;
 			s8 mld_plink = -1;
-			bool mld_is_assoc = false;
+			int mld_best_rank = -1;
 
 			links = ahsta->links_map ? ahsta->links_map : BIT(0);
 			for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
 				const u8 *laddr;
 				s8 plink = is_mld ? (s8)link_id : -1;
 				bool is_assoc;
+				int rank;
 
 				arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 				if (!arvif && !vif->valid_links)
@@ -1049,12 +1096,14 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 								     true, true);
 				is_assoc = (arsta && arsta->is_assoc_link) ||
 					   link_id == ahsta->assoc_link_id;
+				rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
+								       is_assoc);
 				if (!ether_addr_equal(laddr, sta->addr) &&
-				    (!mld_arvif || (is_assoc && !mld_is_assoc))) {
+				    rank > mld_best_rank) {
 					mld_arvif = arvif;
 					mld_laddr = laddr;
 					mld_plink = plink;
-					mld_is_assoc = is_assoc;
+					mld_best_rank = rank;
 				}
 			}
 			if (mld_arvif && mld_laddr)
@@ -1084,16 +1133,44 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 	if (vif->type != NL80211_IFTYPE_AP)
 		return;
 
-	if (old_state == IEEE80211_STA_ASSOC &&
-	    new_state == IEEE80211_STA_AUTHORIZED) {
+	if ((old_state == IEEE80211_STA_ASSOC &&
+	     new_state == IEEE80211_STA_AUTHORIZED) ||
+	    (old_state == IEEE80211_STA_AUTHORIZED &&
+	     new_state == IEEE80211_STA_AUTHORIZED)) {
 		struct ath12k_link_vif *mld_arvif = NULL;
 		const u8 *mld_laddr = NULL;
-		bool mld_is_assoc = false;
+		int mld_best_rank = 0;
+
+		if (old_state == IEEE80211_STA_AUTHORIZED) {
+			bool any_auth = false;
+
+			links = ahsta->links_map ? ahsta->links_map : BIT(0);
+			for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+				struct ath12k_dp *dp;
+				struct ath12k_dp_link_peer *peer;
+
+				arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+				arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
+				if (!arvif || !arvif->ar || !arsta)
+					continue;
+				dp = ath12k_ab_to_dp(arvif->ar->ab);
+				spin_lock_bh(&dp->dp_lock);
+				peer = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
+				if (peer && peer->is_authorized)
+					any_auth = true;
+				spin_unlock_bh(&dp->dp_lock);
+				if (any_auth)
+					break;
+			}
+			if (!any_auth)
+				return;
+		}
 
 		links = ahsta->links_map ? ahsta->links_map : BIT(0);
 		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
 			const u8 *laddr;
 			bool is_assoc;
+			int rank;
 
 			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 			arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
@@ -1104,11 +1181,13 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 							     true, false);
 			is_assoc = (arsta && arsta->is_assoc_link) ||
 				   link_id == ahsta->assoc_link_id;
+			rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
+							       is_assoc);
 			if (arsta && !ether_addr_equal(arsta->addr, sta->addr) &&
-			    (!mld_arvif || (is_assoc && !mld_is_assoc))) {
+			    rank > mld_best_rank) {
 				mld_arvif = arvif;
 				mld_laddr = arsta->addr;
-				mld_is_assoc = is_assoc;
+				mld_best_rank = rank;
 			}
 		}
 		if (mld_arvif && mld_laddr)
