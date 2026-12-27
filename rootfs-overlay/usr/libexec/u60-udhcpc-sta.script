@@ -61,14 +61,25 @@ suppress_cellular_ipv6_for_repeater() {
 	while ip -6 rule show 2>/dev/null | grep -q 'iif br-lan unreachable'; do
 		ip -6 rule del pref 4200000000 2>/dev/null || break
 	done
-	ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r _a6; do
+	rm -f /tmp/run/u60-active-pfx64
+	ip -6 -o addr show dev br-lan scope global 2>/dev/null | while read -r _line; do
+		_a6="$(printf '%s\n' "$_line" | awk '{print $4}')"
 		case "$_a6" in
-			fd*|fc*) ;;
+			''|fd*|fc*) ;;
 			*) _ex="$(/usr/libexec/u60-ipv6-lan-prefix "${_a6%/*}" 2>/dev/null || :)"
-			   ip -6 addr del "$_a6" dev br-lan 2>/dev/null || :
-			   [ -n "${_ex% *}" ] && ip -6 route del "${_ex% *}" dev br-lan 2>/dev/null || : ;;
+			   case " $_line " in
+				   *" deprecated "*) ;;
+				   *) ip -6 addr replace "$_a6" dev br-lan valid_lft 1800 preferred_lft 0 noprefixroute 2>/dev/null || : ;;
+			   esac
+			   if [ -n "${_ex% *}" ]; then
+				   ip -6 route del "${_ex% *}" dev br-lan metric 128 2>/dev/null || :
+				   ip -6 route del "${_ex% *}" dev br-lan metric 256 2>/dev/null || :
+				   ip -6 route del "${_ex% *}" dev br-lan metric 1024 2>/dev/null || :
+				   ip -6 route del "${_ex% *}" dev br-lan 2>/dev/null || :
+			   fi ;;
 		esac
 	done
+	[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 
 	# 3. Support upstream Wi-Fi IPv6 (SLAAC + RA + NAT66) if hotspot provides IPv6; else disable LAN RA default route
 	sysctl -qw "net.ipv6.conf.${IFACE}.disable_ipv6=0" "net.ipv6.conf.${IFACE}.accept_ra=2" 2>/dev/null || :
@@ -118,8 +129,11 @@ restore_cellular_ipv6_after_repeater() {
 						uci -q delete network.lan.ip6prefix 2>/dev/null || :
 						uci commit network 2>/dev/null || :
 					fi
-					ip -6 addr replace "$_lan_addr" dev br-lan 2>/dev/null || :
-					ip -6 route replace "$_pfx64" dev br-lan metric 256 2>/dev/null || :
+					ip -6 addr replace "$_lan_addr" dev br-lan valid_lft 3600 preferred_lft 1800 2>/dev/null || :
+					ip -6 route replace "$_pfx64" dev br-lan metric 128 2>/dev/null || :
+					ip -6 route del "$_pfx64" dev br-lan metric 1024 2>/dev/null || :
+					printf 'PFX64=%s\nWAN6=%s\nLAN6_ADDR=%s\n' "$_pfx64" "$IPV6_ADDR" "$_lan_addr" > /tmp/run/u60-active-pfx64
+					[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 				fi
 			fi
 		)

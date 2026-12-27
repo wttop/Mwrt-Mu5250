@@ -40,13 +40,38 @@ class HookTest(unittest.TestCase):
         self.img = self.root / "fixture"
         self.img.write_bytes(b"fixture")
 
-    def build(self):
+    def build(self, sig_zip="", optional=None):
         argv = ["pack", "--base-rootfs", str(self.base), "--boot-img", str(self.img),
                 "--out-dir", str(self.release)]
         with patch.multiple(pack, BOOT_DUAL_DIR=self.boot, BIN_DIR=self.binary, OVERLAY_DIR=self.overlay,
-                            CUSTOM_BIN_MAP={}, OPTIONAL_BIN_MAP={}), patch.object(sys, "argv", argv), \
-                patch.dict("os.environ", {"U60_SIGNALING_RUNTIME_ZIP": ""}):
+                            CUSTOM_BIN_MAP={}, OPTIONAL_BIN_MAP=optional or {}), patch.object(sys, "argv", argv), \
+                patch.dict("os.environ", {"U60_SIGNALING_RUNTIME_ZIP": sig_zip}):
             pack.main()
+
+    def test_runtime_inputs_preserve_previous_package(self):
+        self.release.mkdir()
+        self.package.write_bytes(b"previous")
+        runtime = self.root / "runtime.zip"
+        runtime.write_bytes(b"fixture")
+        with self.assertRaisesRegex(FileNotFoundError, "python3-logging"):
+            self.build(str(runtime))
+        self.assertEqual(self.package.read_bytes(), b"previous")
+        runner = self.overlay / "usr/libexec/luci-speedtest/runner"
+        runner.parent.mkdir(parents=True)
+        runner.touch()
+        backend = "usr/libexec/luci-speedtest/better-speedtest"
+        with self.assertRaisesRegex(FileNotFoundError, "better-speedtest"):
+            self.build(optional={backend: self.binary / "absent"})
+        self.assertEqual(self.package.read_bytes(), b"previous")
+        with tarfile.open(self.base, "w:gz") as tf:
+            tf.add(runtime, "./usr/lib/python3.13/logging/__init__.pyc")
+            binary = self.binary / "unshare"
+            binary.chmod(0o755)
+            tf.add(binary, "./" + backend)
+        self.build(str(runtime), {backend: self.binary / "absent"})
+        with tarfile.open(self.package) as tf:
+            self.assertTrue(tf.getmember("rootfs/" + backend).mode & 0o111)
+            self.assertIn("rootfs/usr/lib/u60-signaling/pycrate.zip", tf.getnames())
 
     def test_output(self):
         cache = self.overlay / "__pycache__"

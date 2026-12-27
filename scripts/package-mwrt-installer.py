@@ -7,6 +7,7 @@ Packages the distributable U60 Pro (MU5250) Mwrt 7.3.9 Dual-Slot Stock-OS Instal
   - release/u60-install.sh
 """
 import argparse
+import fnmatch
 import gzip
 import hashlib
 import io
@@ -91,6 +92,39 @@ def read_boot_script(name: str) -> bytes:
     return data
 
 
+def check_runtime_inputs(base_rootfs, overlay_rels, sig_zip):
+    """Reject incomplete images before truncating the previous installer."""
+    backend = "usr/libexec/luci-speedtest/better-speedtest"
+    need_backend = "usr/libexec/luci-speedtest/runner" in overlay_rels
+    if need_backend and backend in OPTIONAL_BIN_MAP and OPTIONAL_BIN_MAP[backend].is_file():
+        binary = OPTIONAL_BIN_MAP[backend]
+        verify_aarch64_elf_bytes(str(binary), binary.read_bytes())
+        need_backend = False
+    if sig_zip and not pathlib.Path(sig_zip).is_file():
+        raise FileNotFoundError(f"Missing signaling runtime: {sig_zip}")
+    need_logging = bool(sig_zip)
+    if not (need_logging or need_backend):
+        return
+
+    with tarfile.open(base_rootfs, "r:gz") as tf:
+        for member in tf:
+            if not member.isfile() or not member.size:
+                continue
+            rel = member.name.removeprefix("./").strip("/")
+            if need_backend and rel == backend and member.mode & 0o111:
+                verify_aarch64_elf_bytes(rel, tf.extractfile(member).read(20))
+                need_backend = False
+            if need_logging and any(fnmatch.fnmatchcase(rel, "usr/lib/python3.*/logging/__init__" + ext)
+                                    for ext in (".py", ".pyc")):
+                need_logging = False
+            if not (need_logging or need_backend):
+                return
+    if need_backend:
+        raise FileNotFoundError("LuCI speedtest requires better-speedtest. Build with Go or supply the ARM64 binary.")
+    if need_logging:
+        raise FileNotFoundError("Signaling requires python3-logging. Rebuild the OpenWrt base rootfs.")
+
+
 def main() -> None:
     default_base_tar = ROOT / "build" / "mwrt-base-rootfs.tar.gz"
     if not default_base_tar.is_file():
@@ -126,6 +160,8 @@ def main() -> None:
             rel = sp.relative_to(OVERLAY_DIR).as_posix()
             overlay_rels[rel] = sp
 
+    sig_zip = os.environ.get("U60_SIGNALING_RUNTIME_ZIP", "")
+    check_runtime_inputs(args.base_rootfs, overlay_rels, sig_zip)
     emitted = set()
 
     def ensure_parents(tf: tarfile.TarFile, arc: str) -> None:
@@ -226,8 +262,7 @@ def main() -> None:
                         add_bytes(tf, arc, raw_bin, 0o755)
                         emitted.add(arc)
 
-                sig_zip = os.environ.get("U60_SIGNALING_RUNTIME_ZIP", "")
-                if sig_zip and pathlib.Path(sig_zip).is_file():
+                if sig_zip:
                     arc = "rootfs/usr/lib/u60-signaling/pycrate.zip"
                     ensure_parents(tf, arc)
                     add_bytes(tf, arc, pathlib.Path(sig_zip).read_bytes(), 0o644)

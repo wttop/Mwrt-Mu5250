@@ -5,11 +5,162 @@ set -u
 
 STATE_FILE="/tmp/run/u60-5g.env"
 RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+PFX_HIST_FILE="${PFX_HIST_FILE:-/data/openwrt-custom/state/lan-pfx64.history}"
+DEPRECATED_PFX_LFT="${DEPRECATED_PFX_LFT:-1800}"
 DIAG_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
 DIAG_LIBPATH="/proc/1/root/usr/lib:/proc/1/root/lib"
 QMI_PID=""
 SLP_PID=""
 ETH_DHCP_PID=""
+
+# netifd may replace resolv.conf.auto after the independent STA lease
+# was published. Restore only an empty file, never substitute 5G DNS.
+restore_repeater_dns_if_empty() {
+	local state=/tmp/run/u60-repeater.json dns ns tmp
+	[ ! -s "$RESOLV_AUTO" ] && [ -s "$state" ] || return 0
+	[ "$(jsonfilter -i "$state" -e '@.active' 2>/dev/null)" = true ] || return 0
+	ip -4 route show default dev wlan0 2>/dev/null | grep -q '^default' ||
+		ip -6 route show default dev wlan0 2>/dev/null | grep -q '^default' || return 0
+	dns="$(jsonfilter -i "$state" -e '@.dns' 2>/dev/null)" || return 0
+	case "$dns" in ''|*[!0-9a-fA-F.:\ ]*) return 0 ;; esac
+	tmp="$(mktemp "$RESOLV_AUTO.XXXXXX")" || return 0
+	{
+		echo '# u60-repeater'
+		for ns in $dns; do
+			case "$ns" in *.*|*:*) printf 'nameserver %s\n' "$ns" ;; esac
+		done
+	} >"$tmp"
+	if grep -q '^nameserver ' "$tmp" &&
+	   [ "$(jsonfilter -i "$state" -e '@.active' 2>/dev/null)" = true ] &&
+	   [ "$(jsonfilter -i "$state" -e '@.dns' 2>/dev/null)" = "$dns" ] &&
+	   [ ! -s "$RESOLV_AUTO" ] && chmod 0644 "$tmp" && mv -f "$tmp" "$RESOLV_AUTO"; then
+		killall -HUP dnsmasq 2>/dev/null || :
+	else
+		rm -f "$tmp"
+	fi
+}
+
+# Persist the 3 most recent delegated /64 SLAAC prefixes across reboots & QMI redials so
+# sleeping phones waking minutes after a reboot immediately receive PIO preferred_lft=0 /
+# valid_lft=0 from odhcpd instead of sticking to a pre-reboot IPv6 SLAAC address.
+record_lan_pfx64_history() {
+	local pfx="$1" lan6="$2" dir tmp p a _rest
+	[ -n "$pfx" ] && [ -n "$lan6" ] || return 0
+	dir="${PFX_HIST_FILE%/*}"
+	mkdir -p "$dir" 2>/dev/null || return 0
+	tmp="${PFX_HIST_FILE}.tmp.$$"
+	{
+		if [ -f "$PFX_HIST_FILE" ]; then
+			while read -r p a _rest; do
+				case "$p" in
+					''|"$pfx"|fd*|fc*|fe80*|*[!0-9a-fA-F:/]*) continue ;;
+				esac
+				case "$a" in
+					''|*[!0-9a-fA-F:/]*) continue ;;
+				esac
+				printf '%s %s\n' "$p" "$a"
+			done < "$PFX_HIST_FILE"
+		fi
+		printf '%s %s\n' "$pfx" "$lan6"
+	} | tail -n 3 > "$tmp" 2>/dev/null && mv -f "$tmp" "$PFX_HIST_FILE" || rm -f "$tmp"
+}
+
+deprecate_one_lan_prefix() {
+	local old_pfx="$1" old_lan6="$2" keep_rt="$3" cur_line
+	[ -n "$old_pfx" ] && [ -n "$old_lan6" ] || return 0
+	case "$old_lan6" in fd*|fc*|fe80*) return 0 ;; esac
+	cur_line="$(ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk -v t="$old_lan6" '$4 == t { print; exit }')"
+	if [ -z "$cur_line" ]; then
+		ip -6 addr replace "$old_lan6" dev br-lan valid_lft "$DEPRECATED_PFX_LFT" preferred_lft 0 noprefixroute 2>/dev/null || :
+	else
+		case " $cur_line " in
+			*" deprecated "*) ;;
+			*)
+				ip -6 addr replace "$old_lan6" dev br-lan valid_lft "$DEPRECATED_PFX_LFT" preferred_lft 0 noprefixroute 2>/dev/null || :
+				command -v conntrack >/dev/null 2>&1 && conntrack -D -f ipv6 -s "$old_pfx" >/dev/null 2>&1 || :
+				;;
+		esac
+	fi
+	ip -6 route del "$old_pfx" dev br-lan metric 128 2>/dev/null || :
+	ip -6 route del "$old_pfx" dev br-lan metric 256 2>/dev/null || :
+	if [ "$keep_rt" = "1" ]; then
+		ip -6 route replace "$old_pfx" dev br-lan metric 1024 2>/dev/null || :
+	else
+		ip -6 route del "$old_pfx" dev br-lan metric 1024 2>/dev/null || :
+		ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
+	fi
+}
+
+deprecate_rotated_lan_prefixes() {
+	local act_pfx="${1:-}" act_lan6="${2:-}" keep_rt="${3:-0}"
+	local seen=" " p a _rest _pk _pv _prev_pfx _prev_lan6 a6 existing
+	[ -n "$act_pfx" ] && seen=" $act_pfx "
+
+	if [ -f /tmp/run/u60-active-pfx64 ]; then
+		_prev_pfx=""
+		_prev_lan6=""
+		while IFS='=' read -r _pk _pv; do
+			case "$_pk" in
+				PFX64)     _prev_pfx="$_pv" ;;
+				LAN6_ADDR) _prev_lan6="$_pv" ;;
+			esac
+		done < /tmp/run/u60-active-pfx64
+		if [ -n "$_prev_pfx" ] && [ -n "$_prev_lan6" ]; then
+			case "$seen" in
+				*" $_prev_pfx "*) ;;
+				*) deprecate_one_lan_prefix "$_prev_pfx" "$_prev_lan6" "$keep_rt"
+				   seen="${seen}${_prev_pfx} " ;;
+			esac
+		fi
+	fi
+
+	if [ -f "$PFX_HIST_FILE" ]; then
+		while read -r p a _rest; do
+			case "$p" in ''|fd*|fc*|fe80*|*[!0-9a-fA-F:/]*) continue ;; esac
+			case "$a" in ''|*[!0-9a-fA-F:/]*) continue ;; esac
+			case "$seen" in
+				*" $p "*) ;;
+				*) deprecate_one_lan_prefix "$p" "$a" "$keep_rt"
+				   seen="${seen}${p} " ;;
+			esac
+		done < "$PFX_HIST_FILE"
+	fi
+
+	for a6 in $(ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}'); do
+		case "$a6" in
+			''|fd*|fc*|fe80*|"$act_lan6") continue ;;
+		esac
+		existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
+		p="${existing% *}"
+		[ -n "$p" ] || continue
+		case "$seen" in
+			*" $p "*) ;;
+			*) deprecate_one_lan_prefix "$p" "$a6" "$keep_rt"
+			   seen="${seen}${p} " ;;
+		esac
+	done
+}
+
+prune_expired_deprecated_lan_routes() {
+	local act_pfx="${1:-}" live_pfxs=" " a6 ex rt_pfx
+	[ -n "$act_pfx" ] && live_pfxs=" $act_pfx "
+	for a6 in $(ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}'); do
+		case "$a6" in
+			''|fd*|fc*|fe80*) continue ;;
+		esac
+		ex="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
+		[ -n "${ex% *}" ] && live_pfxs="${live_pfxs}${ex% *} "
+	done
+	for rt_pfx in $(ip -6 route show dev br-lan metric 1024 2>/dev/null | awk '{print $1}'); do
+		case "$rt_pfx" in
+			''|fd*|fc*|fe80*|default) continue ;;
+		esac
+		case "$live_pfxs" in
+			*" $rt_pfx "*) ;;
+			*) ip -6 route del "$rt_pfx" dev br-lan metric 1024 2>/dev/null || : ;;
+		esac
+	done
+}
 
 run_qmi_diag() {
 	if [ -x "$DIAG_LOADER" ] && [ -x /usr/libexec/u60-qmi-diag ]; then
@@ -587,14 +738,7 @@ if [ "$IP_FAM" = "12" ] || [ "${PDU_TYPE:-}" = "Ethernet" ]; then
 		ip -6 rule del pref 4200000000 2>/dev/null || break
 	done
 	rm -f /tmp/run/u60-active-pfx64
-	ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
-		case "$a6" in
-			fd*|fc*) ;;
-			*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
-			   ip -6 addr replace "$a6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-			   [ -n "${existing% *}" ] && ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || : ;;
-		esac
-	done
+	deprecate_rotated_lan_prefixes "" "" "0"
 	[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 	/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 	if [ -x /sbin/udhcpc ] && [ -f /usr/share/udhcpc/default.script ]; then
@@ -679,35 +823,10 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 		while ip -6 rule show 2>/dev/null | grep -q 'iif br-lan unreachable'; do
 			ip -6 rule del pref 4200000000 2>/dev/null || break
 		done
-		# Deprecate (preferred_lft=0, valid_lft=15s) any rotated global IPv6 prefix on br-lan
-		# BEFORE restarting odhcpd so odhcpd immediately multicasts a flash-renumbering RA telling
-		# Wi-Fi / USB clients to drop dead rotated SLAAC source addresses right away!
-		if [ -f /tmp/run/u60-active-pfx64 ]; then
-			_prev_pfx=""
-			_prev_lan6=""
-			while IFS='=' read -r _pk _pv; do
-				case "$_pk" in
-					PFX64)     _prev_pfx="$_pv" ;;
-					LAN6_ADDR) _prev_lan6="$_pv" ;;
-				esac
-			done < /tmp/run/u60-active-pfx64
-			if [ -n "$_prev_pfx" ] && [ "$_prev_pfx" != "$pfx64" ] && [ -n "$_prev_lan6" ]; then
-				ip -6 addr replace "$_prev_lan6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-				ip -6 route del "$_prev_pfx" dev br-lan 2>/dev/null || :
-				command -v conntrack >/dev/null 2>&1 && conntrack -D -f ipv6 -s "$_prev_pfx" >/dev/null 2>&1 || :
-			fi
-		fi
-		ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
-			case "$a6" in
-				fd*|fc*|"$lan_addr") ;;
-				*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null)" || continue
-				   if [ "${existing% *}" != "$pfx64" ]; then
-					   ip -6 addr replace "$a6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-					   ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || :
-					   command -v conntrack >/dev/null 2>&1 && conntrack -D -f ipv6 -s "${existing% *}" >/dev/null 2>&1 || :
-				   fi ;;
-			esac
-		done
+		# Deprecate (preferred_lft=0, valid_lft=1800s) any rotated global IPv6 prefixes (including
+		# pre-reboot prefixes persisted in lan-pfx64.history) BEFORE restarting odhcpd so odhcpd
+		# continuously announces PIO preferred_lft=0/valid_lft=0 to both online and later-waking phones.
+		deprecate_rotated_lan_prefixes "$pfx64" "$lan_addr" "1"
 		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
 			[ -d "/sys/class/net/$_bp" ] || continue
 			case "$_bp" in
@@ -728,7 +847,9 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 		[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
 		ip -6 addr replace "$lan_addr" dev br-lan valid_lft 3600 preferred_lft 1800 2>/dev/null || :
 		ip -6 route replace "$pfx64" dev br-lan metric 128 2>/dev/null || :
+		ip -6 route del "$pfx64" dev br-lan metric 1024 2>/dev/null || :
 		printf 'PFX64=%s\nWAN6=%s\nLAN6_ADDR=%s\n' "$pfx64" "$IPV6_ADDR" "$lan_addr" > /tmp/run/u60-active-pfx64
+		record_lan_pfx64_history "$pfx64" "$lan_addr"
 		[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 		/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC $pfx64"
@@ -767,29 +888,8 @@ else
 		ip link set dev "$_bp" up 2>/dev/null || :
 	done
 	[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
-	if [ -f /tmp/run/u60-active-pfx64 ]; then
-		_prev_pfx=""
-		_prev_lan6=""
-		while IFS='=' read -r _pk _pv; do
-			case "$_pk" in
-				PFX64)     _prev_pfx="$_pv" ;;
-				LAN6_ADDR) _prev_lan6="$_pv" ;;
-			esac
-		done < /tmp/run/u60-active-pfx64
-		if [ -n "$_prev_lan6" ]; then
-			ip -6 addr replace "$_prev_lan6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-			[ -n "$_prev_pfx" ] && ip -6 route del "$_prev_pfx" dev br-lan 2>/dev/null || :
-		fi
-		rm -f /tmp/run/u60-active-pfx64
-	fi
-	ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
-		case "$a6" in
-			fd*|fc*) ;;
-			*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
-			   ip -6 addr replace "$a6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-			   [ -n "${existing% *}" ] && ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || : ;;
-		esac
-	done
+	deprecate_rotated_lan_prefixes "" "" "0"
+	rm -f /tmp/run/u60-active-pfx64
 	[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 	/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 	log "Carrier session is IPv4-only (PDH6=0); deprecated stale global IPv6 routes/SLAAC"
@@ -806,6 +906,8 @@ if ! grep -q '^# u60-repeater$' "$RESOLV_AUTO" 2>/dev/null && \
    ! grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null; then
 	cp -f "/tmp/resolv.conf.d/resolv.conf.5g" "$RESOLV_AUTO"
 	killall -HUP dnsmasq 2>/dev/null || :
+else
+	restore_repeater_dns_if_empty
 fi
 fi # end non-Ethernet L3 IP configuration
 
@@ -876,6 +978,8 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 	SLP_PID=""
 	kill -0 "$QMI_PID" 2>/dev/null || break
 
+	[ -s "$RESOLV_AUTO" ] || restore_repeater_dns_if_empty
+
 	# If MPSS underwent an SSR recovery ($WAN_DEV disappeared when rmnet_ipa0 reset), recycle immediately
 	if [ ! -d "/sys/class/net/$WAN_DEV" ] || [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != "running" ]; then
 		rm -f /tmp/run/u60-modem-opt.done
@@ -894,8 +998,10 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 		lft_ticks=0
 		if [ "$v6_degraded" = "0" ] && [ -n "${IPV6_ADDR:-}" ] && ! grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null; then
 			_l6="$(/usr/libexec/u60-ipv6-lan-prefix "$IPV6_ADDR" 2>/dev/null || :)"
+			_lp="${_l6% *}"
 			_la="${_l6#* }"
 			[ -n "$_la" ] && ip -6 addr replace "$_la" dev br-lan valid_lft 3600 preferred_lft 1800 2>/dev/null || :
+			prune_expired_deprecated_lan_routes "$_lp"
 		fi
 	fi
 
@@ -1022,15 +1128,8 @@ while kill -0 "$QMI_PID" 2>/dev/null; do
 			v6_degraded=1
 			v6_stall_strikes=0
 			ip -6 route del default dev rmnet_data0 2>/dev/null || :
+			deprecate_rotated_lan_prefixes "" "" "0"
 			rm -f /tmp/run/u60-active-pfx64
-			ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
-				case "$a6" in
-					fd*|fc*) ;;
-					*) existing="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
-					   ip -6 addr replace "$a6" dev br-lan valid_lft 15 preferred_lft 0 noprefixroute 2>/dev/null || :
-					   [ -n "${existing% *}" ] && ip -6 route del "${existing% *}" dev br-lan 2>/dev/null || : ;;
-				esac
-			done
 			[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 			/etc/init.d/odhcpd restart >/dev/null 2>&1 || :
 			log "IPv6 upstream unreachable after refresh while IPv4 is healthy; deprecated LAN SLAAC IPv6 to prevent dual-stack blackhole"

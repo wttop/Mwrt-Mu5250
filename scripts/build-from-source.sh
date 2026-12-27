@@ -368,7 +368,7 @@ if [ -n "$GO_BIN" ]; then
     popd >/dev/null
     verify_aarch64_elf "$OUT_BIN_DIR/better-speedtest"
 else
-    echo "NOTE: 'go' compiler not found on host; skipping optional better-speedtest backend build."
+    echo "NOTE: Go not found. Packaging the LuCI runner requires an existing ARM64 better-speedtest."
 fi
 
 OPENWRT_DIR="$OPENWRT_DIR" FT_DIR="$FT_DIR" bash "$REPO_ROOT/native-screen/build.sh" \

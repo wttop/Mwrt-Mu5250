@@ -6350,7 +6350,19 @@
  
  	db2dbm = test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
  			  ar->ab->wmi_ab.svc_map);
-@@ -13833,12 +14385,20 @@
+@@ -13816,6 +14368,11 @@
+ 		ath12k_fw_stats_reset(ar);
+ 	}
+ 
++	/* VDEV summaries are global, but request chain RSSI for the
++	 * selected station link, which may not be vdev 0 in AP+STA mode.
++	 */
++	if (arsta->arvif)
++		params.vdev_id = arsta->arvif->vdev_id;
+ 	params.stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
+ 	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL)) &&
+ 	    ahsta->ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
+@@ -13833,12 +14390,20 @@
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
  	}
  
@@ -6377,7 +6389,7 @@
  
  	spin_lock_bh(&dp->dp_lock);
  	peer = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
-@@ -13915,12 +14475,24 @@
+@@ -13915,12 +14480,24 @@
  		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
  	}
  
@@ -6407,7 +6419,7 @@
  
  	link_sinfo->tx_retries = peer->tx_retry_count;
  	link_sinfo->tx_failed = peer->tx_retry_failed;
-@@ -14633,7 +15205,7 @@
+@@ -14633,7 +15210,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -6416,7 +6428,7 @@
  		}
  
  		goto out;
-@@ -14924,7 +15496,9 @@
+@@ -14924,7 +15501,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -7354,6 +7366,45 @@
  	    (rx_ev.status & (WMI_RX_STATUS_ERR_DECRYPT |
  			     WMI_RX_STATUS_ERR_KEY_CACHE_MISS |
  			     WMI_RX_STATUS_ERR_CRC))) {
+@@ -8447,8 +8456,11 @@
+ 			goto exit;
+ 		}
+ 
++		/* The AP's own BSSID is not a station peer. Keep the VDEV
++		 * record for accounting, but only update a STA's beacon RSSI.
++		 */
+ 		arvif = ath12k_mac_get_arvif(ar, le32_to_cpu(src->vdev_id));
+-		if (arvif) {
++		if (arvif && arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
+ 			spin_lock_bh(&ab->base_lock);
+ 			arsta = ath12k_link_sta_find_by_addr(ab, arvif->bssid);
+ 			if (arsta) {
+@@ -8563,6 +8575,12 @@
+ 		return -EPROTO;
+ 	}
+ 
++	/* A mixed event may include the local AP before the requested STA.
++	 * Skip that entry without aborting iteration over later chain TLVs.
++	 */
++	if (arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA)
++		return 0;
++
+ 	ath12k_dbg(ab, ATH12K_DBG_WMI,
+ 		   "stats bssid %pM vif %p\n",
+ 		   arvif->bssid, arvif->ahvif->vif);
+@@ -8661,9 +8679,9 @@
+ 		}
+ 		rcu_read_unlock();
+ 
+-		if (total_vdevs_started)
+-			is_end = ((++ar->fw_stats.num_vdev_recvd) ==
+-				  total_vdevs_started);
++		/* One event can carry several VDEV records. */
++		ar->fw_stats.num_vdev_recvd += list_count_nodes(&stats->vdevs);
++		is_end = ar->fw_stats.num_vdev_recvd >= total_vdevs_started;
+ 
+ 		list_splice_tail_init(&stats->vdevs,
+ 				      &ar->fw_stats.vdevs);
 --- a/drivers/pci/controller/dwc/pcie-designware-host.c
 +++ b/drivers/pci/controller/dwc/pcie-designware-host.c
 @@ -367,6 +367,11 @@
