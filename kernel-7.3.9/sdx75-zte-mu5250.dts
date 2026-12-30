@@ -46,13 +46,17 @@
 		};
 
 		/*
-		 * Persistent 1 MiB no-map DRAM flight-recorder at 0x9d200000 (bottom of HLOS
-		 * main RAM right above mpssadsp@8e000000..9d0fffff and well below ABL kernel
-		 * load 0xa8000000 and Stock 5.15's 2 MiB pmsg region 0xffe00000..0xffffffff).
+		 * Persistent 1 MiB unbuffered no-map DRAM flight-recorder at 0x9d200000
+		 * (Device-nGnRnE non-cached writes survive Gunyah WDT & warm resets without panic()).
 		 */
-		u60_ramoops_mem: ramoops-mem@9d200000 {
+		u60_ramoops_mem: ramoops@9d200000 {
+			compatible = "ramoops";
 			reg = <0x0 0x9d200000 0x0 0x100000>;
 			no-map;
+			unbuffered;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x20000>;
 		};
 
 		/* 4 MiB + 2x4 KiB guard pages EFS shared memory for rmtfs (client-id 1) */

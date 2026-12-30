@@ -3,6 +3,7 @@
  * Two local UDP sockets only. No daemon startup, HAL or QMI client. */
 #undef NDEBUG
 #include <assert.h>
+#define VOICE_STATE_PATH "test-voice-state.json"
 #define main u60_voiced_main
 #include "../src/u60-voiced.c"
 #undef main
@@ -183,7 +184,36 @@ static void incoming(void) {
     CHECK("repeated 486 gets the same ACK", read_phone(reply, 500) && !strcmp(first, reply));
 }
 
+static bool published_online(void) {
+    char state[3072] = {0};
+    FILE *fp = fopen(VOICE_STATE_PATH, "r");
+    assert(fp && fgets(state, sizeof(state), fp));
+    fclose(fp);
+    return strstr(state, "\"sip_registered\":true") != NULL;
+}
+
+static void registration_expiry(void) {
+    /* No wall-clock sleeps or real phone. Only the idle timer runs here. */
+    time_t deadline = time(NULL) + 120;
+    g_sip_reg_exp = deadline;
+    strcpy(g_sip_reg_peer, "test-peer");
+    publish_state_locked(false);
+    CHECK("registration published", published_online());
+    g_sip_reg_exp = deadline + 90;
+    sip_expire_registration_locked(deadline);
+    CHECK("refresh before deadline survives", published_online() && g_sip_reg_alen);
+    g_sip_reg_exp = time(NULL);
+    sip_expire_registration_locked(g_sip_reg_exp);
+    CHECK("idle expiry published", !published_online() && !g_sip_reg_alen &&
+          !g_sip_reg_peer[0] && !g_sip_reg_exp);
+    assert(unlink(VOICE_STATE_PATH) == 0);
+    sip_expire_registration_locked(deadline + 91);
+    CHECK("expired registration is not republished", access(VOICE_STATE_PATH, F_OK) != 0);
+}
+
 int main(void) {
+    char tmp[] = "/tmp/u60-sip-XXXXXX";
+    assert(mkdtemp(tmp) && chdir(tmp) == 0);
     phone = socket(AF_INET, SOCK_DGRAM, 0);
     g_sip_fd = socket(AF_INET, SOCK_DGRAM, 0);
     assert(phone >= 0 && g_sip_fd >= 0 && !g_qcci.voice_clnt);
@@ -204,7 +234,9 @@ int main(void) {
     outgoing();
     ringing_cancel();
     incoming();
+    registration_expiry();
     close(phone);
     close(g_sip_fd);
+    assert(chdir("/") == 0 && rmdir(tmp) == 0);
     return failures != 0;
 }

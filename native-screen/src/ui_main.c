@@ -100,6 +100,7 @@ enum {
     ACT_WIFI_TAB_NEXT,
     ACT_WIFI_MASTER,
     ACT_WIFI_BAND,
+    ACT_WIFI_MLO_TOGGLE,
     ACT_NFC_TOGGLE,
     ACT_WIFI_TXP,
     ACT_WIFI_CC,
@@ -3153,12 +3154,18 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
 {
     char buf[96], qr_str[160];
     int any_on = (s->wf_en[0] || s->wf_en[1] || s->wf_en[2]);
-    int wf_any_busy = ms_before(now_ms, s->wf_pend_until[0]) ||
+    int mlo_mode = (s->mlo_supported && s->mlo_enabled && !s->rep_enabled);
+    int mlo_busy = ms_before(now_ms, s->mlo_pend_until);
+    int wf_any_busy = mlo_busy ||
+                      ms_before(now_ms, s->wf_pend_until[0]) ||
                       ms_before(now_ms, s->wf_pend_until[1]) ||
                       ms_before(now_ms, s->wf_pend_until[2]);
     int btab = nv->wifi_band_tab;
     int en_bands[3];
     int en_cnt = get_enabled_wifi_bands(s, en_bands, &btab);
+    if (mlo_mode) {
+        btab = s->wf_en[1] ? 1 : (s->wf_en[2] ? 2 : 0);
+    }
 
     /* Header: Wi-Fi + Clean Non-Interactive Status Pill */
     gfx_text_vcenter(g, FONT_UI, 20, 14, 47, "Wi-Fi", th->txt_main, 255, ALIGN_LEFT);
@@ -3172,13 +3179,21 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
         hdr_dot = th->warn;
     } else if (any_on) {
         if (s->rep_enabled) hdr_st = "无线中继 + 热点";
+        else if (mlo_mode) {
+            if (s->wf_en[0] && s->wf_en[2])
+                hdr_st = s->mlo_active ? "MLO 2.4G+6G · 运行中" : "MLO 双频 · 启动中";
+            else if (s->wf_en[1] && s->wf_en[2])
+                hdr_st = s->mlo_active ? "MLO 5G+6G · 运行中" : "MLO 双频 · 启动中";
+            else
+                hdr_st = s->mlo_active ? "MLO 双频 · 运行中" : "MLO 双频 · 启动中";
+        }
         else if (s->wf_en[0] && s->wf_en[1]) hdr_st = "2.4G + 5G · 运行中";
         else if (s->wf_en[0] && s->wf_en[2]) hdr_st = "2.4G + 6G · 运行中";
         else if (s->wf_en[1] && s->wf_en[2]) hdr_st = "5G + 6G · 运行中";
         else if (s->wf_en[1]) hdr_st = "5G · 运行中";
         else if (s->wf_en[0]) hdr_st = "2.4G · 运行中";
         else hdr_st = "6G · 运行中";
-        hdr_dot = th->ok;
+        hdr_dot = (mlo_mode && !s->mlo_active) ? RGB(96, 165, 250) : th->ok;
     } else {
         hdr_st = "已关闭";
         hdr_dot = th->txt_muted;
@@ -3193,33 +3208,49 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     gfx_glass_card(g, 10, 66, 300, 148, 16, 0);
 
     static const char *const bnames[3] = { "2.4G", "5G", "6G" };
-    gfx_round_rect(g, 22, 76, 44, 20, 10, RGB(59, 130, 246), 58, RGB(96, 165, 250), 90);
-    gfx_text_vcenter(g, FONT_UI, 11, 44, 86, bnames[btab], RGB(118, 182, 255), 255, ALIGN_CENTER);
-    gfx_text_vcenter(g, FONT_UI, 12, 74, 86, "扫码连接", th->txt_muted, 240, ALIGN_LEFT);
+    if (mlo_mode) {
+        int hi_b = s->wf_en[2] ? 2 : 1;
+        int lo_b = s->wf_en[0] ? 0 : 1;
+        if (hi_b == lo_b) { lo_b = 0; hi_b = 1; }
+        char pair_tag[24];
+        snprintf(pair_tag, sizeof(pair_tag), "%s + %s", bnames[lo_b], bnames[hi_b]);
 
-    /* Band Carousel ('<' + Dots + '>') ONLY shown when multiple Wi-Fi signals are enabled */
-    if (en_cnt > 1) {
-        gfx_round_rect(g, 212, 76, 22, 20, 10, RGB(255, 255, 255), 20, RGB(255, 255, 255), 34);
-        gfx_line_aa(g, 225.0f, 82.0f, 220.5f, 86.0f, 1.5f, th->txt_sub, 245);
-        gfx_line_aa(g, 220.5f, 86.0f, 225.0f, 90.0f, 1.5f, th->txt_sub, 245);
-        gfx_hit_add(g, 198, 68, 42, 32, ACT_WIFI_TAB_PREV, 0);
+        gfx_round_rect(g, 22, 76, 46, 20, 10, RGB(79, 70, 229), 72, RGB(129, 140, 248), 105);
+        gfx_text_vcenter(g, FONT_UI, 11, 45, 86, "MLO", RGB(165, 180, 252), 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 12, 75, 86, "双频聚合扫码", th->txt_muted, 240, ALIGN_LEFT);
 
-        int dots_w = 12 + (en_cnt - 1) * (4 + 5);
-        int dx = 257 - dots_w / 2;
-        for (int i = 0; i < en_cnt; i++) {
-            int sel = (en_bands[i] == btab);
-            int dw = sel ? 12 : 4;
-            gfx_round_rect(g, dx, 84, dw, 4, 2,
-                           sel ? RGB(96, 165, 250) : th->txt_muted,
-                           sel ? 245 : 90, 0, 0);
-            dx += dw + 5;
+        int ptw = gfx_text_width(FONT_UI, 11, pair_tag) + 18;
+        gfx_round_rect(g, 300 - ptw, 76, ptw, 20, 10, RGB(16, 185, 129), 38, RGB(52, 211, 153), 75);
+        gfx_text_vcenter(g, FONT_UI, 11, 300 - ptw / 2, 86, pair_tag, th->ok, 245, ALIGN_CENTER);
+    } else {
+        gfx_round_rect(g, 22, 76, 44, 20, 10, RGB(59, 130, 246), 58, RGB(96, 165, 250), 90);
+        gfx_text_vcenter(g, FONT_UI, 11, 44, 86, bnames[btab], RGB(118, 182, 255), 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 12, 74, 86, "扫码连接", th->txt_muted, 240, ALIGN_LEFT);
+
+        /* Band Carousel ('<' + Dots + '>') ONLY shown in independent multi-band mode */
+        if (en_cnt > 1) {
+            gfx_round_rect(g, 212, 76, 22, 20, 10, RGB(255, 255, 255), 20, RGB(255, 255, 255), 34);
+            gfx_line_aa(g, 225.0f, 82.0f, 220.5f, 86.0f, 1.5f, th->txt_sub, 245);
+            gfx_line_aa(g, 220.5f, 86.0f, 225.0f, 90.0f, 1.5f, th->txt_sub, 245);
+            gfx_hit_add(g, 198, 68, 42, 32, ACT_WIFI_TAB_PREV, 0);
+
+            int dots_w = 12 + (en_cnt - 1) * (4 + 5);
+            int dx = 257 - dots_w / 2;
+            for (int i = 0; i < en_cnt; i++) {
+                int sel = (en_bands[i] == btab);
+                int dw = sel ? 12 : 4;
+                gfx_round_rect(g, dx, 84, dw, 4, 2,
+                               sel ? RGB(96, 165, 250) : th->txt_muted,
+                               sel ? 245 : 90, 0, 0);
+                dx += dw + 5;
+            }
+            gfx_hit_add(g, 240, 68, 36, 32, ACT_WIFI_TAB_NEXT, 0);
+
+            gfx_round_rect(g, 280, 76, 22, 20, 10, RGB(255, 255, 255), 20, RGB(255, 255, 255), 34);
+            gfx_line_aa(g, 289.0f, 82.0f, 293.5f, 86.0f, 1.5f, th->txt_sub, 245);
+            gfx_line_aa(g, 293.5f, 86.0f, 289.0f, 90.0f, 1.5f, th->txt_sub, 245);
+            gfx_hit_add(g, 276, 68, 34, 32, ACT_WIFI_TAB_NEXT, 0);
         }
-        gfx_hit_add(g, 240, 68, 36, 32, ACT_WIFI_TAB_NEXT, 0);
-
-        gfx_round_rect(g, 280, 76, 22, 20, 10, RGB(255, 255, 255), 20, RGB(255, 255, 255), 34);
-        gfx_line_aa(g, 289.0f, 82.0f, 293.5f, 86.0f, 1.5f, th->txt_sub, 245);
-        gfx_line_aa(g, 293.5f, 86.0f, 289.0f, 90.0f, 1.5f, th->txt_sub, 245);
-        gfx_hit_add(g, 276, 68, 34, 32, ACT_WIFI_TAB_NEXT, 0);
     }
 
     state_wifi_band_qr(s, btab, qr_str, sizeof(qr_str));
@@ -3242,55 +3273,106 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     }
     gfx_hit_add(g, 132, 130, 168, 28, ACT_REVEAL_KEY, 0);
 
-    int band_cli = 0;
-    for (int i = 0; i < s->client_n; i++) {
-        if (!s->clients[i].wired &&
-            ((btab == 0 && strstr(s->clients[i].band, "2.4")) ||
-             (btab == 1 && strstr(s->clients[i].band, "5G")) ||
-             (btab == 2 && strstr(s->clients[i].band, "6G")))) band_cli++;
-    }
-    snprintf(buf, sizeof(buf), "信道 %d", s->wf_ch[btab]);
-    gfx_text_vcenter(g, FONT_UI, 12, 136, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
-    snprintf(buf, sizeof(buf), "频宽 %d MHz", s->wf_bw[btab]);
-    gfx_text_vcenter(g, FONT_UI, 12, 220, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
-
     const char *enc_s = strstr(s->wf_enc[btab], "sae-mixed") ? "WPA2/3" :
                         (strstr(s->wf_enc[btab], "sae") ? "WPA3" :
                         (!strcmp(s->wf_enc[btab], "none") ? "无加密" : "WPA2"));
-    snprintf(buf, sizeof(buf), "加密 %s", enc_s);
-    gfx_text_vcenter(g, FONT_UI, 12, 136, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
-    snprintf(buf, sizeof(buf), "终端 %d 台", band_cli);
-    gfx_text_vcenter(g, FONT_UI, 12, 220, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
+    if (mlo_mode) {
+        int hi_b = s->wf_en[2] ? 2 : 1;
+        int lo_b = s->wf_en[0] ? 0 : 1;
+        if (hi_b == lo_b) { lo_b = 0; hi_b = 1; }
+        int w_cli = 0;
+        for (int i = 0; i < s->client_n; i++) {
+            if (!s->clients[i].wired) w_cli++;
+        }
+        snprintf(buf, sizeof(buf), "%s CH%d · %dM", bnames[hi_b], s->wf_ch[hi_b], s->wf_bw[hi_b]);
+        gfx_text_vcenter(g, FONT_UI, 12, 136, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "%s CH%d", bnames[lo_b], s->wf_ch[lo_b]);
+        gfx_text_vcenter(g, FONT_UI, 12, 234, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
 
-    /* Row 2: 2.4G | 5G | NFC Toggle Cards (y=222, h=48) */
-    for (int b = 0; b < 3; b++) {
-        int cx = 10 + b * 102 + (b == 2 ? 1 : 0);
-        int cw = (b == 1) ? 96 : 95;
-        if (b < 2) {
-            int on = s->wf_en[b];
-            int busy = ms_before(now_ms, s->wf_pend_until[b]);
-            char bsub[20];
-            if (busy) snprintf(bsub, sizeof(bsub), "配置中");
-            else if (!on) snprintf(bsub, sizeof(bsub), "已关闭");
-            else if (b == 1 && s->wf_bw[1] > 0) snprintf(bsub, sizeof(bsub), "%dM", s->wf_bw[1]);
-            else snprintf(bsub, sizeof(bsub), "已启用");
+        snprintf(buf, sizeof(buf), "加密 %s", enc_s);
+        gfx_text_vcenter(g, FONT_UI, 12, 136, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "终端 %d 台", w_cli);
+        gfx_text_vcenter(g, FONT_UI, 12, 220, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
+    } else {
+        int band_cli = 0;
+        for (int i = 0; i < s->client_n; i++) {
+            if (!s->clients[i].wired &&
+                ((btab == 0 && strstr(s->clients[i].band, "2.4")) ||
+                 (btab == 1 && strstr(s->clients[i].band, "5G")) ||
+                 (btab == 2 && strstr(s->clients[i].band, "6G")))) band_cli++;
+        }
+        snprintf(buf, sizeof(buf), "信道 %d", s->wf_ch[btab]);
+        gfx_text_vcenter(g, FONT_UI, 12, 136, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "频宽 %d MHz", s->wf_bw[btab]);
+        gfx_text_vcenter(g, FONT_UI, 12, 220, 174, buf, th->txt_muted, 255, ALIGN_LEFT);
 
-            gfx_glass_card(g, cx, 222, cw, 48, 14, on);
-            gfx_text_vcenter(g, FONT_UI, 14, cx + 10, 236, bnames[b], th->txt_main, 255, ALIGN_LEFT);
-            gfx_text_vcenter(g, FONT_UI, 11, cx + 10, 255, bsub,
-                             busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
-            gfx_ios_switch_busy(g, cx + cw - 44, 235, 36, 20, on, busy, now_ms);
-            gfx_hit_add(g, cx, 222, cw, 48, ACT_WIFI_BAND, b);
-        } else {
-            int on = s->nfc_enabled;
-            int busy = ms_before(now_ms, s->nfc_pend_until);
-            const char *nsub = busy ? "配置中" : (on ? "已启用" : "已关闭");
-            gfx_glass_card(g, cx, 222, cw, 48, 14, on);
-            gfx_text_vcenter(g, FONT_UI, 14, cx + 10, 236, "NFC", th->txt_main, 255, ALIGN_LEFT);
-            gfx_text_vcenter(g, FONT_UI, 11, cx + 10, 255, nsub,
-                             busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
-            gfx_ios_switch_busy(g, cx + cw - 44, 235, 36, 20, on, busy, now_ms);
-            gfx_hit_add(g, cx, 222, cw, 48, ACT_NFC_TOGGLE, 0);
+        snprintf(buf, sizeof(buf), "加密 %s", enc_s);
+        gfx_text_vcenter(g, FONT_UI, 12, 136, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "终端 %d 台", band_cli);
+        gfx_text_vcenter(g, FONT_UI, 12, 220, 194, buf, th->txt_muted, 255, ALIGN_LEFT);
+    }
+
+    /* Row 2: Unified MLO + NFC (when MLO ON) OR 2.4G | 5G | NFC (when MLO OFF) (y=222, h=48) */
+    if (mlo_mode) {
+        int hi_b = s->wf_en[2] ? 2 : 1;
+        int lo_b = s->wf_en[0] ? 0 : 1;
+        if (hi_b == lo_b) { lo_b = 0; hi_b = 1; }
+        char msub[36];
+        if (wf_any_busy)
+            snprintf(msub, sizeof(msub), "正在同步双频射频...");
+        else if (!any_on)
+            snprintf(msub, sizeof(msub), "已关闭");
+        else if (s->wf_bw[hi_b] > 0)
+            snprintf(msub, sizeof(msub), "%s+%s · %dM 联动", bnames[lo_b], bnames[hi_b], s->wf_bw[hi_b]);
+        else
+            snprintf(msub, sizeof(msub), "%s+%s 双频联动常开", bnames[lo_b], bnames[hi_b]);
+
+        gfx_glass_card(g, 10, 222, 198, 48, 14, any_on);
+        gfx_text_vcenter(g, FONT_UI, 14, 22, 236, "Wi-Fi 7 MLO", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, 255, msub,
+                         wf_any_busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
+        gfx_ios_switch_busy(g, 162, 235, 36, 20, 1, wf_any_busy, now_ms);
+        gfx_hit_add(g, 10, 222, 198, 48, ACT_WIFI_MLO_TOGGLE, 0);
+
+        int nfc_on = s->nfc_enabled;
+        int nfc_busy = ms_before(now_ms, s->nfc_pend_until);
+        const char *nsub = nfc_busy ? "配置中" : (nfc_on ? "已启用" : "已关闭");
+        gfx_glass_card(g, 215, 222, 95, 48, 14, nfc_on);
+        gfx_text_vcenter(g, FONT_UI, 14, 225, 236, "NFC", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 225, 255, nsub,
+                         nfc_busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
+        gfx_ios_switch_busy(g, 266, 235, 36, 20, nfc_on, nfc_busy, now_ms);
+        gfx_hit_add(g, 215, 222, 95, 48, ACT_NFC_TOGGLE, 0);
+    } else {
+        for (int b = 0; b < 3; b++) {
+            int cx = 10 + b * 102 + (b == 2 ? 1 : 0);
+            int cw = (b == 1) ? 96 : 95;
+            if (b < 2) {
+                int on = s->wf_en[b];
+                int busy = ms_before(now_ms, s->wf_pend_until[b]);
+                char bsub[20];
+                if (busy) snprintf(bsub, sizeof(bsub), "配置中");
+                else if (!on) snprintf(bsub, sizeof(bsub), "已关闭");
+                else if (b == 1 && s->wf_bw[1] > 0) snprintf(bsub, sizeof(bsub), "%dM", s->wf_bw[1]);
+                else snprintf(bsub, sizeof(bsub), "已启用");
+
+                gfx_glass_card(g, cx, 222, cw, 48, 14, on);
+                gfx_text_vcenter(g, FONT_UI, 14, cx + 10, 236, bnames[b], th->txt_main, 255, ALIGN_LEFT);
+                gfx_text_vcenter(g, FONT_UI, 11, cx + 10, 255, bsub,
+                                 busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
+                gfx_ios_switch_busy(g, cx + cw - 44, 235, 36, 20, on, busy, now_ms);
+                gfx_hit_add(g, cx, 222, cw, 48, ACT_WIFI_BAND, b);
+            } else {
+                int on = s->nfc_enabled;
+                int busy = ms_before(now_ms, s->nfc_pend_until);
+                const char *nsub = busy ? "配置中" : (on ? "已启用" : "已关闭");
+                gfx_glass_card(g, cx, 222, cw, 48, 14, on);
+                gfx_text_vcenter(g, FONT_UI, 14, cx + 10, 236, "NFC", th->txt_main, 255, ALIGN_LEFT);
+                gfx_text_vcenter(g, FONT_UI, 11, cx + 10, 255, nsub,
+                                 busy ? RGB(118, 182, 255) : th->txt_muted, 255, ALIGN_LEFT);
+                gfx_ios_switch_busy(g, cx + cw - 44, 235, 36, 20, on, busy, now_ms);
+                gfx_hit_add(g, cx, 222, cw, 48, ACT_NFC_TOGGLE, 0);
+            }
         }
     }
 
@@ -4697,16 +4779,35 @@ static int draw_sub_wifi_cfg(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
 {
     char cur_s[48];
     int y = 72;
+    int mlo_mode = (s->mlo_supported && s->mlo_enabled && !s->rep_enabled);
+    int mlo_busy = ms_before(now_ms, s->mlo_pend_until);
     int txp = s->wf_txp[1] > 0 ? s->wf_txp[1] : (s->wf_txp[0] > 0 ? s->wf_txp[0] : 30);
     int cfg_busy = ms_before(now_ms, s->wf_cfg_pend_until);
     gfx_col_t idle_bg  = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
     int       idle_fa  = th->is_light ? 16 : 22;
     int       idle_ba  = th->is_light ? 26 : 32;
 
+    /* Card 0: Wi-Fi 7 MLO Dual-Band Aggregation */
+    if (s->mlo_supported) {
+        const char *mlo_sub = s->rep_enabled ? "中继运行中（仅单频热点，需先关闭中继）"
+                            : (mlo_busy ? "正在同步双频聚合射频..."
+                            : (mlo_mode ? "统一名称密码与功率 · 2.4G/5G 联动常开"
+                                        : "独立双频模式 · 开启后合并公共无线参数"));
+        gfx_glass_card(g, 10, y, 300, 64, 16, mlo_mode || mlo_busy);
+        gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "Wi-Fi 7 MLO 双频聚合", th->txt_main, 255, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 43, mlo_sub,
+                         mlo_busy ? RGB(118, 182, 255) : th->txt_muted, 240, ALIGN_LEFT);
+        gfx_ios_switch_busy(g, 258, y + 21, 38, 21, mlo_mode, mlo_busy, now_ms);
+        gfx_hit_add(g, 10, y, 300, 64, ACT_WIFI_MLO_TOGGLE, 0);
+        y += 74;
+    }
+
     /* Card 1: TX Power */
     int txp_busy = cfg_busy && (s->wf_pend_txp > 0);
     gfx_glass_card(g, 10, y, 300, 122, 16, txp_busy);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 22, "无线发射功率", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 22,
+                     mlo_mode ? "MLO 统一发射功率" : "无线发射功率",
+                     th->txt_main, 255, ALIGN_LEFT);
     if (txp_busy) {
         gfx_spinner(g, 290.0f, (float)(y + 22), 5.2f, 1.6f, now_ms, RGB(96, 165, 250));
         gfx_text_vcenter(g, FONT_UI, 11, 278, y + 22, "配置中", RGB(118, 182, 255), 245, ALIGN_RIGHT);
@@ -4762,6 +4863,9 @@ static int draw_sub_wifi_cfg(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     if (b2_busy) {
         gfx_spinner(g, 290.0f, (float)(y + 21), 5.2f, 1.6f, now_ms, RGB(96, 165, 250));
         gfx_text_vcenter(g, FONT_UI, 11, 278, y + 21, "配置中", RGB(118, 182, 255), 245, ALIGN_RIGHT);
+    } else if (mlo_mode && s->wf_en[0]) {
+        snprintf(cur_s, sizeof(cur_s), "MLO 辅链 · CH%d · %dM", ch2, bw2);
+        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, cur_s, th->ok, 240, ALIGN_RIGHT);
     } else {
         snprintf(cur_s, sizeof(cur_s), "%sCH %d · %d MHz", s->wf_en[0] ? "" : "预设 ", ch2, bw2);
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, cur_s, th->txt_muted, 240, ALIGN_RIGHT);
@@ -4821,6 +4925,9 @@ static int draw_sub_wifi_cfg(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     if (b5_busy) {
         gfx_spinner(g, 290.0f, (float)(y + 21), 5.2f, 1.6f, now_ms, RGB(96, 165, 250));
         gfx_text_vcenter(g, FONT_UI, 11, 278, y + 21, "配置中", RGB(118, 182, 255), 245, ALIGN_RIGHT);
+    } else if (mlo_mode && s->wf_en[1]) {
+        snprintf(cur_s, sizeof(cur_s), "MLO 主链 · CH%d · %dM", ch5, bw5);
+        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, cur_s, th->ok, 240, ALIGN_RIGHT);
     } else {
         snprintf(cur_s, sizeof(cur_s), "%sCH %d · %d MHz", s->wf_en[1] ? "" : "预设 ", ch5, bw5);
         gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, cur_s, th->txt_muted, 240, ALIGN_RIGHT);
@@ -6966,9 +7073,13 @@ static void draw_lock_screen(gfx_ctx_t *g, const ui_nav_t *nv, const gfx_theme_t
 static void draw_qr_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)
 {
     char qr_str[160];
+    int mlo_mode = (s->mlo_supported && s->mlo_enabled && !s->rep_enabled);
     int btab = nv->wifi_band_tab;
     int eb[3];
     get_enabled_wifi_bands(s, eb, &btab);
+    if (mlo_mode) {
+        btab = s->wf_en[1] ? 1 : (s->wf_en[2] ? 2 : 0);
+    }
     state_wifi_band_qr(s, btab, qr_str, sizeof(qr_str));
 
     gfx_set_offset(g, 0, 0);
@@ -6978,7 +7089,9 @@ static void draw_qr_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     const char *ssid = s->wf_ssid[btab][0] ? s->wf_ssid[btab] : s->primary_ssid;
     gfx_text_vcenter(g, FONT_UI, 17, 160, 100, ssid, th->txt_main, 255, ALIGN_CENTER);
     gfx_qr(g, 52, 124, 216, qr_str);
-    gfx_text_vcenter(g, FONT_UI, 12, 160, 368, "使用相机扫码连接 · 点击空白处关闭", th->txt_sub, 240, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 12, 160, 368,
+                     mlo_mode ? "Wi-Fi 7 MLO 双频聚合 · 相机扫码接入" : "使用相机扫码连接 · 点击空白处关闭",
+                     th->txt_sub, 240, ALIGN_CENTER);
     gfx_hit_clear(g);
     gfx_hit_add(g, 0, 0, GFX_W, GFX_H, ACT_CLOSE_MODAL, 0);
 }
@@ -7853,8 +7966,12 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     case ACT_WIFI_BAND:
         if (param >= 0 && param < 3) {
             int next = !s->wf_en[param];
-            nv->wifi_band_tab = param;
             int cf = state_act_wifi_toggle(s, param, next, now_ms);
+            if (cf == -1) {
+                show_toast(nv, "MLO 聚合开启期间不可单独关闭，请先关闭 MLO", now_ms);
+                break;
+            }
+            nv->wifi_band_tab = param;
             if (cf == 1) {
                 show_toast(nv, "无线中继运行中，已切换为单频热点", now_ms);
             } else if (cf == 2) {
@@ -7866,6 +7983,19 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             }
         }
         break;
+    case ACT_WIFI_MLO_TOGGLE: {
+        if (!s->mlo_supported) break;
+        int cur = (s->mlo_enabled && !s->rep_enabled) ? 1 : 0;
+        int next = !cur;
+        int rc = state_act_wifi_mlo_toggle(s, next, now_ms);
+        if (rc == -1) {
+            show_toast(nv, "无线中继开启期间仅支持单频热点，请先关闭中继", now_ms);
+        } else if (rc == 0) {
+            show_toast(nv, next ? "正在开启 MLO 双频聚合（2.4G/5G 联动常开）..."
+                                : "已关闭 MLO，恢复独立双频开关...", now_ms);
+        }
+        break;
+    }
     case ACT_NFC_TOGGLE: {
         int next = !s->nfc_enabled;
         state_act_nfc_toggle(s, next, now_ms);

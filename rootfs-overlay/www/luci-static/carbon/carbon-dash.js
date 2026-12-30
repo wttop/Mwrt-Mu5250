@@ -1704,7 +1704,7 @@
 
 			function buildHero() {
 				const hostEl = h('h2', { class: 'cb-hero-title', text: 'mwrt' });
-				const subEl = h('p', { class: 'cb-hero-sub', text: 'U60 Pro (MU5250) · 25.12.7' });
+				const subEl = h('p', { class: 'cb-hero-sub', text: 'U60 Pro (MU5250) · 25.12.6' });
 				const netEl = h('span', { class: 'cb-pill off', text: '…' });
 				const pwrEl = h('a', {
 					class: 'cb-power-link hidden',
@@ -1961,7 +1961,7 @@
 				if (!view.hero) return;
 				const ex = st.u60Extra;
 				const ver = (st.board && st.board.release && st.board.release.version) ||
-					(document.body && document.body.dataset.mwrtVersion) || '25.12.7';
+					(document.body && document.body.dataset.mwrtVersion) || '25.12.6';
 				view.hero.host.textContent = (ex && ex.brand) || 'mwrt';
 				view.hero.sub.textContent = 'U60 Pro (MU5250) · ' + ver;
 				if (ex) {
@@ -2793,10 +2793,16 @@
 						st.devTrack.set(d.dev, tr);
 					}
 					let pushed = false;
-					const dtMs = tr.prevNet ? (now - tr.prevNet.t) : 0;
-					if (tr.prevNet && dtMs > 0 && dtMs <= 15000 && s.rx_bytes >= tr.prevNet.rx && s.tx_bytes >= tr.prevNet.tx) {
+					const hasSampleClock = typeof s.sample_ms === 'number' && s.sample_ms > 0;
+					const sampleNow = hasSampleClock ? s.sample_ms : now;
+					const prevSampleT = tr.prevNet
+						? (hasSampleClock && typeof tr.prevNet.sampleT === 'number' ? tr.prevNet.sampleT : tr.prevNet.t)
+						: 0;
+					const dtMs = tr.prevNet ? (sampleNow - prevSampleT) : 0;
+					if (tr.prevNet && dtMs >= 50 && dtMs <= 15000 && (s.rx_bytes >= tr.prevNet.rx || s.tx_bytes >= tr.prevNet.tx)) {
 						const dt = dtMs / 1000;
-						const rx = (s.rx_bytes - tr.prevNet.rx) / dt, tx = (s.tx_bytes - tr.prevNet.tx) / dt;
+						const rx = s.rx_bytes >= tr.prevNet.rx ? ((s.rx_bytes - tr.prevNet.rx) / dt) : 0;
+						const tx = s.tx_bytes >= tr.prevNet.tx ? ((s.tx_bytes - tr.prevNet.tx) / dt) : 0;
 						tr.lastRates = [rx, tx];
 						pushTrackSample(tr, rx, tx, now);
 						pushed = true;
@@ -2811,7 +2817,7 @@
 						if (n) tr.lastRates = [rxArr[n - 1] || 0, txArr[n - 1] || 0];
 						pushed = true;
 					}
-					tr.prevNet = { rx: s.rx_bytes, tx: s.tx_bytes, t: now };
+					tr.prevNet = { rx: s.rx_bytes, tx: s.tx_bytes, t: now, sampleT: hasSampleClock ? s.sample_ms : undefined };
 					tr.lastTotals = { rx: s.rx_bytes, tx: s.tx_bytes };
 
 					view.traffic.forEach((tc) => {

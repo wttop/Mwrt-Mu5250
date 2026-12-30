@@ -3131,6 +3131,51 @@ static void u60_wdi3_qmi_ul_retry_work_fn(struct work_struct *work)
 	mutex_unlock(&g_wdi3.lock);
 }
 
+/* QMI runs without g_wdi3.lock. An index may still be in the submitted
+ * rule set or have been acquired by a new connection during that window.
+ * Only retire disconnected AP destinations after a successful replacement.
+ */
+static void u60_wdi3_retire_dl_slots_locked(struct ipa *ipa, int rc,
+					    const struct ipa_u60_dl_qmi_rule *rules,
+					    u32 n)
+{
+	unsigned long flags;
+	u32 i, j;
+
+	lockdep_assert_held(&g_wdi3.lock);
+	if (rc || ipa != g_wdi3.ipa || g_wdi3.pm_suspending ||
+	    !g_wdi3.pipes_active || !n)
+		return;
+
+	for (i = 0; i < U60_AP_DL_RT_MAX_SLOTS; i++) {
+		struct u60_dl_peer_rt_slot *slot = &g_wdi3.dl_rt_slots[i];
+
+		if (!slot->valid)
+			continue;
+
+		for (j = 0; j < n; j++)
+			if (rules[j].rt_tbl_idx == slot->rt_tbl_idx)
+				break;
+		if (j != n)
+			continue;
+
+		for (j = 0; j < U60_WDI3_MAX_BI_CONNS; j++) {
+			const struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[j];
+
+			if (c->slot_used && c->hw_installed &&
+			    c->ap_rt_idx == slot->rt_tbl_idx)
+				break;
+		}
+		if (j != U60_WDI3_MAX_BI_CONNS)
+			continue;
+
+		spin_lock_irqsave(&g_wdi3.mac_lock, flags);
+		if (!u60_wdi3_has_authorized_peer_mac(slot->sta_mac))
+			slot->valid = false;
+		spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
+	}
+}
+
 static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 {
 	struct ipa_u60_dl_qmi_rule *rules;
@@ -3195,6 +3240,7 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 	rc = ipa_u60_qmi_install_wan_dl_rules(ipa, rules, n);
 
 	mutex_lock(&g_wdi3.lock);
+	u60_wdi3_retire_dl_slots_locked(ipa, rc, rules, n);
 	g_wdi3.qmi_dl_last_cnt = n;
 	g_wdi3.qmi_dl_last_rc = rc;
 	g_wdi3.qmi_dl_syncs++;
@@ -5288,7 +5334,8 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	skb->protocol = eth_type_trans(skb, ndev);
 	skb->ip_summed = CHECKSUM_NONE;
 
-	netif_receive_skb(skb);
+	/* U60_IPA_WDI3_EXC_NAPI_GRO */
+	napi_gro_receive(&endpoint->ipa->gsi.channel[endpoint->channel_id].napi, skb);
 	rcu_read_unlock();
 	return true;
 }
@@ -7744,7 +7791,8 @@ bool ipa_u60_usb_gsi_rx_exception(struct ipa_endpoint *endpoint,
 
 	skb->protocol = eth_type_trans(skb, ndev);
 	skb->ip_summed = CHECKSUM_NONE;
-	netif_receive_skb(skb);
+	/* U60_IPA_USB_GSI_EXC_NAPI_GRO */
+	napi_gro_receive(&endpoint->ipa->gsi.channel[endpoint->channel_id].napi, skb);
 	return true;
 }
 EXPORT_SYMBOL_GPL(ipa_u60_usb_gsi_rx_exception);

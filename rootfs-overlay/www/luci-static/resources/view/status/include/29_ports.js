@@ -251,16 +251,20 @@ function formatPSEPower(pse) {
 	return null;
 }
 
-function appendNetdevStatsItems(items, portdev, pse) {
+function appendNetdevStatsItems(items, portdev, pse, ovr) {
 	const stats = (portdev && portdev._devstate('stats')) || {};
+	const rxB = (ovr && ovr.rx_bytes != null) ? Math.max(Number(stats.rx_bytes || 0), Number(ovr.rx_bytes || 0)) : (stats.rx_bytes || 0);
+	const txB = (ovr && ovr.tx_bytes != null) ? Math.max(Number(stats.tx_bytes || 0), Number(ovr.tx_bytes || 0)) : (stats.tx_bytes || 0);
+	const rxP = Number(stats.rx_packets || 0) + Number((ovr && ovr.hw_rx_pkts) || 0);
+	const txP = Number(stats.tx_packets || 0) + Number((ovr && ovr.hw_tx_pkts) || 0);
 	items.push(
-		_('Received bytes'), '%1024mB'.format(stats.rx_bytes || 0),
-		_('Received packets'), '%1000mPkts.'.format(stats.rx_packets || 0),
+		_('Received bytes'), '%1024mB'.format(rxB),
+		_('Received packets'), '%1000mPkts.'.format(rxP),
 		_('Received multicast'), '%1000mPkts.'.format(stats.multicast || 0),
 		_('Receive errors'), '%1000mPkts.'.format(stats.rx_errors || 0),
 		_('Receive dropped'), '%1000mPkts.'.format(stats.rx_dropped || 0),
-		_('Transmitted bytes'), '%1024mB'.format(stats.tx_bytes || 0),
-		_('Transmitted packets'), '%1000mPkts.'.format(stats.tx_packets || 0),
+		_('Transmitted bytes'), '%1024mB'.format(txB),
+		_('Transmitted packets'), '%1000mPkts.'.format(txP),
 		_('Transmit errors'), '%1000mPkts.'.format(stats.tx_errors || 0),
 		_('Transmit dropped'), '%1000mPkts.'.format(stats.tx_dropped || 0),
 		_('Collisions seen'), stats.collisions || 0
@@ -280,7 +284,7 @@ function appendNetdevStatsItems(items, portdev, pse) {
 function formatPortTooltip(port, pse) {
 	const items = Array.isArray(port.extraTooltipItems) ? port.extraTooltipItems.slice() : [];
 	if (port.netdev && !port.hidePacketStats)
-		appendNetdevStatsItems(items, port.netdev, pse);
+		appendNetdevStatsItems(items, port.netdev, pse, port.overrideStats);
 	return ui.itemlist(E('span'), items);
 }
 
@@ -366,6 +370,8 @@ function buildPortDescriptor(rawPort, u60State) {
 	const power = (u60State && u60State.power) || {};
 
 	if (/^rmnet/.test(dev || '')) {
+		const wanSt = (u60State && u60State.wan) || {};
+		const ipaSt = (u60State && u60State.system && u60State.system.ipa_accel) || {};
 		const op = modem.operator_zh || modem.operator_short || modem.plmn_name || '5G 蜂窝';
 		const rat = modem.rat || '5G';
 		const bandParts = [];
@@ -392,6 +398,12 @@ function buildPortDescriptor(rawPort, u60State) {
 			stateText: carrier ? (op + ' · ' + rat) : _('no link'),
 			subText: carrier ? (bandParts.join(' · ') || '蜂窝数据已连通') : '等待蜂窝拨号',
 			netdev: netdev,
+			overrideStats: (wanSt.rx_bytes != null) ? {
+				rx_bytes: wanSt.rx_bytes,
+				tx_bytes: wanSt.tx_bytes,
+				hw_rx_pkts: ipaSt.hw_rx_pkts || 0,
+				hw_tx_pkts: ipaSt.hw_tx_pkts || 0
+			} : null,
 			extraTooltipItems: extra
 		};
 	}
@@ -701,8 +713,12 @@ return baseclass.extend({
 				: [null];
 			const pse = pseMap[port.device];
 			const psePower = formatPSEPower(pse);
-			const txBytes = (port.netdev && !port.hidePacketStats) ? port.netdev.getTXBytes() : 0;
-			const rxBytes = (port.netdev && !port.hidePacketStats) ? port.netdev.getRXBytes() : 0;
+			const rawTxBytes = (port.netdev && !port.hidePacketStats) ? port.netdev.getTXBytes() : 0;
+			const rawRxBytes = (port.netdev && !port.hidePacketStats) ? port.netdev.getRXBytes() : 0;
+			const txBytes = (port.overrideStats && port.overrideStats.tx_bytes != null)
+				? Math.max(rawTxBytes, Number(port.overrideStats.tx_bytes || 0)) : rawTxBytes;
+			const rxBytes = (port.overrideStats && port.overrideStats.rx_bytes != null)
+				? Math.max(rawRxBytes, Number(port.overrideStats.rx_bytes || 0)) : rawRxBytes;
 
 			const trafficDl = E('dl', { 'class': 'argon-port-traffic' + (carrier ? '' : ' is-muted') }, [
 				E('div', { 'data-direction': 'tx' }, [

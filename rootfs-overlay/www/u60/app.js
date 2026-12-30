@@ -3084,11 +3084,194 @@
   }
 
   // ---------- TAB 3: WI-FI 7 ----------
+  let lastRenderedWifiCfgTs = 0;
+  let lastRenderedWifiMloMode = null;
+  let lastRenderedWifiMloPair = '';
+
+  function isWifiMloMode(wf) {
+    const repOn = !!(wf && wf.repeater && wf.repeater.enabled && wf.repeater.ssid);
+    return !!(wf && wf.mlo_supported && wf.mlo_enabled && !repOn);
+  }
+
+  function resolveWifiMloPair(wf, r2, r5, r6) {
+    const e2 = !!(r2 && r2.enabled);
+    const e5 = !!(r5 && r5.enabled);
+    const e6 = !!(r6 && r6.enabled);
+    const pp = (wf && wf.prefer_pair) || '2g_5g';
+    if ((e5 && e6) || (!e2 && pp === '5g_6g')) return ['5g', '6g'];
+    if ((e2 && e6) || (!e5 && pp === '2g_6g')) return ['2g', '6g'];
+    return ['2g', '5g'];
+  }
+
+  function buildTxPowerOptions(rawTx) {
+    const num = Number(rawTx);
+    const selTx = (Number.isFinite(num) && num >= 8 && num <= 30) ? num : 30;
+    const txList = [
+      [14, '节能 (14 dBm)'],
+      [18, '标准 (18 dBm)'],
+      [21, '均衡 (21 dBm)'],
+      [24, '增强 (24 dBm)'],
+      [27, '强劲 (27 dBm)'],
+      [30, '高功率 (30 dBm)']
+    ];
+    if (!txList.some(([v]) => v === selTx)) {
+      txList.push([selTx, `自定义 (${selTx} dBm)`]);
+      txList.sort((a, b) => a[0] - b[0]);
+    }
+    return { selTx, txList };
+  }
+
+  function fmtWifiMloBadge(wf) {
+    if (wf && wf.mlo_active) return { cls: 'b-green', text: 'MLO 已生效' };
+    if (!wf || !wf.mlo_enabled) return { cls: 'b-gray', text: '独立双频' };
+    const enList = ['2g', '5g', '6g']
+      .map(k => (wf.radios && wf.radios[k]) || {})
+      .filter(r => r.enabled);
+    const sameCreds = enList.length >= 2 && enList.every(r =>
+      String(r.ssid || '') === String(enList[0].ssid || '') &&
+      String(r.key || '') === String(enList[0].key || '')
+    );
+    if (wf.applying || sameCreds) return { cls: 'b-blue', text: '正在启动…' };
+    return { cls: 'b-amber', text: '需双频同名同密' };
+  }
+
+  function fmtWifiBandBadge(k, tag, r, wf) {
+    const applying = !!(wf && wf.applying);
+    const sleeping = !!(wf && wf.idle_sleeping);
+    if (sleeping && r.enabled) return { cls: 'b-amber', text: '省电休眠' };
+    if (applying && r.enabled && !r.active) return { cls: 'b-blue', text: '正在启动…' };
+    if (applying && !r.enabled && r.active) return { cls: 'b-gray', text: '正在关闭…' };
+    if (r.active && r.live && r.live.hapd_state === 'DFS') {
+      const left = r.live.dfs_cac_left_sec != null ? (' ' + r.live.dfs_cac_left_sec + 's') : '';
+      return { cls: 'b-amber', text: 'DFS 检测' + left };
+    }
+    if (r.active) {
+      const lbl = (k === '6g' && r.live && r.live.width_mhz) ? (r.live.width_mhz + ' MHz') : tag;
+      return { cls: 'b-green', text: lbl };
+    }
+    if (r.enabled) return { cls: 'b-blue', text: '启动中…' };
+    return { cls: 'b-gray', text: '已关闭' };
+  }
+
+  function fmtWifiBandSub(r, wf) {
+    const applying = !!(wf && wf.applying);
+    const sleeping = !!(wf && wf.idle_sleeping);
+    if (sleeping && r.enabled) return '空闲自动休眠中（点亮机身小屏即可唤醒）';
+    if (r.active && r.live) {
+      const linkStr = r.live.mlo_link_id != null ? (' (MLO Link ' + r.live.mlo_link_id + ')') : '';
+      const txStr = r.live.txpower_dbm ? (' · ' + r.live.txpower_dbm + 'dBm') : '';
+      const dfsStr = r.live.hapd_state === 'DFS' ? ' · 雷达静默检测中' : '';
+      return `${r.live.iface}${linkStr} · CH${r.live.channel} (${r.live.width_mhz}MHz)${txStr}${dfsStr}`;
+    }
+    if (applying && r.enabled) return '正在后台同步射频并启动热点…';
+    if (applying && !r.enabled && r.active) return '正在后台关闭该频段射频…';
+    if (r.enabled) return '等待射频接口就绪…';
+    return '独立开关控制';
+  }
+
+  function buildWifiClientsInnerHtml(wf) {
+    const list = (wf && wf.clients) || [];
+    return `
+      <div class="row-between" style="margin-bottom:8px;">
+        <b style="font-size:15px;">当前已连接终端 (${list.length} 台)</b>
+        ${wf && wf.usb_protocol ? `<span class="badge b-blue">${esc(wf.usb_protocol)}</span>` : ''}
+      </div>
+      ${list.length === 0
+        ? `<div class="muted">暂无有线或无线终端接入</div>`
+        : list.map(c => {
+            const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || (wf && wf.usb_protocol) || 'USB-CDC-NCM')) : (c.band || 'Wi-Fi');
+            const rLbl = c.wired
+              ? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + (c.rate_mbps || 480) + ' Mbps'))
+              : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (c.tx_mbps || 0) + ' Mbps');
+            return `<div class="row-between" style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.12);">
+              <div>
+                <div style="font-weight:700;font-size:13.5px;">${esc(c.hostname || (c.wired ? (bLbl + ' 终端') : '无线终端'))}</div>
+                <div class="muted" style="font-size:12px;">${esc(c.ip || '--')} · <span style="font-family:monospace;">${esc(c.mac || '--')}</span></div>
+              </div>
+              <div style="text-align:right;">
+                <span class="badge ${c.wired ? 'b-blue' : 'b-green'}">${esc(bLbl)}</span>
+                <div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(rLbl)}</div>
+              </div>
+            </div>`;
+          }).join('')}
+    `;
+  }
+
+  function patchWifiLive(wf) {
+    if (!wf || !wf.radios) return;
+    const ae = document.activeElement;
+    const isEditingWf = !!(ae && ae.id && ae.id.startsWith('wf-'));
+    const mloEl = document.getElementById('wf-mlo');
+    const en2El = document.getElementById('wf-en-2g');
+    const en5El = document.getElementById('wf-en-5g');
+    const en6El = document.getElementById('wf-en-6g');
+    const applyBtn = document.getElementById('wf-apply-btn');
+    const anyBusy = !!((mloEl && mloEl.disabled) || (en2El && en2El.disabled) ||
+      (en5El && en5El.disabled) || (en6El && en6El.disabled) || (applyBtn && applyBtn.disabled));
+    const cfgTs = Number(wf._cfg_ts || 0);
+    const liveMloOn = isWifiMloMode(wf);
+    const livePair = liveMloOn ? resolveWifiMloPair(wf, wf.radios['2g'], wf.radios['5g'], wf.radios['6g']).join('_') : '';
+    if (!isEditingWf && !anyBusy &&
+        ((lastRenderedWifiMloMode !== null && liveMloOn !== lastRenderedWifiMloMode) ||
+         (liveMloOn && lastRenderedWifiMloPair && livePair !== lastRenderedWifiMloPair) ||
+         (cfgTs > 0 && lastRenderedWifiCfgTs > 0 && cfgTs !== lastRenderedWifiCfgTs))) {
+      renderWifi();
+      return;
+    }
+
+    const topMode = document.getElementById('wf-top-mode');
+    if (topMode) {
+      topMode.textContent = wf.mlo_active ? '802.11be MLO 聚合中' : (liveMloOn ? 'MLO 聚合同步中' : '双路 2×2 并发');
+    }
+
+    const mloBadge = document.getElementById('wf-mlo-badge');
+    if (mloBadge) {
+      const mb = fmtWifiMloBadge(wf);
+      mloBadge.className = 'badge ' + mb.cls;
+      mloBadge.textContent = mb.text;
+    }
+    if (mloEl && !anyBusy && !isEditingWf) {
+      mloEl.checked = !!wf.mlo_enabled;
+    }
+
+    const tags = {
+      '2g': '运行中',
+      '5g': '运行中',
+      '6g': (wf.radios['6g'] && wf.radios['6g'].live && wf.radios['6g'].live.width_mhz)
+        ? (wf.radios['6g'].live.width_mhz + ' MHz')
+        : '6 GHz'
+    };
+    const activeSet = liveMloOn ? resolveWifiMloPair(wf, wf.radios['2g'], wf.radios['5g'], wf.radios['6g']) : ['2g', '5g', '6g'];
+    ['2g', '5g', '6g'].forEach(k => {
+      if (liveMloOn && !activeSet.includes(k)) return;
+      const r = wf.radios[k] || {};
+      const bEl = document.getElementById('wf-badge-' + k);
+      if (bEl) {
+        const bi = fmtWifiBandBadge(k, tags[k], r, wf);
+        bEl.className = 'badge ' + bi.cls;
+        bEl.textContent = bi.text;
+      }
+      const sEl = document.getElementById('wf-sub-' + k);
+      if (sEl) sEl.textContent = fmtWifiBandSub(r, wf);
+      const cb = document.getElementById('wf-en-' + k);
+      if (cb && !anyBusy && !isEditingWf) cb.checked = !!r.enabled;
+    });
+
+    const cliCard = document.getElementById('wf-clients-card');
+    if (cliCard) cliCard.innerHTML = buildWifiClientsInnerHtml(wf);
+  }
+
   function renderWifi() {
     const wf = (state && state.wifi) || {};
     const r2 = (wf.radios && wf.radios['2g']) || { enabled: true, ssid: 'Mwrt_U60Pro', key: '', channel: 11, htmode: 'EHT40', txpower: 30 };
     const r5 = (wf.radios && wf.radios['5g']) || { enabled: true, ssid: 'Mwrt_U60Pro', key: '', channel: 36, htmode: 'EHT80', txpower: 30 };
     const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'Mwrt_U60Pro_6G', key: '', channel: 37, htmode: 'EHT320', txpower: 30 };
+    const mloOn = isWifiMloMode(wf);
+    const mloPair = mloOn ? resolveWifiMloPair(wf, r2, r5, r6) : [];
+    lastRenderedWifiCfgTs = Number(wf._cfg_ts || 0);
+    lastRenderedWifiMloMode = mloOn;
+    lastRenderedWifiMloPair = mloPair.join('_');
+
     const cc = wf.country_code || 'US';
     const countryOpts = [
       ['US', 'US · 美国 (6 GHz 320 MHz)'],
@@ -3103,7 +3286,7 @@
       countryOpts.push([cc, cc]);
     }
 
-    const bandBlock = (k, title, tag, r, chs, bws) => {
+    const prepChBw = (k, r, chs, bws) => {
       const defCh = k === '2g' ? 11 : (k === '5g' ? 36 : 37);
       const rawCh = Number(r.channel);
       const selCh = (Number.isFinite(rawCh) && rawCh > 0) ? rawCh : defCh;
@@ -3117,29 +3300,80 @@
       if (selBw && !bwList.some(([v]) => v === selBw)) {
         bwList.push([selBw, selBw]);
       }
-      const rawTx = Number(r.txpower);
-      const selTx = (Number.isFinite(rawTx) && rawTx >= 8 && rawTx <= 30) ? rawTx : 30;
-      const txList = [
-        [14, '节能 (14 dBm)'],
-        [18, '标准 (18 dBm)'],
-        [21, '均衡 (21 dBm)'],
-        [24, '增强 (24 dBm)'],
-        [27, '强劲 (27 dBm)'],
-        [30, '高功率 (30 dBm)']
-      ];
-      if (!txList.some(([v]) => v === selTx)) {
-        txList.push([selTx, `自定义 (${selTx} dBm)`]);
-        txList.sort((a, b) => a[0] - b[0]);
+      return { selCh, chList, selBw, bwList };
+    };
+
+    const origRadios = { '2g': r2, '5g': r5, '6g': r6 };
+    const bandShort = { '2g': '2.4G', '5g': '5G', '6g': '6G' };
+    const primKey = mloPair.includes('5g') ? '5g' : (mloPair.includes('6g') ? '6g' : '2g');
+    const primR = origRadios[primKey] || r5;
+    const pairLabel = mloOn ? mloPair.map(k => bandShort[k]).join(' + ') : '';
+    const mloTxInfo = buildTxPowerOptions(primR.txpower);
+
+    const bandBlock = (k, title, tag, r, chs, bws) => {
+      if (mloOn) {
+        if (!mloPair.includes(k)) {
+          return `
+          <section class="card" style="opacity:0.86;">
+            <div class="row-between">
+              <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <b style="font-size:15px;">${title}</b>
+                  <span id="wf-badge-${k}" class="badge b-gray">未参与聚合</span>
+                </div>
+                <div id="wf-sub-${k}" class="muted" style="margin-top:3px;">双路射频已分配至 ${esc(pairLabel)} MLO 聚合；如需启用 ${esc(bandShort[k])} 请先关闭 MLO</div>
+              </div>
+              <span class="badge b-gray wf-mlo-lock-pill" data-band="${k}" data-inactive="1" style="cursor:pointer;padding:5px 10px;user-select:none;">需先关闭 MLO</span>
+            </div>
+          </section>
+          `;
+        }
+        const { selCh, chList, selBw, bwList } = prepChBw(k, r, chs, bws);
+        const bInfo = fmtWifiBandBadge(k, tag, r, wf);
+        const roleTxt = (k === primKey) ? 'MLO 主链' : 'MLO 辅链';
+        return `
+        <section class="card">
+          <div class="row-between" style="margin-bottom:10px;">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <b style="font-size:15px;">${title}</b>
+                <span class="badge b-blue">${roleTxt}</span>
+                <span id="wf-badge-${k}" class="badge ${bInfo.cls}">${esc(bInfo.text)}</span>
+              </div>
+              <div id="wf-sub-${k}" class="muted">${esc(fmtWifiBandSub(r, wf))}</div>
+            </div>
+            <span class="badge b-green wf-mlo-lock-pill" data-band="${k}" style="cursor:pointer;padding:5px 10px;user-select:none;">聚合锁定</span>
+          </div>
+          <div class="grid-2">
+            <div>
+              <label class="mini-lbl" style="display:block;margin-bottom:5px;">工作信道</label>
+              <select id="wf-ch-${k}" class="ios-select">
+                ${chList.map(c => `<option value="${c}" ${selCh === c ? 'selected' : ''}>CH ${c}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="mini-lbl" style="display:block;margin-bottom:5px;">频宽模式</label>
+              <select id="wf-bw-${k}" class="ios-select">
+                ${bwList.map(([v, l]) => `<option value="${v}" ${selBw === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+        </section>
+        `;
       }
+
+      const { selCh, chList, selBw, bwList } = prepChBw(k, r, chs, bws);
+      const { selTx, txList } = buildTxPowerOptions(r.txpower);
+      const bInfo = fmtWifiBandBadge(k, tag, r, wf);
       return `
       <section class="card">
         <div class="row-between" style="margin-bottom:10px;">
           <div>
             <div style="display:flex;align-items:center;gap:6px;">
               <b style="font-size:15px;">${title}</b>
-              <span class="badge ${r.active ? 'b-green' : 'b-gray'}">${r.active ? tag : '已关闭'}</span>
+              <span id="wf-badge-${k}" class="badge ${bInfo.cls}">${esc(bInfo.text)}</span>
             </div>
-            <div class="muted">${r.active && r.live ? `${r.live.iface}${r.live.mlo_link_id != null ? ' (MLO Link ' + r.live.mlo_link_id + ')' : ''} · CH${r.live.channel} (${r.live.width_mhz}MHz)${r.live.txpower_dbm ? ' · ' + r.live.txpower_dbm + 'dBm' : ''}` : '独立开关控制'}</div>
+            <div id="wf-sub-${k}" class="muted">${esc(fmtWifiBandSub(r, wf))}</div>
           </div>
           <label class="ios-switch">
             <input type="checkbox" id="wf-en-${k}" ${r.enabled ? 'checked' : ''} data-band="${k}">
@@ -3165,30 +3399,58 @@
       `;
     };
 
+    const mloB = fmtWifiMloBadge(wf);
     document.getElementById('main-view').innerHTML = `
       <section class="card">
         <div class="row-between" style="margin-bottom:8px;">
           <span class="badge b-green">FastConnect 7800 · 支持 6 GHz 320 MHz</span>
-          <span class="muted">${wf.mlo_active ? '802.11be MLO 聚合中' : '双路 2×2 并发'}</span>
+          <span id="wf-top-mode" class="muted">${wf.mlo_active ? '802.11be MLO 聚合中' : (mloOn ? 'MLO 聚合同步中' : '双路 2×2 并发')}</span>
         </div>
         ${wf.mlo_supported ? `
-        <div class="row-between" style="padding:8px 0 10px;margin-bottom:8px;border-bottom:1px solid rgba(148,163,184,0.14);">
+        <div class="row-between" style="padding:8px 0 10px;margin-bottom:10px;border-bottom:1px solid rgba(148,163,184,0.14);">
           <div>
-            <div style="display:flex;align-items:center;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <b style="font-size:14px;">Wi‑Fi 7 MLO 双频聚合</b>
-              <span class="badge ${wf.mlo_active ? 'b-green' : 'b-gray'}">${wf.mlo_active ? 'MLO 已生效' : (wf.mlo_enabled ? '需双频同名同密' : '独立双频')}</span>
+              <span id="wf-mlo-badge" class="badge ${mloB.cls}">${esc(mloB.text)}</span>
             </div>
-            <div class="muted" style="font-size:12px;">开启后自动聚合双频链路（兼容旧设备 WPA2/WPA3 接入）</div>
+            <div class="muted" style="font-size:12px;">${mloOn
+              ? ('已统一管理公共无线参数，' + esc(pairLabel) + ' 双频联动常开（兼容 WPA2/WPA3 终端）')
+              : '开启后自动合并双频名称、密码与发射功率，聚合双频射频链路'}</div>
           </div>
           <label class="ios-switch">
             <input type="checkbox" id="wf-mlo" ${wf.mlo_enabled ? 'checked' : ''}>
             <span class="ios-slider"></span>
           </label>
         </div>` : ''}
+        ${mloOn ? `
+        <div class="grid-2" style="margin-bottom:10px;">
+          <div>
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">无线名称 (MLO 统一 SSID)</label>
+            <input id="wf-mlo-ssid" class="ios-input" value="${esc(primR.ssid || '')}" placeholder="SSID 名称">
+          </div>
+          <div>
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">无线密码 (8~63 位)</label>
+            <input id="wf-mlo-key" class="ios-input" value="${esc(primR.key || '')}" placeholder="密码 (8~63位)">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">国家与地区代码</label>
+            <select id="wf-country" class="ios-select">
+              ${countryOpts.map(([k, l]) => `<option value="${esc(k)}" ${cc === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">统一发射功率</label>
+            <select id="wf-mlo-tx" class="ios-select">
+              ${mloTxInfo.txList.map(([v, l]) => `<option value="${v}" ${mloTxInfo.selTx === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+            </select>
+          </div>
+        </div>` : `
         <label class="mini-lbl" style="display:block;margin-bottom:5px;">国家与地区代码 (Country Code)</label>
         <select id="wf-country" class="ios-select">
           ${countryOpts.map(([k, l]) => `<option value="${esc(k)}" ${cc === k ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-        </select>
+        </select>`}
       </section>
 
       ${bandBlock('2g', '2.4 GHz 频段', '运行中', r2, [1, 6, 11, 13], [['EHT40', '40 MHz'], ['EHT20', '20 MHz']])}
@@ -3197,36 +3459,29 @@
 
       <button class="btn-primary full" id="wf-apply-btn">保存并应用无线设置</button>
 
-      <section class="card" style="margin-top:12px;">
-        <div class="row-between" style="margin-bottom:8px;">
-          <b style="font-size:15px;">当前已连接终端 (${(wf.clients || []).length} 台)</b>
-          ${wf.usb_protocol ? `<span class="badge b-blue">${esc(wf.usb_protocol)}</span>` : ''}
-        </div>
-        ${(wf.clients || []).length === 0
-          ? `<div class="muted">暂无有线或无线终端接入</div>`
-          : (wf.clients || []).map(c => {
-              const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || wf.usb_protocol || 'USB-CDC-NCM')) : (c.band || 'Wi-Fi');
-              const rLbl = c.wired
-                ? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + (c.rate_mbps || 480) + ' Mbps'))
-                : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (c.tx_mbps || 0) + ' Mbps');
-              return `<div class="row-between" style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.12);">
-                <div>
-                  <div style="font-weight:700;font-size:13.5px;">${esc(c.hostname || (c.wired ? (bLbl + ' 终端') : '无线终端'))}</div>
-                  <div class="muted" style="font-size:12px;">${esc(c.ip || '--')} · <span style="font-family:monospace;">${esc(c.mac || '--')}</span></div>
-                </div>
-                <div style="text-align:right;">
-                  <span class="badge ${c.wired ? 'b-blue' : 'b-green'}">${esc(bLbl)}</span>
-                  <div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(rLbl)}</div>
-                </div>
-              </div>`;
-            }).join('')}
+      <section class="card" id="wf-clients-card" style="margin-top:12px;">
+        ${buildWifiClientsInnerHtml(wf)}
       </section>
     `;
 
-    const repOn = !!(wf.repeater && wf.repeater.enabled && wf.repeater.ssid);
+    document.querySelectorAll('.wf-mlo-lock-pill').forEach(pill => {
+      pill.onclick = () => {
+        const inactive = pill.getAttribute('data-inactive') === '1';
+        toast(inactive
+          ? ('当前双路射频已用于 ' + pairLabel + ' MLO 聚合；如需切换频段请先关闭 MLO')
+          : ('MLO 双频聚合开启期间，' + pairLabel + ' 不可单独关闭；如需单独控制请先关闭 MLO'));
+      };
+    });
+
     ['2g', '5g', '6g'].forEach(b => {
-      document.getElementById('wf-en-' + b).onchange = async (ev) => {
+      const cbEl = document.getElementById('wf-en-' + b);
+      if (!cbEl) return;
+      cbEl.onchange = async (ev) => {
+        const curWf = (state && state.wifi) || wf || {};
+        const repOn = !!(curWf.repeater && curWf.repeater.enabled && curWf.repeater.ssid);
         const en = ev.target.checked;
+        const mloEl = document.getElementById('wf-mlo');
+        const prevMlo = !!(mloEl && mloEl.checked);
         const prevEn = {
           '2g': b === '2g' ? !en : document.getElementById('wf-en-2g').checked,
           '5g': b === '5g' ? !en : document.getElementById('wf-en-5g').checked,
@@ -3238,6 +3493,7 @@
             const el = document.getElementById('wf-en-' + k);
             if (el) el.checked = prevEn[k];
           });
+          if (mloEl) mloEl.checked = prevMlo;
           const ccEl = document.getElementById('wf-country');
           if (ccEl) ccEl.value = prevCc;
         };
@@ -3264,6 +3520,7 @@
             wifiOptimistic = res;
             wifiOptimisticUntil = Date.now() + 8000;
             if (state) state.wifi = res;
+            if (curTab === 'wifi') renderWifi();
             toast((b === '2g' ? '2.4G' : b.toUpperCase()) + ' 已设为' + (en ? '开启' : '关闭') + '，后台正在同步射频');
           } else {
             revertToggleUi();
@@ -3273,7 +3530,7 @@
           revertToggleUi();
           if (!err || err.message !== 'AUTH') toast('切换失败: 网络连接异常', true);
         } finally {
-          ev.target.disabled = false;
+          if (ev.target) ev.target.disabled = false;
         }
       };
     });
@@ -3283,33 +3540,47 @@
     const ccMain = document.getElementById('wf-country');
     if (ccMain) {
       ccMain.onchange = () => {
-        if (ccMain.value === 'CN' && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
+        if (mloOn && mloPair.includes('6g') && ccMain.value === 'CN') {
+          ccMain.value = 'US';
+          toast('当前 MLO 聚合包含 6 GHz 频段，CN 法规未开放 6 GHz，已保持 US');
+          return;
+        }
+        if (ccMain.value === 'CN' && ch5 && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
           ch5.value = '36';
           toast('中国大陆 (CN) 法规未开放 5G 100–144 信道，已切至 36 信道');
         }
       };
     }
-    ch5.onchange = () => {
-      if (ccMain && ccMain.value === 'CN' && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
-        ch5.value = '36';
-        toast('中国大陆 (CN) 法规未开放 5G 100–144 信道，已切至 36 信道');
-      }
-      if (Number(ch5.value) >= 149 && bw5.value === 'EHT160') {
-        bw5.value = 'EHT80';
-        toast('149 及以上高频信道不支持 160MHz，已自动切为 EHT80');
-      }
-    };
-    bw5.onchange = (ev) => {
-      if (ev.target.value === 'EHT160' && Number(ch5.value) >= 132) {
-        ch5.value = '36';
-        toast('5G 160MHz 已自动切至 36 信道');
-      }
-    };
+    if (ch5 && bw5) {
+      ch5.onchange = () => {
+        if (ccMain && ccMain.value === 'CN' && Number(ch5.value) >= 100 && Number(ch5.value) <= 144) {
+          ch5.value = '36';
+          toast('中国大陆 (CN) 法规未开放 5G 100–144 信道，已切至 36 信道');
+        }
+        if (Number(ch5.value) >= 149 && bw5.value === 'EHT160') {
+          bw5.value = 'EHT80';
+          toast('149 及以上高频信道不支持 160MHz，已自动切为 EHT80');
+        }
+      };
+      bw5.onchange = (ev) => {
+        if (ev.target.value === 'EHT160' && Number(ch5.value) >= 132) {
+          ch5.value = '36';
+          toast('5G 160MHz 已自动切至 36 信道');
+        }
+      };
+    }
 
     const mloChk = document.getElementById('wf-mlo');
     if (mloChk) {
       mloChk.onchange = async (ev) => {
+        const curWf = (state && state.wifi) || wf || {};
+        const repOn = !!(curWf.repeater && curWf.repeater.enabled && curWf.repeater.ssid);
         const en = ev.target.checked;
+        if (en && repOn) {
+          ev.target.checked = false;
+          toast('无线中继开启期间仅支持单频热点，请先关闭无线中继', true);
+          return;
+        }
         ev.target.disabled = true;
         try {
           const res = await api('wifi_mlo_toggle', { enabled: en });
@@ -3317,72 +3588,129 @@
             wifiOptimistic = res;
             wifiOptimisticUntil = Date.now() + 8000;
             if (state) state.wifi = res;
-            toast(en ? 'Wi‑Fi 7 MLO 双频聚合已开启，正在同步射频' : '已切换为独立双频模式');
+            if (curTab === 'wifi') renderWifi();
+            toast(en ? 'Wi‑Fi 7 MLO 双频聚合已开启，已切换为统一聚合配置' : '已关闭 MLO，恢复独立双频配置');
           } else {
-            ev.target.checked = !en;
+            if (ev.target) ev.target.checked = !en;
             toast('切换失败: ' + ((res && res.error) || '未知错误'), true);
           }
         } catch (err) {
-          ev.target.checked = !en;
+          if (ev.target) ev.target.checked = !en;
           if (!err || err.message !== 'AUTH') toast('切换失败: 网络连接异常', true);
         } finally {
-          ev.target.disabled = false;
+          if (ev.target) ev.target.disabled = false;
         }
       };
     }
 
     document.getElementById('wf-apply-btn').onclick = async (ev) => {
       const btn = ev.currentTarget;
-      const e2 = document.getElementById('wf-en-2g').checked;
-      const e5 = document.getElementById('wf-en-5g').checked;
-      const e6 = document.getElementById('wf-en-6g').checked;
       const ccSel = document.getElementById('wf-country');
-      const mloEl = document.getElementById('wf-mlo');
-      if (e6 && ccSel && ccSel.value === 'CN') ccSel.value = 'US';
-      const payload = {
-        country_code: ccSel ? ccSel.value : 'US',
-        prefer_pair: (e5 && e6) ? '5g_6g' : ((e2 && e6) ? '2g_6g' : '2g_5g'),
-        radios: {}
-      };
-      if (mloEl) payload.mlo = !!mloEl.checked;
-      const origRadios = { '2g': r2, '5g': r5, '6g': r6 };
       const bandNames = { '2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz' };
-      for (const k of ['2g', '5g', '6g']) {
-        const orig = origRadios[k] || {};
-        const enabled = document.getElementById('wf-en-' + k).checked;
-        const ssid = document.getElementById('wf-ssid-' + k).value.trim();
-        const key = document.getElementById('wf-key-' + k).value;
-        const channel = Number(document.getElementById('wf-ch-' + k).value);
-        const htmode = document.getElementById('wf-bw-' + k).value;
-        const txRaw = document.getElementById('wf-tx-' + k).value.trim();
-        const txpower = Number(txRaw);
-        let encryption = k === '6g' ? 'sae' : (orig.encryption || 'sae-mixed');
-        if (encryption === 'none' && key.length > 0) encryption = 'sae-mixed';
+      let payload;
 
-        const origCh = (Number.isFinite(Number(orig.channel)) && Number(orig.channel) > 0) ? Number(orig.channel) : (k === '2g' ? 11 : (k === '5g' ? 36 : 37));
-        const origBw = String(orig.htmode || '').trim();
-        const isEdited = ssid !== String(orig.ssid || '').trim() ||
-          key !== String(orig.key || '') ||
-          channel !== origCh ||
-          (origBw && htmode !== origBw) ||
-          txpower !== Number(orig.txpower || 30);
-
-        if (enabled || isEdited) {
-          const ssidBytes = (typeof TextEncoder === 'function')
-            ? new TextEncoder().encode(ssid).length
-            : unescape(encodeURIComponent(ssid)).length;
-          if (ssidBytes < 1 || ssidBytes > 32) {
-            return toast(`${bandNames[k]} SSID 长度须为 1~32 UTF-8 字节`, true);
-          }
-          if (encryption !== 'none' && (key.length < 8 || key.length > 63)) {
-            return toast(`${bandNames[k]} 密码长度须为 8~63 位字符`, true);
-          }
-          if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 30) {
-            return toast(`${bandNames[k]} 发射功率须在 8~30 dBm 之间`, true);
+      if (mloOn) {
+        const mloSsid = document.getElementById('wf-mlo-ssid').value.trim();
+        const mloKey = document.getElementById('wf-mlo-key').value;
+        const mloTxRaw = document.getElementById('wf-mlo-tx').value.trim();
+        const mloTx = Number(mloTxRaw);
+        const ssidBytes = (typeof TextEncoder === 'function')
+          ? new TextEncoder().encode(mloSsid).length
+          : unescape(encodeURIComponent(mloSsid)).length;
+        if (ssidBytes < 1 || ssidBytes > 32) {
+          return toast('MLO 无线名称 (SSID) 长度须为 1~32 UTF-8 字节', true);
+        }
+        if (mloKey.length < 8 || mloKey.length > 63) {
+          return toast('MLO 无线密码长度须为 8~63 位字符', true);
+        }
+        if (mloTxRaw === '' || !Number.isFinite(mloTx) || mloTx < 8 || mloTx > 30) {
+          return toast('MLO 统一发射功率须在 8~30 dBm 之间', true);
+        }
+        if (mloPair.includes('6g') && ccSel && ccSel.value === 'CN') ccSel.value = 'US';
+        const baseEnc = (primR.encryption === 'sae') ? 'sae' : 'sae-mixed';
+        payload = {
+          country_code: ccSel ? ccSel.value : 'US',
+          prefer_pair: (mloPair.includes('5g') && mloPair.includes('6g')) ? '5g_6g'
+            : ((mloPair.includes('2g') && mloPair.includes('6g')) ? '2g_6g' : '2g_5g'),
+          mlo: true,
+          mlo_ssid: mloSsid,
+          mlo_key: mloKey,
+          mlo_encryption: baseEnc,
+          mlo_txpower: mloTx,
+          radios: {}
+        };
+        for (const k of ['2g', '5g', '6g']) {
+          const orig = origRadios[k] || {};
+          const defCh = k === '2g' ? 11 : (k === '5g' ? 36 : 37);
+          const defBw = k === '2g' ? 'EHT40' : (k === '5g' ? 'EHT80' : 'EHT320');
+          if (mloPair.includes(k)) {
+            payload.radios[k] = {
+              enabled: true,
+              ssid: mloSsid,
+              key: mloKey,
+              encryption: k === '6g' ? 'sae' : baseEnc,
+              channel: Number(document.getElementById('wf-ch-' + k).value),
+              htmode: document.getElementById('wf-bw-' + k).value,
+              txpower: mloTx
+            };
+          } else {
+            payload.radios[k] = {
+              enabled: false,
+              channel: Number(orig.channel) || defCh,
+              htmode: String(orig.htmode || defBw),
+              txpower: mloTx
+            };
           }
         }
+      } else {
+        const e2 = document.getElementById('wf-en-2g').checked;
+        const e5 = document.getElementById('wf-en-5g').checked;
+        const e6 = document.getElementById('wf-en-6g').checked;
+        const mloEl = document.getElementById('wf-mlo');
+        if (e6 && ccSel && ccSel.value === 'CN') ccSel.value = 'US';
+        payload = {
+          country_code: ccSel ? ccSel.value : 'US',
+          prefer_pair: (e5 && e6) ? '5g_6g' : ((e2 && e6) ? '2g_6g' : '2g_5g'),
+          radios: {}
+        };
+        if (mloEl) payload.mlo = !!mloEl.checked;
+        for (const k of ['2g', '5g', '6g']) {
+          const orig = origRadios[k] || {};
+          const enabled = document.getElementById('wf-en-' + k).checked;
+          const ssid = document.getElementById('wf-ssid-' + k).value.trim();
+          const key = document.getElementById('wf-key-' + k).value;
+          const channel = Number(document.getElementById('wf-ch-' + k).value);
+          const htmode = document.getElementById('wf-bw-' + k).value;
+          const txRaw = document.getElementById('wf-tx-' + k).value.trim();
+          const txpower = Number(txRaw);
+          let encryption = k === '6g' ? 'sae' : (orig.encryption || 'sae-mixed');
+          if (encryption === 'none' && key.length > 0) encryption = 'sae-mixed';
 
-        payload.radios[k] = { enabled, ssid, key, encryption, channel, htmode, txpower };
+          const origCh = (Number.isFinite(Number(orig.channel)) && Number(orig.channel) > 0) ? Number(orig.channel) : (k === '2g' ? 11 : (k === '5g' ? 36 : 37));
+          const origBw = String(orig.htmode || '').trim();
+          const isEdited = ssid !== String(orig.ssid || '').trim() ||
+            key !== String(orig.key || '') ||
+            channel !== origCh ||
+            (origBw && htmode !== origBw) ||
+            txpower !== Number(orig.txpower || 30);
+
+          if (enabled || isEdited) {
+            const ssidBytes = (typeof TextEncoder === 'function')
+              ? new TextEncoder().encode(ssid).length
+              : unescape(encodeURIComponent(ssid)).length;
+            if (ssidBytes < 1 || ssidBytes > 32) {
+              return toast(`${bandNames[k]} SSID 长度须为 1~32 UTF-8 字节`, true);
+            }
+            if (encryption !== 'none' && (key.length < 8 || key.length > 63)) {
+              return toast(`${bandNames[k]} 密码长度须为 8~63 位字符`, true);
+            }
+            if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 30) {
+              return toast(`${bandNames[k]} 发射功率须在 8~30 dBm 之间`, true);
+            }
+          }
+
+          payload.radios[k] = { enabled, ssid, key, encryption, channel, htmode, txpower };
+        }
       }
 
       btn.disabled = true;
@@ -3503,10 +3831,10 @@
     if (curTab === 'hub' && hubSub === 'voice') {
       const ae = document.activeElement;
       const isEditingVoiceCfg = !!(ae && ae.id && (ae.id === 'vc-vm-cnum' || ae.id.startsWith('vc-sip-')));
-      const vmTotNow = (v.vm_total != null) ? Number(v.vm_total) : (Array.isArray(v.voicemails) ? v.voicemails.length : 0);
-      if (((lastVmUnread >= 0 && vmUnread !== lastVmUnread) || (lastVmTotal >= 0 && vmTotNow !== lastVmTotal)) && !isVmAudioPlaying() && !isEditingVoiceCfg) {
+      const vmTotal = Array.isArray(v.voicemails) ? v.voicemails.length : Number(v.vm_total || 0);
+      if ((lastVmUnread >= 0 && vmUnread !== lastVmUnread || (lastVmTotal >= 0 && vmTotal !== lastVmTotal)) && !isVmAudioPlaying() && !isEditingVoiceCfg) {
         lastVmUnread = vmUnread;
-        lastVmTotal = vmTotNow;
+        lastVmTotal = vmTotal;
         loadHubData();
         return;
       }
@@ -3695,12 +4023,12 @@
       lastVoiceCallState = cst;
       lastVoiceInCall = inCall;
       lastVoiceVmActive = vmAct;
-      const hist = Array.isArray(v.history) ? v.history : [];
-      const vms = Array.isArray(v.voicemails) ? v.voicemails : [];
       lastVmUnread = vmUnreadBadge;
-      lastVmTotal = vms.length;
       const secOk = !!window.isSecureContext;
       const host = location.hostname || '192.168.0.1';
+      const hist = Array.isArray(v.history) ? v.history : [];
+      const vms = Array.isArray(v.voicemails) ? v.voicemails : [];
+      lastVmTotal = vms.length;
       const ringSec = (v.vm_ring_sec != null) ? Number(v.vm_ring_sec) : 20;
       const keys = [
         ['1', ''], ['2', 'ABC'], ['3', 'DEF'],
@@ -3849,8 +4177,8 @@
           <div class="row-between" style="padding-top:10px;border-top:1px solid rgba(148,163,184,0.14);margin-bottom:8px;">
             <b style="font-size:14px;" id="vc-vm-inbox-title">留言收件箱 (${vms.length})</b>
             <div style="display:flex;gap:6px;">
-              ${vmUnreadBadge > 0 ? `<button type="button" class="icon-btn" id="vc-vm-readall">全部已读</button>` : ''}
-              ${vms.length > 0 ? `<button type="button" class="icon-btn" id="vc-vm-clear">清空留言</button>` : ''}
+              ${vmUnreadBadge > 0 ? `<button class="icon-btn" id="vc-vm-readall">全部已读</button>` : ''}
+              ${vms.length > 0 ? `<button class="icon-btn" id="vc-vm-clear">清空留言</button>` : ''}
             </div>
           </div>
           ${vms.length === 0
@@ -4112,8 +4440,7 @@
         if (curTab === 'hub' && hubSub === 'voice' && !isVmAudioPlaying()) renderHub();
       };
       const vmClear = document.getElementById('vc-vm-clear');
-      if (vmClear) vmClear.onclick = async (ev) => {
-        if (ev && ev.preventDefault) ev.preventDefault();
+      if (vmClear) vmClear.onclick = async () => {
         vmClear.disabled = true;
         document.querySelectorAll('.vm-audio-el').forEach(a => {
           try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {}
@@ -4121,8 +4448,8 @@
         const prevVd = voiceData ? JSON.parse(JSON.stringify(voiceData)) : null;
         const prevSv = (state && state.voice) ? JSON.parse(JSON.stringify(state.voice)) : null;
         const nowTs = Date.now();
-        vmReadOptimisticUntil = nowTs + 8000;
-        vmDeleteOptimisticUntil = nowTs + 8000;
+        vmReadOptimisticUntil = nowTs + 12000;
+        vmDeleteOptimisticUntil = nowTs + 12000;
         voiceDataTs = nowTs;
         voiceData = Object.assign({}, getMergedVoice(), { voicemails: [], vm_unread: 0, vm_total: 0 });
         if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: [], vm_unread: 0, vm_total: 0 });
@@ -4134,7 +4461,7 @@
         if (r && r.ok !== false) {
           applyFreshVoiceData(r);
           lastVmUnread = Number(r.vm_unread || 0);
-          lastVmTotal = Number(r.vm_total || 0);
+          lastVmTotal = Array.isArray(r.voicemails) ? r.voicemails.length : 0;
           updateHubBadgesLive();
           if (curTab === 'hub' && hubSub === 'voice') renderHub();
           toast('已清空全部语音留言');
@@ -4149,8 +4476,7 @@
         }
       };
       document.querySelectorAll('.vc-vm-del-btn').forEach(btn => {
-        btn.onclick = async (ev) => {
-          if (ev && ev.preventDefault) ev.preventDefault();
+        btn.onclick = async () => {
           const delId = btn.dataset.vmid;
           if (!delId) return;
           btn.disabled = true;
@@ -4165,8 +4491,8 @@
           const nextVms = (Array.isArray(curMerged.voicemails) ? curMerged.voicemails : []).filter(it => it && it.id !== delId);
           const nextUnr = nextVms.filter(it => (it.unread != null) ? !!it.unread : !it.read).length;
           const nowTs = Date.now();
-          vmReadOptimisticUntil = nowTs + 8000;
-          vmDeleteOptimisticUntil = nowTs + 8000;
+          vmReadOptimisticUntil = nowTs + 12000;
+          vmDeleteOptimisticUntil = nowTs + 12000;
           voiceDataTs = nowTs;
           voiceData = Object.assign({}, curMerged, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
           if (state) state.voice = Object.assign({}, state.voice || {}, { voicemails: nextVms, vm_unread: nextUnr, vm_total: nextVms.length });
@@ -4174,19 +4500,15 @@
           lastVmTotal = nextVms.length;
           updateHubBadgesLive();
           if (curTab === 'hub' && hubSub === 'voice') {
-            if (!isVmAudioPlaying()) {
+            if (!isVmAudioPlaying() || nextVms.length === 0) {
               renderHub();
             } else {
-              if (cardEl && cardEl.parentNode) cardEl.remove();
-              const titleEl = document.getElementById('vc-vm-inbox-title');
-              if (titleEl) titleEl.textContent = `留言收件箱 (${nextVms.length})`;
-              if (nextUnr === 0) {
-                const ra = document.getElementById('vc-vm-readall');
-                if (ra) ra.remove();
-              }
-              if (nextVms.length === 0) {
-                const cl = document.getElementById('vc-vm-clear');
-                if (cl) cl.remove();
+              if (cardEl) cardEl.remove();
+              const tEl = document.getElementById('vc-vm-inbox-title');
+              if (tEl) tEl.textContent = `留言收件箱 (${nextVms.length})`;
+              if (nextUnr <= 0) {
+                const raBtn = document.getElementById('vc-vm-readall');
+                if (raBtn) raBtn.remove();
               }
             }
           }
@@ -5009,7 +5331,7 @@
       <section class="card">
         <h3 class="sec-title">系统状态与快捷服务</h3>
         <div class="muted" style="line-height:1.8;">
-          系统版本：<b>${esc(sys.openwrt_version || 'Mwrt 25.12.7 (U60 Pro)')}</b><br>
+          系统版本：<b>${esc(sys.openwrt_version || 'Mwrt 25.12.6 (U60 Pro)')}</b><br>
           内核版本：<b>${esc(sys.kernel || '7.3.9-u60pro')}</b> (${esc(sys.boot_mode || 'persistent')})<br>
           运行时长：<b>${fmtUptime(sys.uptime_sec)}</b> · CPU 负载 <b>${sys.cpu_pct ?? 0}%</b><br>
           可用内存：<b>${sys.mem_avail_mb ?? '--'} MB</b> / ${sys.mem_total_mb ?? '--'} MB
@@ -5322,7 +5644,7 @@
       body.className = 'sheet';
       body.innerHTML = `
         <h3 style="margin-top:0;">确认重启 U60 Pro？</h3>
-        <p class="muted">设备将在约 20 秒内重启回到 Mwrt 25.12.7 并自动恢复 5G 蜂窝与 Wi-Fi 7 网络服务。</p>
+        <p class="muted">设备将在约 20 秒内重启回到 Mwrt 25.12.6 并自动恢复 5G 蜂窝与 Wi-Fi 7 网络服务。</p>
         <div class="grid-2" style="margin-top:14px;">
           <button class="btn-soft" id="rb-cancel">取消</button>
           <button class="btn-danger" id="rb-ok">确认重启</button>
@@ -5461,6 +5783,7 @@
             });
           });
           st.wifi = Object.assign({}, st.wifi, {
+            applying: !!(wifiOptimistic.applying || st.wifi.applying),
             country_code: wifiOptimistic.country_code,
             prefer_pair: wifiOptimistic.prefer_pair,
             mlo_enabled: wifiOptimistic.mlo_enabled,
@@ -5511,6 +5834,8 @@
         renderActiveTab();
       } else if (curTab === 'home') {
         patchHomeLive(st);
+      } else if (curTab === 'wifi') {
+        patchWifiLive(st.wifi);
       } else if (curTab === 'sys') {
         const pLive = document.getElementById('sys-pwr-live');
         if (pLive) pLive.textContent = fmtSysPowerLive(st.power);

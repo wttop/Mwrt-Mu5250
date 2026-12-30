@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bounded STA link-readiness wrapper before launching udhcpc for Wi-Fi Repeater (WISP)
+# Keep one foreground DHCP client per associated STA, supervised by procd.
 set -u
 
 IFACE="${1:-wlan0}"
@@ -7,36 +7,61 @@ CONF="/var/run/hostapd-u60/wpa_supplicant-${IFACE}.conf"
 WPA_CTRL="/var/run/wpa_supplicant/${IFACE}"
 READY_STAMP="/tmp/run/u60-sta-launching.${IFACE}"
 STATE_JSON="/tmp/run/u60-repeater.json"
-
-trap 'exit 0' INT TERM
-
-[ -f "$CONF" ] || exit 0
+HOOK=/usr/libexec/u60-udhcpc-sta.script
+CARRIER="/sys/class/net/${IFACE}/carrier"
+stopping=0
+client=
+trap 'stopping=1' INT TERM
 
 is_sta_link_ready() {
-	[ ! -f "$READY_STAMP" ] && \
-	[ -e "$WPA_CTRL" ] && \
-	[ "$(cat "/sys/class/net/${IFACE}/carrier" 2>/dev/null || echo 0)" = "1" ]
+	[ ! -f "$READY_STAMP" ] && [ -e "$WPA_CTRL" ] &&
+		IFS= read -r carrier 2>/dev/null < "$CARRIER" && [ "$carrier" = 1 ]
 }
 
-# If DHCP was restarted while a previous lease existed and link is currently down,
-# clean up stale lease state immediately rather than delaying deconfig.
-if ! is_sta_link_ready && grep -q '"active":true' "$STATE_JSON" 2>/dev/null; then
-	interface="$IFACE" /usr/libexec/u60-udhcpc-sta.script deconfig >/dev/null 2>&1 || :
-fi
-
-# Wait up to ~12s (48 x 250ms) for u60-wifi-sta.sh + wpa_supplicant to bring carrier up;
-# abort immediately if repeater config is removed, or fall through to udhcpc native retry on timeout.
-ticks=0
-while [ "$ticks" -lt 48 ]; do
-	[ -f "$CONF" ] || exit 0
-	is_sta_link_ready && break
-	if usleep 250000 2>/dev/null; then
-		ticks=$((ticks + 1))
-	else
-		sleep 1
-		ticks=$((ticks + 4))
+clear_stale_lease() {
+	if grep -q '"active":true' "$STATE_JSON" 2>/dev/null; then
+		interface="$IFACE" "$HOOK" deconfig
 	fi
-done
+}
 
-[ -f "$CONF" ] || exit 0
-exec /sbin/udhcpc -f -i "$IFACE" -s /usr/libexec/u60-udhcpc-sta.script -R -t 5 -T 3 -A 8
+stop_client() {
+	[ -n "$client" ] || return 0
+	kill -TERM "$client" 2>/dev/null || :
+	# Wait for -R and any synchronous DHCP hooks before starting another
+	# client. A signal to the supervisor can interrupt wait.
+	while kill -0 "$client" 2>/dev/null; do
+		wait "$client" 2>/dev/null || :
+	done
+	client=
+	# A dead or unbound udhcpc may not have called deconfig.
+	clear_stale_lease
+}
+
+# A long-lived lease can outlast the association by hours. Monitor carrier
+# even after bound; leave the supplicant running so it can reconnect.
+if ! is_sta_link_ready; then
+	clear_stale_lease
+fi
+lost=0
+while [ "$stopping" = 0 ] && [ -f "$CONF" ]; do
+	if [ -n "$client" ] && ! kill -0 "$client" 2>/dev/null; then
+		wait "$client" 2>/dev/null || :
+		clear_stale_lease
+		exit 1  # procd owns the restart delay
+	fi
+	if is_sta_link_ready; then
+		lost=0
+		if [ -z "$client" ]; then
+			/sbin/udhcpc -f -i "$IFACE" -s "$HOOK" -R -t 5 -T 3 -A 8 &
+			client=$!
+		fi
+	elif [ -n "$client" ]; then
+		# Ignore brief carrier flicker during roaming.
+		lost=$((lost + 1))
+		if [ "$lost" -ge 3 ]; then
+			stop_client
+		fi
+	fi
+	sleep 1
+done
+stop_client

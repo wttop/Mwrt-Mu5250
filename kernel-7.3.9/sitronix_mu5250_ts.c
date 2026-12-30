@@ -72,6 +72,12 @@ struct sitronix_mu5250_ts {
 
 static struct sitronix_mu5250_ts *g_sitronix_ts;
 
+#if IS_ENABLED(CONFIG_DRM_QCOM_QPIC_ST77926)
+int qpic_display_ensure_tp_power(void);
+#else
+static inline int qpic_display_ensure_tp_power(void) { return 0; }
+#endif
+
 static int sitronix_i2c_read(struct i2c_client *client, u16 reg, u8 *buf, size_t len)
 {
 	u8 addr[2] = { (u8)(reg >> 8), (u8)(reg & 0xff) };
@@ -114,9 +120,9 @@ static void sitronix_hw_reset(struct sitronix_mu5250_ts *ts)
 		return;
 
 	gpiod_set_value_cansleep(ts->rst_gpiod, 0);
-	usleep_range(2000, 3000);
+	usleep_range(10000, 12000);
 	gpiod_set_value_cansleep(ts->rst_gpiod, 1);
-	msleep(55);
+	msleep(85);
 }
 
 static int sitronix_set_powerdown(struct sitronix_mu5250_ts *ts, bool powerdown)
@@ -555,7 +561,11 @@ static int sitronix_mu5250_probe(struct i2c_client *client)
 	};
 	struct device *dev = &client->dev;
 	struct sitronix_mu5250_ts *ts;
-	int i, irq, ret;
+	int attempt, i, irq, ret;
+
+	ret = qpic_display_ensure_tp_power();
+	if (ret == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EIO;
@@ -598,9 +608,18 @@ static int sitronix_mu5250_probe(struct i2c_client *client)
 		return dev_err_probe(dev, -EINVAL, "no valid touchscreen IRQ\n");
 	client->irq = irq;
 
-	sitronix_hw_reset(ts);
-
-	ret = sitronix_read_device_info(ts);
+	ret = -ENXIO;
+	for (attempt = 0; attempt < 5; attempt++) {
+		if (attempt > 0) {
+			(void)i2c_recover_bus(client->adapter);
+			(void)qpic_display_ensure_tp_power();
+			msleep(40);
+		}
+		sitronix_hw_reset(ts);
+		ret = sitronix_read_device_info(ts);
+		if (ret == 0)
+			break;
+	}
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to communicate with Sitronix touch IC\n");
 
@@ -792,6 +811,30 @@ static const struct i2c_device_id sitronix_mu5250_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, sitronix_mu5250_id);
 
+static void sitronix_mu5250_shutdown(struct i2c_client *client)
+{
+	struct sitronix_mu5250_ts *ts = i2c_get_clientdata(client);
+
+	if (!ts)
+		return;
+
+	mutex_lock(&ts->lock);
+	if (!ts->irq_disabled && client->irq > 0) {
+		disable_irq(client->irq);
+		ts->irq_disabled = true;
+	}
+	(void)sitronix_set_smart_wake_up(ts, false);
+	(void)sitronix_set_powerdown(ts, false);
+	ts->powered_down = false;
+	ts->suspended = false;
+	if (ts->rst_gpiod) {
+		gpiod_set_value_cansleep(ts->rst_gpiod, 0);
+		usleep_range(5000, 7000);
+		gpiod_set_value_cansleep(ts->rst_gpiod, 1);
+	}
+	mutex_unlock(&ts->lock);
+}
+
 static struct i2c_driver sitronix_mu5250_driver = {
 	.driver = {
 		.name = "sitronix_ts_i2c",
@@ -800,6 +843,7 @@ static struct i2c_driver sitronix_mu5250_driver = {
 	},
 	.probe = sitronix_mu5250_probe,
 	.remove = sitronix_mu5250_remove,
+	.shutdown = sitronix_mu5250_shutdown,
 	.id_table = sitronix_mu5250_id,
 };
 module_i2c_driver(sitronix_mu5250_driver);

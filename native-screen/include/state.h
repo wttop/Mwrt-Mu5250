@@ -241,6 +241,12 @@ typedef struct {
     /* Wi-Fi 7, NFC & Repeater */
     char wifi_country[8];
     int  hw_6g_unlocked;
+    int  mlo_supported;
+    int  mlo_enabled;
+    int  mlo_active;
+    uint32_t mlo_pend_until;
+    int      mlo_pend_val;
+    uint32_t mlo_cmd_ms;
     int  wifi_idle_sleeping;
     int  nfc_enabled;
     uint32_t nfc_pend_until;
@@ -483,6 +489,7 @@ void state_act_bark_set_opt(u60_state_t *s, int opt_mc, int enable, uint32_t now
 
 /* Non-blocking async actions */
 int  state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now_ms);
+int  state_act_wifi_mlo_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_wifi_master(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_wifi_txpower(u60_state_t *s, int dbm, uint32_t now_ms);
 void state_act_wifi_country(u60_state_t *s, const char *cc, uint32_t now_ms);

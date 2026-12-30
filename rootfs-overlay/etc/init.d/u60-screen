@@ -6,9 +6,12 @@ USE_PROCD=1
 
 start_service() {
 	# Ensure Sitronix touchscreen driver is bound (built-in on 7.3.9, loadable .ko on 5.15)
-	if [ ! -d /sys/bus/i2c/drivers/sitronix_ts_i2c ] && \
-	   [ ! -e /sys/bus/i2c/devices/1-0055/driver ] && \
-	   ! lsmod 2>/dev/null | grep -q '^sitronix_ts'; then
+	if [ -d /sys/bus/i2c/drivers/sitronix_ts_i2c ]; then
+		if [ -d /sys/bus/i2c/devices/1-0055 ] && [ ! -e /sys/bus/i2c/devices/1-0055/driver ]; then
+			echo 1-0055 > /sys/bus/i2c/drivers/sitronix_ts_i2c/bind 2>/dev/null || :
+		fi
+	elif [ ! -e /sys/bus/i2c/devices/1-0055/driver ] && \
+	     ! lsmod 2>/dev/null | grep -q '^sitronix_ts'; then
 		chroot /proc/1/root /sbin/insmod /lib/modules/sitronix-ts.ko >/dev/null 2>&1 || :
 	fi
 

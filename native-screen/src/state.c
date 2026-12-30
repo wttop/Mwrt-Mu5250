@@ -334,6 +334,7 @@ void state_init(u60_state_t *s)
     snprintf(s->power_mode, sizeof(s->power_mode), "battery");
     snprintf(s->wifi_country, sizeof(s->wifi_country), "US");
     snprintf(s->primary_ssid, sizeof(s->primary_ssid), "Mwrt_U60Pro");
+    s->mlo_supported = (access("/sys/module/wlan", F_OK) != 0);
     snprintf(s->pin_code, sizeof(s->pin_code), "0000");
     s->quota_gb = 200;
     s->reset_day = 1;
@@ -393,6 +394,7 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     for (int i = 0; i < 3; i++) {
         if (ms_before(now_ms, s->wf_pend_until[i])) return 1;
     }
+    if (ms_before(now_ms, s->mlo_pend_until)) return 1;
     if (ms_before(now_ms, s->wf_cfg_pend_until)) return 1;
     if (ms_before(now_ms, s->nfc_pend_until)) return 1;
     if (ms_before(now_ms, s->data_pend_until)) return 1;
@@ -1831,6 +1833,34 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
             if (json_get(sec, "hw_6g_320mhz_supported", v, sizeof(v)))
                 s->hw_6g_unlocked = !strcmp(v, "true");
 
+            {
+                int live_mlo_sup = s->mlo_supported;
+                int live_mlo_en  = s->mlo_enabled;
+                int live_mlo_act = s->mlo_active;
+                if (json_get(sec, "mlo_supported", v, sizeof(v)))
+                    live_mlo_sup = (!strcmp(v, "true") || !strcmp(v, "1"));
+                if (json_get(sec, "mlo_enabled", v, sizeof(v)))
+                    live_mlo_en = (!strcmp(v, "true") || !strcmp(v, "1"));
+                if (json_get(sec, "mlo_active", v, sizeof(v)))
+                    live_mlo_act = (!strcmp(v, "true") || !strcmp(v, "1"));
+                s->mlo_supported = live_mlo_sup;
+                if (ms_before(now_ms, s->mlo_pend_until)) {
+                    if ((now_ms - s->mlo_cmd_ms) >= 2800 && live_mlo_en == s->mlo_pend_val &&
+                        (!s->mlo_pend_val || live_mlo_act || (now_ms - s->mlo_cmd_ms) >= 8500)) {
+                        s->mlo_pend_until = 0;
+                        s->mlo_enabled = live_mlo_en;
+                        s->mlo_active  = live_mlo_act;
+                    } else {
+                        s->mlo_enabled = s->mlo_pend_val;
+                        s->mlo_active  = s->mlo_pend_val ? live_mlo_act : 0;
+                    }
+                } else {
+                    s->mlo_pend_until = 0;
+                    s->mlo_enabled = live_mlo_en;
+                    s->mlo_active  = live_mlo_act;
+                }
+            }
+
             if (json_get(sec, "repeater", sub, sizeof(sub))) {
                 int rep_en = 0, rep_conn = 0, rep_ready = 0, rep_conf = 0;
                 if (json_get(sub, "enabled", v, sizeof(v))) rep_en = (!strcmp(v, "true") || !strcmp(v, "1"));
@@ -2219,6 +2249,8 @@ void state_request_sms_refresh(void)
 int state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now_ms)
 {
     if (band_idx < 0 || band_idx > 2) return 0;
+    if (s->mlo_supported && s->mlo_enabled && !s->rep_enabled && !enable && s->wf_en[band_idx])
+        return -1;
     const char *b = (band_idx == 0) ? "2g" : ((band_idx == 1) ? "5g" : "6g");
     int prev[3] = { s->wf_en[0], s->wf_en[1], s->wf_en[2] };
     int conflict_kind = 0; /* 0=none, 1=WISP single-AP switch, 2=2.4G+6G switch, 3=2.4G+5G switch */
@@ -2269,6 +2301,63 @@ int state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now
     snprintf(cmd, sizeof(cmd), "/usr/sbin/u60-wifi-mgr toggle %s %d", b, enable ? 1 : 0);
     run_bg(cmd);
     return conflict_kind;
+}
+
+int state_act_wifi_mlo_toggle(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    if (!s || !s->mlo_supported) return -2;
+    if (enable && s->rep_enabled) return -1;
+
+    int prev[3] = { s->wf_en[0], s->wf_en[1], s->wf_en[2] };
+    s->mlo_enabled = enable ? 1 : 0;
+    s->mlo_pend_val = s->mlo_enabled;
+    s->mlo_cmd_ms = now_ms;
+    s->mlo_pend_until = ms_deadline(now_ms, 13000);
+
+    if (enable) {
+        int cnt = (s->wf_en[0] ? 1 : 0) + (s->wf_en[1] ? 1 : 0) + (s->wf_en[2] ? 1 : 0);
+        if (cnt > 2) {
+            s->wf_en[2] = 0;
+        } else if (cnt < 2) {
+            if (s->wf_en[2]) {
+                s->wf_en[0] = 1;
+                s->wf_en[1] = 0;
+                s->wf_en[2] = 1;
+            } else {
+                s->wf_en[0] = 1;
+                s->wf_en[1] = 1;
+                s->wf_en[2] = 0;
+            }
+        }
+        int prim = s->wf_en[1] ? 1 : (s->wf_en[2] ? 2 : 0);
+        const char *pssid = s->wf_ssid[prim][0] ? s->wf_ssid[prim] : s->primary_ssid;
+        const char *pkey  = s->wf_key[prim][0]  ? s->wf_key[prim]  : s->primary_key;
+        int ptxp = s->wf_txp[prim] > 0 ? s->wf_txp[prim] : 30;
+        for (int i = 0; i < 3; i++) {
+            if (s->wf_en[i]) {
+                if (pssid[0]) snprintf(s->wf_ssid[i], sizeof(s->wf_ssid[i]), "%s", pssid);
+                if (pkey[0])  snprintf(s->wf_key[i],  sizeof(s->wf_key[i]),  "%s", pkey);
+                s->wf_txp[i] = ptxp;
+            }
+        }
+        if (s->wf_en[2] && (!strcmp(s->wifi_country, "CN") || !strcmp(s->wifi_country, "00"))) {
+            snprintf(s->wifi_country, sizeof(s->wifi_country), "US");
+        }
+        s->wf_cmd_ms = now_ms;
+        for (int i = 0; i < 3; i++) {
+            if (s->wf_en[i] != prev[i]) {
+                s->wf_pend_val[i]   = s->wf_en[i];
+                s->wf_pend_until[i] = ms_deadline(now_ms, 13000);
+            }
+        }
+    } else {
+        s->mlo_active = 0;
+    }
+
+    build_wifi_qr_payload(s);
+    run_bg(enable ? "/usr/sbin/u60-wifi-mgr mlo-toggle 1 >/dev/null"
+                  : "/usr/sbin/u60-wifi-mgr mlo-toggle 0 >/dev/null");
+    return 0;
 }
 
 void state_act_wifi_master(u60_state_t *s, int enable, uint32_t now_ms)

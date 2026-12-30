@@ -4234,9 +4234,38 @@
  	reinit_completion(&ab->restart_completed);
  	ret = ath12k_hif_power_up(ab);
  	if (ret)
+@@ -1455,10 +1480,18 @@
+ 	rcu_assign_pointer(ab->pdevs_active[ar->pdev_idx], NULL);
+ 	synchronize_rcu();
+ 
++	/* U60_ATH12K_CORE_HALT_CLEAR_MLO_CAC */
+ 	spin_lock_bh(&ar->data_lock);
+-	list_for_each_safe(pos, n, &ar->arvifs)
++	list_for_each_safe(pos, n, &ar->arvifs) {
++		struct ath12k_link_vif *arvif =
++			list_entry(pos, struct ath12k_link_vif, list);
++
++		arvif->u60_mlo_vdev_linked = false;
++		arvif->u60_cac_running = false;
+ 		list_del_init(pos);
++	}
+ 	spin_unlock_bh(&ar->data_lock);
++	clear_bit(ATH12K_FLAG_CAC_RUNNING, &ar->dev_flags);
+ 
+ 	idr_init(&ar->txmgmt_idr);
+ }
 --- a/drivers/net/wireless/ath/ath12k/core.h
 +++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -149,6 +149,7 @@
+@@ -121,6 +121,8 @@
+ 	ATH12K_SKB_HW_80211_ENCAP = BIT(0),
+ 	ATH12K_SKB_CIPHER_SET = BIT(1),
+ 	ATH12K_SKB_MLO_STA = BIT(2),
++	/* U60_ATH12K_MLO_NON_ASSOC_TID0 */
++	ATH12K_SKB_MLO_NON_ASSOC_LINK = BIT(3),
+ };
+ 
+ struct ath12k_skb_cb {
+@@ -149,6 +151,7 @@
  	u8 tid;
  	u16 peer_id;
  	bool is_end_of_ppdu;
@@ -4244,7 +4273,17 @@
  };
  
  enum ath12k_hw_rev {
-@@ -316,6 +317,8 @@
+@@ -289,7 +292,8 @@
+ };
+ 
+ struct ath12k_vif_cache {
+-	struct ath12k_tx_conf tx_conf;
++	/* U60_ATH12K_VIF_CACHE_PER_AC_TX_CONF */
++	struct ath12k_tx_conf tx_conf[IEEE80211_NUM_ACS];
+ 	struct ath12k_key_conf key_conf;
+ 	u32 bss_conf_changed;
+ };
+@@ -316,6 +320,8 @@
  	bool is_created;
  	bool is_started;
  	bool is_up;
@@ -4253,7 +4292,24 @@
  	u8 bssid[ETH_ALEN];
  	struct cfg80211_bitrate_mask bitrate_mask;
  	struct delayed_work connection_loss_work;
-@@ -512,6 +515,12 @@
+@@ -498,6 +504,8 @@
+ 	u32 smps;
+ 
+ 	struct wiphy_work update_wk;
++	struct wiphy_work u60_mlo_reclaim_wk; /* U60_ATH12K_MLO_RECLAIM_WK_DECL */
++	unsigned long u60_last_reclaim_jiffies;
+ 	u8 link_id;
+ 	u32 bw_prev;
+ 	u32 peer_nss;
+@@ -506,12 +514,20 @@
+ 
+ 	/* For now the assoc link will be considered primary */
+ 	bool is_assoc_link;
++	bool u60_wnm_sleep_pinned; /* U60_ATH12K_LINK_STA_WNM_SLEEP_PINNED */
++	bool u60_mlo_dormant_fw_skip; /* U60_ATH12K_LINK_STA_MLO_DORMANT_FW_SKIP */
+ 
+ 	 /* for firmware use only */
+ 	u8 link_idx;
  
  	/* peer addr based rhashtable list pointer */
  	struct rhash_head rhash_addr;
@@ -4266,7 +4322,18 @@
  };
  
  struct ath12k_sta {
-@@ -643,6 +652,7 @@
+@@ -528,6 +544,10 @@
+ 	enum ieee80211_sta_state state;
+ 
+ 	bool enable_4addr;
++	bool u60_t2lm_pinned; /* U60_ATH12K_STA_T2LM_PINNED_V2 */
++	u16 u60_t2lm_link_map;
++	bool u60_fw_assoc_link_valid;
++	u8 u60_fw_assoc_link_id;
+ };
+ 
+ #define ATH12K_HALF_20MHZ_BW	10
+@@ -643,6 +663,7 @@
  	} mac;
  
  	unsigned long dev_flags;
@@ -4274,7 +4341,7 @@
  	unsigned int filter_flags;
  	u32 min_tx_power;
  	u32 max_tx_power;
-@@ -862,6 +872,7 @@
+@@ -862,6 +883,7 @@
  struct ath12k_fw_pdev {
  	u32 pdev_id;
  	u32 phy_id;
@@ -4282,7 +4349,7 @@
  	u32 supported_bands;
  };
  
-@@ -1314,6 +1325,17 @@
+@@ -1314,6 +1336,17 @@
  	return (struct ath12k_skb_rxcb *)skb->cb;
  }
  
@@ -4352,7 +4419,93 @@
  
  	ath12k_hal_reo_hw_setup(ab, ring_hash_map);
  
-@@ -1002,11 +1015,14 @@
+@@ -934,27 +947,35 @@
+ 	}
+ }
+ 
++/* U60_ATH12K_DP_VDEV_TX_PMAC_NO_VDEV_CHK */
++u32 ath12k_mac_u60_get_arvif_hw_link_id(struct ath12k_link_vif *arvif);
++
+ void ath12k_dp_vdev_tx_attach(struct ath12k *ar, struct ath12k_link_vif *arvif)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ath12k_vif *ahvif = arvif->ahvif;
+ 	u8 link_id = arvif->link_id;
++	u8 lmac_id = ab->hw_params->single_pdev_only ?
++		     (u8)ath12k_mac_u60_get_arvif_hw_link_id(arvif) : ar->lmac_id;
++	u8 pdev_id = ab->hw_params->single_pdev_only ?
++		     (lmac_id + 1) : ar->pdev->pdev_id;
+ 	int bank_id;
+ 	struct ath12k_dp_link_vif *dp_link_vif;
+ 
+ 	dp_link_vif = ath12k_dp_vif_to_dp_link_vif(&ahvif->dp_vif, link_id);
++	dp_link_vif->lmac_id = lmac_id;
+ 
+ 	dp_link_vif->tcl_metadata = u32_encode_bits(1, HTT_TCL_META_DATA_TYPE) |
+ 				    u32_encode_bits(arvif->vdev_id,
+ 						    HTT_TCL_META_DATA_VDEV_ID) |
+-				    u32_encode_bits(ar->pdev->pdev_id,
++				    u32_encode_bits(pdev_id,
+ 						    HTT_TCL_META_DATA_PDEV_ID);
+ 
+ 	/* set HTT extension valid bit to 0 by default */
+ 	dp_link_vif->tcl_metadata &= ~HTT_TCL_META_DATA_VALID_HTT;
+ 
+ 	ath12k_dp_update_vdev_search(arvif);
+-	dp_link_vif->vdev_id_check_en = true;
++	dp_link_vif->vdev_id_check_en = !ab->hw_params->single_pdev_only;
+ 	bank_id = ath12k_dp_tx_get_bank_profile(ab, arvif, ath12k_ab_to_dp(ab));
+ 	dp_link_vif->bank_id = bank_id;
+ 
+@@ -965,6 +986,47 @@
+ 	}
+ }
+ 
++void ath12k_dp_u60_vdev_tx_refresh(struct ath12k *ar,
++				   struct ath12k_link_vif *arvif)
++{
++	struct ath12k_base *ab;
++	struct ath12k_dp *dp;
++	struct ath12k_dp_link_vif *dp_link_vif;
++	u8 lmac_id, pdev_id;
++	int bank_id;
++
++	if (!ar || !arvif || !arvif->ahvif)
++		return;
++	ab = ar->ab;
++	if (!ab->hw_params->single_pdev_only)
++		return;
++
++	dp = ath12k_ab_to_dp(ab);
++	dp_link_vif = ath12k_dp_vif_to_dp_link_vif(&arvif->ahvif->dp_vif,
++						   arvif->link_id);
++	lmac_id = (u8)ath12k_mac_u60_get_arvif_hw_link_id(arvif);
++	pdev_id = lmac_id + 1;
++	if (dp_link_vif->lmac_id == lmac_id &&
++	    !dp_link_vif->vdev_id_check_en &&
++	    dp_link_vif->bank_id != DP_INVALID_BANK_ID)
++		return;
++
++	if (dp_link_vif->bank_id != DP_INVALID_BANK_ID)
++		ath12k_dp_tx_put_bank_profile(dp, dp_link_vif->bank_id);
++
++	dp_link_vif->lmac_id = lmac_id;
++	dp_link_vif->vdev_id_check_en = false;
++	dp_link_vif->tcl_metadata =
++		u32_encode_bits(1, HTT_TCL_META_DATA_TYPE) |
++		u32_encode_bits(arvif->vdev_id, HTT_TCL_META_DATA_VDEV_ID) |
++		u32_encode_bits(pdev_id, HTT_TCL_META_DATA_PDEV_ID);
++	dp_link_vif->tcl_metadata &= ~HTT_TCL_META_DATA_VALID_HTT;
++
++	ath12k_dp_update_vdev_search(arvif);
++	bank_id = ath12k_dp_tx_get_bank_profile(ab, arvif, dp);
++	dp_link_vif->bank_id = bank_id;
++}
++
+ static void ath12k_dp_cc_cleanup(struct ath12k_base *ab)
+ {
+ 	const struct ath12k_dp_profile_params *dp_params = &ab->profile_param->dp_params;
+@@ -1002,11 +1064,14 @@
  				if (!skb)
  					continue;
  
@@ -4368,6 +4521,14 @@
  				dev_kfree_skb_any(skb);
  			}
  
+@@ -1127,6 +1192,7 @@
+ 	if (!dp->ab)
+ 		return;
+ 
++	ath12k_dp_rx_stop_u60(dp); /* U60_DP_CLEANUP_RX_STOP */
+ 	ath12k_dp_link_desc_cleanup(ab, dp->link_desc_banks,
+ 				    HAL_WBM_IDLE_LINK, &dp->wbm_idle_ring);
+ 
 --- a/drivers/net/wireless/ath/ath12k/dp.h
 +++ b/drivers/net/wireless/ath/ath12k/dp.h
 @@ -71,6 +71,7 @@
@@ -4378,7 +4539,34 @@
  };
  
  struct ath12k_pdev_mon_stats {
-@@ -439,6 +440,20 @@
+@@ -201,7 +202,8 @@
+ #define DP_IDLE_SCATTER_BUFS_MAX 16
+ 
+ #define DP_WBM_RELEASE_RING_SIZE	64
+-#define DP_TCL_DATA_RING_SIZE		512
++/* U60_ATH12K_TCL_DATA_RING_2048 */
++#define DP_TCL_DATA_RING_SIZE		2048
+ #define DP_TCL_CMD_RING_SIZE		32
+ #define DP_TCL_STATUS_RING_SIZE		32
+ #define DP_REO_DST_RING_MAX		8
+@@ -432,6 +434,16 @@
+ 	u32 reo_excep_msdu_buf_type;
+ };
+ 
++/* U60_DP_RX_PRESSURE_STRUCT */
++struct ath12k_u60_rx_pressure {
++	u64 samples;
++	u64 buf0_zero;
++	u64 buf2_zero;
++	u64 masked_low;
++	u32 buf0_min;
++	u32 buf2_min;
++};
++
+ struct ath12k_dp {
+ 	struct ath12k_base *ab;
+ 	u32 mon_dest_ring_stuck_cnt;
+@@ -439,6 +451,27 @@
  	/* protects the access and update of bank_profiles */
  	spinlock_t tx_bank_lock;
  	struct ath12k_dp_tx_bank_profile *bank_profiles;
@@ -4391,15 +4579,31 @@
 +	struct sk_buff_head u60_rx_skb_pool;
 +	struct work_struct u60_rx_pool_work;
 +	bool u60_rx_works_ready;
++	/* U60_DP_REO_HARDENING_FIELDS */
++	struct ath12k_u60_rx_pressure u60_rx_pressure;
 +	spinlock_t u60_reo_quar_lock;
 +	struct list_head u60_reo_quar_list;
++	struct delayed_work u60_reo_reap_work;
 +	u32 u60_reo_quar_cnt;
++	u32 u60_reo_peak;
++	u32 u60_reo_early;
++	u32 u60_reo_early_held;
++	atomic_t u60_reo_alloc_fail;
 +	atomic_t u60_peer_del_inflight;
 +	unsigned long u60_reo_hold_until;
  	enum ath12k_htc_ep_id eid;
  	struct completion htt_tgt_version_received;
  	u8 htt_tgt_ver_major;
-@@ -749,4 +764,26 @@
+@@ -727,6 +760,8 @@
+ }
+ 
+ void ath12k_dp_vdev_tx_attach(struct ath12k *ar, struct ath12k_link_vif *arvif);
++/* U60_ATH12K_DP_H_VDEV_TX_REFRESH */
++void ath12k_dp_u60_vdev_tx_refresh(struct ath12k *ar, struct ath12k_link_vif *arvif);
+ void ath12k_dp_partner_cc_init(struct ath12k_base *ab);
+ int ath12k_dp_pdev_alloc(struct ath12k_base *ab);
+ void ath12k_dp_pdev_pre_alloc(struct ath12k *ar);
+@@ -749,4 +784,33 @@
  struct ath12k_tx_desc_info *ath12k_dp_get_tx_desc(struct ath12k_dp *dp,
  						  u32 desc_id);
  void ath12k_dp_reoq_lut_addr_reset(struct ath12k_dp *dp);
@@ -4415,6 +4619,7 @@
 +void ath12k_u60_wdi3_unmap_reo3(struct ath12k_base *ab);
 +int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab);
 +void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab);
++u32 ath12k_u60_wdi3_rx_buf2_sample(struct ath12k_dp *dp, bool *active_valid);
 +u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp);
 +void ath12k_u60_wdi3_on_vdev_start(struct ath12k_link_vif *arvif, bool restart);
 +void ath12k_u60_wdi3_on_vdev_delete(struct ath12k_link_vif *arvif);
@@ -4424,11 +4629,111 @@
 +				  struct ieee80211_sta *sta,
 +				  enum ieee80211_sta_state old_state,
 +				  enum ieee80211_sta_state new_state);
++/* U60_DP_DBS_SCAN_PROTOS */
++void ath12k_u60_ensure_dbs_for_cross_band_scan(struct ath12k *ar,
++					       int n_channels,
++					       struct ieee80211_channel **chan_list);
++void ath12k_u60_prepare_single_mac_320mhz(struct ath12k_link_vif *arvif,
++					  const struct cfg80211_chan_def *chandef);
 +
  #endif
+--- a/drivers/net/wireless/ath/ath12k/dp_cmn.h
++++ b/drivers/net/wireless/ath/ath12k/dp_cmn.h
+@@ -80,6 +80,8 @@
+ 	u64 tx_duration;
+ 	u8 rssi_comb;
+ 	s8 signal_avg;
++	/* U60_ATH12K_RATE_INFO_LAST_TX_JIFFIES */
++	unsigned long u60_last_tx_jiffies;
+ };
+ 
+ static inline struct ath12k_dp_link_vif *
 --- a/drivers/net/wireless/ath/ath12k/dp_htt.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_htt.c
-@@ -743,6 +743,10 @@
+@@ -183,6 +183,29 @@
+ 	return 0;
+ }
+ 
++/* U60_ATH12K_HTT_2G_PHYMODE_HELPER */
++static inline bool ath12k_u60_wmi_phy_mode_is_2g(u16 phy_mode)
++{
++	switch (phy_mode) {
++	case MODE_11G:
++	case MODE_11B:
++	case MODE_11GONLY:
++	case MODE_11NG_HT20:
++	case MODE_11NG_HT40:
++	case MODE_11AC_VHT20_2G:
++	case MODE_11AC_VHT40_2G:
++	case MODE_11AC_VHT80_2G:
++	case MODE_11AX_HE20_2G:
++	case MODE_11AX_HE40_2G:
++	case MODE_11AX_HE80_2G:
++	case MODE_11BE_EHT20_2G:
++	case MODE_11BE_EHT40_2G:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static void
+ ath12k_update_per_peer_tx_stats(struct ath12k_pdev_dp *dp_pdev,
+ 				struct htt_ppdu_stats *ppdu_stats, u8 user)
+@@ -337,9 +360,18 @@
+ 	peer->txrate.nss = nss;
+ 	peer->tx_duration += tx_duration;
+ 	memcpy(&peer->last_txrate, &peer->txrate, sizeof(struct rate_info));
++	/* U60_ATH12K_HTT_PPDU_RECLAIM_DORMANT_2G */
++	peer->u60_last_tx_jiffies = jiffies;
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
++	if (ath12k_u60_wmi_phy_mode_is_2g(le16_to_cpu(common->phy_mode)))
++		ath12k_mac_u60_notify_mlo_2g_ppdu_peerid(dp_pdev,
++							 usr_stats->peer_id);
++	else
++		ath12k_mac_u60_notify_dormant_2g_peer(dp_pdev, peer,
++						      usr_stats->peer_id);
++
+ 	/* PPDU stats reported for mgmt packet doesn't have valid tx bytes.
+ 	 * So skip peer stats update for mgmt packets.
+ 	 */
+@@ -528,7 +560,32 @@
+ 		}
+ 	}
+ 
+-	spin_unlock_bh(&dp_pdev->ppdu_list_lock);
++	/* U60_ATH12K_HTT_PULL_PPDU_IMMEDIATE_RECLAIM */
++	{
++		u16 u60_pids[4];
++		u16 u60_phymode =
++			le16_to_cpu(ppdu_info->ppdu_stats.common.phy_mode);
++		bool u60_is_2g = ath12k_u60_wmi_phy_mode_is_2g(u60_phymode);
++		u8 u60_npids = 0, u60_idx;
++
++		for (i = 0; i < HTT_PPDU_STATS_MAX_USERS - 1 &&
++		     u60_npids < ARRAY_SIZE(u60_pids); i++) {
++			if (!ppdu_info->ppdu_stats.user_stats[i].is_valid_peer_id)
++				break;
++			u60_pids[u60_npids++] =
++				ppdu_info->ppdu_stats.user_stats[i].peer_id;
++		}
++		spin_unlock_bh(&dp_pdev->ppdu_list_lock);
++
++		for (u60_idx = 0; u60_idx < u60_npids; u60_idx++) {
++			if (u60_is_2g)
++				ath12k_mac_u60_notify_mlo_2g_ppdu_peerid(
++					dp_pdev, u60_pids[u60_idx]);
++			else
++				ath12k_mac_u60_notify_dormant_2g_peerid(
++					dp_pdev, u60_pids[u60_idx]);
++		}
++	}
+ 
+ exit:
+ 	rcu_read_unlock();
+@@ -743,6 +800,10 @@
  			if (ring_id == HAL_SRNG_SW2RXDMA_BUF0) {
  				*htt_ring_id = HTT_HOST1_TO_FW_RXBUF_RING;
  				*htt_ring_type = HTT_SW_TO_SW_RING;
@@ -4469,7 +4774,51 @@
  		return;
 --- a/drivers/net/wireless/ath/ath12k/dp_peer.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
-@@ -594,7 +594,7 @@
+@@ -447,6 +447,43 @@
+ 	if (!dp_peer)
+ 		return NULL;
+ 
++	/* U60_ATH12K_DP_LINK_PEER_FIND_EXACT_PEERID */
++	/* On single_pdev_only chips (WCN7850/WCN7851), all MLO links share
++	 * dp_pdev->hw_link_id == 0, so dp_peer->hw_links[0] only reflects the
++	 * last assigned link. Match the exact physical link_peer->peer_id when
++	 * peer_id is a link peer ID, or prefer the active high-band link in
++	 * u60_t2lm_link_map when peer_id is an ML peer ID.
++	 */
++	if (!(peer_id & ATH12K_PEER_ML_ID_VALID)) {
++		struct ath12k_dp_link_peer *cand;
++		unsigned long links_map = READ_ONCE(dp_peer->link_peers_map);
++		int i;
++
++		link_id = dp_peer->hw_links[dp_pdev->hw_link_id];
++		cand = rcu_dereference(dp_peer->link_peers[link_id]);
++		if (cand && cand->peer_id == peer_id)
++			return cand;
++
++		for_each_set_bit(i, &links_map, ATH12K_NUM_MAX_LINKS) {
++			cand = rcu_dereference(dp_peer->link_peers[i]);
++			if (cand && cand->peer_id == peer_id)
++				return cand;
++		}
++	} else if (dp_peer->is_mlo && dp_peer->sta) {
++		struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(dp_peer->sta);
++		u16 t2lm_map = READ_ONCE(ahsta->u60_t2lm_link_map) &
++			       READ_ONCE(dp_peer->link_peers_map);
++
++		if (READ_ONCE(ahsta->u60_t2lm_pinned) && t2lm_map) {
++			u8 hi_lid = __ffs(t2lm_map);
++			struct ath12k_dp_link_peer *hi_peer =
++				rcu_dereference(dp_peer->link_peers[hi_lid]);
++
++			if (hi_peer)
++				return hi_peer;
++		}
++	}
++
+ 	link_id = dp_peer->hw_links[dp_pdev->hw_link_id];
+ 
+ 	return rcu_dereference(dp_peer->link_peers[link_id]);
+@@ -594,7 +631,7 @@
  	 * already present
  	 */
  	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
@@ -4478,7 +4827,7 @@
  		ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
  
  	ret = ath12k_dp_link_peer_rhash_add(dp, peer);
-@@ -653,7 +653,7 @@
+@@ -653,7 +690,7 @@
  
  	/* To handle roaming and split phy scenario */
  	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
@@ -4487,6 +4836,44 @@
  		ath12k_dp_link_peer_rhash_delete(dp, peer);
  
  	spin_unlock_bh(&dp->dp_lock);
+@@ -681,8 +718,9 @@
+ 	info->txrate.bw = link_peer->txrate.bw;
+ 	info->txrate.he_gi = link_peer->txrate.he_gi;
+ 	info->txrate.he_dcm = link_peer->txrate.he_dcm;
+-	info->txrate.he_ru_alloc = link_peer->txrate.he_ru_alloc;
+-	info->txrate.flags = link_peer->txrate.flags;
++	/* U60_ATH12K_COPY_FULL_TXRATE_AND_JIFFIES */
++	info->txrate = link_peer->txrate;
++	info->u60_last_tx_jiffies = link_peer->u60_last_tx_jiffies;
+ 	info->rssi_comb = link_peer->rssi_comb;
+ 	info->signal_avg = ewma_avg_rssi_read(&link_peer->avg_rssi);
+ }
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -107,6 +107,8 @@
+ 	/* link stats */
+ 	struct rate_info txrate;
+ 	struct rate_info last_txrate;
++	/* U60_ATH12K_LINK_PEER_LAST_TX_JIFFIES */
++	unsigned long u60_last_tx_jiffies;
+ 	u64 rx_duration;
+ 	u64 tx_duration;
+ 	u8 rssi_comb;
+@@ -180,6 +182,14 @@
+ 						     u16 peer_id);
+ struct ath12k_dp_link_peer *
+ ath12k_dp_link_peer_find_by_peerid(struct ath12k_pdev_dp *dp_pdev, u16 peer_id);
++/* U60_ATH12K_NOTIFY_DORMANT_2G_DECL */
++void ath12k_mac_u60_notify_dormant_2g_peer(struct ath12k_pdev_dp *dp_pdev,
++					   struct ath12k_dp_link_peer *peer,
++					   u16 raw_peer_id);
++void ath12k_mac_u60_notify_dormant_2g_peerid(struct ath12k_pdev_dp *dp_pdev,
++					     u16 raw_peer_id);
++void ath12k_mac_u60_notify_mlo_2g_ppdu_peerid(struct ath12k_pdev_dp *dp_pdev,
++					      u16 raw_peer_id);
+ void ath12k_dp_link_peer_free(struct ath12k_dp_link_peer *peer);
+ int ath12k_dp_peer_fixup_peer_id(struct ath12k_base *ab, const u8 *peer_addr,
+ 				 u16 peer_id);
 --- a/drivers/net/wireless/ath/ath12k/dp_rx.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
 @@ -7,6 +7,7 @@
@@ -4497,7 +4884,7 @@
  #include <linux/skbuff.h>
  #include "core.h"
  #include "debug.h"
-@@ -68,6 +69,134 @@
+@@ -68,6 +69,201 @@
  	spin_unlock_bh(&dp->rx_desc_lock);
  }
  
@@ -4579,6 +4966,55 @@
 +};
 +module_param_cb(u60_rx_stats, &ath12k_u60_rx_stats_ops, NULL, 0444);
 +
++/* U60_DP_RX_PRESSURE_MODPARAM */
++static int ath12k_u60_rx_pressure_get(char *buf, const struct kernel_param *kp)
++{
++	struct ath12k_u60_rx_pressure p = {};
++	u32 depth = 0, peak = 0, early = 0, held = 0, failed = 0;
++	u32 pending = 0, active = 0;
++	struct ath12k_dp *dp;
++	struct hal_srng *srng;
++
++	spin_lock_bh(&ath12k_u60_stats_dp_lock);
++	dp = ath12k_u60_primary_dp;
++	if (dp && dp->hal) {
++		srng = &dp->hal->srng_list[dp->rx_refill_buf_ring.refill_buf_ring.ring_id];
++		spin_lock(&srng->lock);
++		p = dp->u60_rx_pressure;
++		spin_unlock(&srng->lock);
++
++		spin_lock(&dp->reo_rxq_flush_lock);
++		pending = dp->reo_cmd_cache_flush_count;
++		spin_unlock(&dp->reo_rxq_flush_lock);
++
++		spin_lock(&dp->u60_reo_quar_lock);
++		active = atomic_read(&dp->u60_peer_del_inflight) > 0 ||
++			 (dp->u60_reo_hold_until &&
++			  time_before(jiffies, dp->u60_reo_hold_until));
++		depth = dp->u60_reo_quar_cnt;
++		peak = dp->u60_reo_peak;
++		early = dp->u60_reo_early;
++		held = dp->u60_reo_early_held;
++		failed = atomic_read(&dp->u60_reo_alloc_fail);
++		spin_unlock(&dp->u60_reo_quar_lock);
++	}
++	spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++
++	return sysfs_emit(buf,
++			  "refill_samples=%llu buf0_min=%u buf2_min=%u buf0_zero=%llu "
++			  "buf2_zero=%llu buf0_masked_low=%llu reo_depth=%u reo_peak=%u "
++			  "reo_early=%u reo_early_held=%u reo_alloc_fail=%u "
++			  "reo_cache_pending=%u reo_hold_active=%u\n",
++			  p.samples, p.buf0_min, p.buf2_min, p.buf0_zero,
++			  p.buf2_zero, p.masked_low, depth, peak, early, held, failed,
++			  pending, active);
++}
++
++static const struct kernel_param_ops ath12k_u60_rx_pressure_ops = {
++	.get = ath12k_u60_rx_pressure_get,
++};
++module_param_cb(u60_rx_pressure, &ath12k_u60_rx_pressure_ops, NULL, 0444);
++
 +static void ath12k_u60_rx_pool_fill(struct ath12k_dp *dp)
 +{
 +	struct ath12k_base *ab = dp->ab;
@@ -4629,10 +5065,28 @@
 +	ath12k_u60_rx_pool_fill(dp);
 +}
 +
++/* U60_DP_RX_PRESSURE_RECORD_FN */
++/* Sample refill opportunities, not time or hardware starvation events.
++ * The main RX SRNG lock serializes writers and snapshot readers.
++ */
++static void ath12k_u60_rx_pressure_record(struct ath12k_u60_rx_pressure *p,
++					  u32 buf0, u32 buf2)
++{
++	if (!p->samples || buf0 < p->buf0_min)
++		p->buf0_min = buf0;
++	if (!p->samples || buf2 < p->buf2_min)
++		p->buf2_min = buf2;
++	p->samples++;
++	p->buf0_zero += !buf0;
++	p->buf2_zero += !buf2;
++	if (buf0 < U60_RX_SPARE_LOW && buf0 + buf2 >= U60_RX_SPARE_LOW)
++		p->masked_low++;
++}
++
  /* Returns number of Rx buffers replenished */
  int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
  				struct dp_rxdma_ring *rx_ring,
-@@ -80,12 +209,23 @@
+@@ -80,12 +276,23 @@
  	struct sk_buff *skb;
  	int num_free;
  	int num_remain;
@@ -4657,7 +5111,7 @@
  
  	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
  
-@@ -94,30 +234,116 @@
+@@ -94,30 +301,126 @@
  	ath12k_hal_srng_access_begin(ab, srng);
  
  	num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
@@ -4668,12 +5122,22 @@
 +	if (is_main_rx) {
 +		int ring_cap = max_t(int, (int)srng->num_entries - 1, 0);
 +		int buf0_used = max_t(int, ring_cap - num_free, 0);
-+		int buf2_used = (int)ath12k_u60_wdi3_rx_buf2_queued(dp);
++		/* U60_DP_RX_PRESSURE_SAMPLE */
++		bool active_valid;
++		int buf2_used = ath12k_u60_wdi3_rx_buf2_sample(dp, &active_valid);
 +		int conserve_target = 0;
 +		int spare_add = 0;
 +
 +		rings_ready = buf0_used + buf2_used;
 +		works_ready = READ_ONCE(dp->u60_rx_works_ready);
++		if (works_ready && active_valid && num_free >= 0 &&
++		    num_free <= ring_cap && srng->entry_size &&
++		    !(srng->u.src_ring.hp % srng->entry_size) &&
++		    !(srng->u.src_ring.cached_tp % srng->entry_size) &&
++		    srng->u.src_ring.hp < srng->ring_size &&
++		    srng->u.src_ring.cached_tp < srng->ring_size)
++			ath12k_u60_rx_pressure_record(&dp->u60_rx_pressure,
++						      buf0_used, buf2_used);
 +		prior_def = atomic_xchg(&dp->u60_rx_refill_deficit, 0);
 +		cur_hydrated = max_t(int,
 +				     atomic_read(&dp->u60_rx_hydrated) - caller_req,
@@ -4780,7 +5244,7 @@
  
  		if (!IS_ALIGNED((unsigned long)skb->data,
  				DP_RX_BUFFER_ALIGN_SIZE)) {
-@@ -132,6 +358,14 @@
+@@ -132,6 +435,14 @@
  		if (dma_mapping_error(dp->dev, paddr))
  			goto fail_free_skb;
  
@@ -4795,7 +5259,7 @@
  		rx_desc = list_first_entry_or_null(used_list,
  						   struct ath12k_rx_desc_info,
  						   list);
-@@ -157,6 +391,11 @@
+@@ -157,6 +468,11 @@
  	goto out;
  
  fail_dma_unmap:
@@ -4807,7 +5271,7 @@
  	dma_unmap_single(dp->dev, paddr, skb->len + skb_tailroom(skb),
  			 DMA_FROM_DEVICE);
  fail_free_skb:
-@@ -167,6 +406,46 @@
+@@ -167,6 +483,46 @@
  	if (!list_empty(used_list))
  		ath12k_dp_rx_enqueue_free(dp, used_list);
  
@@ -4854,7 +5318,7 @@
  	spin_unlock_bh(&srng->lock);
  
  	return req_entries - num_remain;
-@@ -298,6 +577,8 @@
+@@ -298,6 +654,8 @@
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
  	int i;
  
@@ -4863,7 +5327,7 @@
  	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
  		ath12k_dp_srng_cleanup(ab, &dp->reo_dst_ring[i]);
  }
-@@ -364,6 +645,16 @@
+@@ -364,6 +722,16 @@
  }
  EXPORT_SYMBOL(ath12k_dp_init_rx_tid_rxq);
  
@@ -4880,10 +5344,25 @@
  static void ath12k_dp_rx_tid_cleanup(struct ath12k_base *ab,
  				     struct ath12k_reoq_buf *tid_qbuf)
  {
-@@ -375,6 +666,83 @@
+@@ -375,6 +743,129 @@
  	}
  }
  
++/* U60_REO_QUAR_HARDENED_DRAIN_AND_REAP */
++/* Only use the timer to revisit the list. The drain rechecks all holds
++ * under the lock, including new peer deletes since the work was queued.
++ */
++static unsigned long ath12k_u60_reo_reap_delay(unsigned long now,
++					       unsigned long expiry,
++					       unsigned long hold, bool busy)
++{
++	if (hold && time_after(hold, expiry))
++		expiry = hold;
++	if (time_after(expiry, now))
++		return expiry - now;
++	return busy ? HZ : 1;
++}
++
 +static void ath12k_u60_reo_quarantine_drain(struct ath12k_base *ab, bool force)
 +{
 +	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
@@ -4894,20 +5373,37 @@
 +	if (!dp || !dp->u60_reo_quar_list.next)
 +		return;
 +
-+	hold_active = !force &&
-+		      (atomic_read(&dp->u60_peer_del_inflight) > 0 ||
-+		       (READ_ONCE(dp->u60_reo_hold_until) &&
-+			time_before(jiffies, READ_ONCE(dp->u60_reo_hold_until))));
-+
 +	spin_lock_bh(&dp->u60_reo_quar_lock);
++	hold_active = atomic_read(&dp->u60_peer_del_inflight) > 0 ||
++		      (dp->u60_reo_hold_until &&
++		       time_before(jiffies, dp->u60_reo_hold_until));
++
 +	list_for_each_entry_safe(q, tmp, &dp->u60_reo_quar_list, list) {
-+		if (!force &&
-+		    dp->u60_reo_quar_cnt <= U60_REO_QUAR_MAX_ENTRIES &&
-+		    (hold_active || time_before(jiffies, q->free_after)))
-+			continue;
++		if (!force && (hold_active || time_before(jiffies, q->free_after))) {
++			if (dp->u60_reo_quar_cnt <= U60_REO_QUAR_MAX_ENTRIES)
++				continue;
++			/* Preserve the existing hard cap, but count premature evictions. */
++			dp->u60_reo_early++;
++			if (hold_active)
++				dp->u60_reo_early_held++;
++		}
 +		list_move_tail(&q->list, &to_free);
 +		if (dp->u60_reo_quar_cnt)
 +			dp->u60_reo_quar_cnt--;
++	}
++	/* Do not require a new teardown to release expired descriptors.
++	 * queue_delayed_work leaves an earlier pending wakeup intact.
++	 */
++	if (!force && READ_ONCE(dp->u60_rx_works_ready) &&
++	    !list_empty(&dp->u60_reo_quar_list)) {
++		unsigned long delay;
++
++		q = list_first_entry(&dp->u60_reo_quar_list,
++				     struct ath12k_u60_reo_quar_elem, list);
++		delay = ath12k_u60_reo_reap_delay(jiffies, q->free_after,
++						dp->u60_reo_hold_until,
++						atomic_read(&dp->u60_peer_del_inflight) > 0);
++		queue_delayed_work(system_wq, &dp->u60_reo_reap_work, delay);
 +	}
 +	spin_unlock_bh(&dp->u60_reo_quar_lock);
 +
@@ -4919,6 +5415,16 @@
 +	}
 +}
 +
++static void ath12k_u60_reo_reap_work_fn(struct work_struct *work)
++{
++	struct ath12k_dp *dp = container_of(to_delayed_work(work),
++					    struct ath12k_dp, u60_reo_reap_work);
++
++	if (READ_ONCE(dp->u60_rx_works_ready) &&
++	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &dp->ab->dev_flags))
++		ath12k_u60_reo_quarantine_drain(dp->ab, false);
++}
++
 +static void ath12k_u60_reo_tid_defer_cleanup(struct ath12k_base *ab,
 +					     struct ath12k_reoq_buf *tid_qbuf)
 +{
@@ -4928,10 +5434,12 @@
 +	if (!tid_qbuf || !tid_qbuf->vaddr)
 +		return;
 +
-+	/* Zero VLD=0 and all BA queue words in DDR before any unmap or quarantine */
-+	memset(tid_qbuf->vaddr, 0, tid_qbuf->size);
++	/* The mapping starts at the aligned descriptor, not the kfree base. */
++	dma_sync_single_for_cpu(ab->dev, tid_qbuf->paddr_aligned,
++				tid_qbuf->size, DMA_BIDIRECTIONAL);
++	memset(PTR_ALIGN(tid_qbuf->vaddr, HAL_LINK_DESC_ALIGN), 0, tid_qbuf->size);
 +	dma_sync_single_for_device(ab->dev, tid_qbuf->paddr_aligned,
-+				   tid_qbuf->size, DMA_TO_DEVICE);
++				   tid_qbuf->size, DMA_BIDIRECTIONAL);
 +
 +	if (ab->hw_params->reoq_lut_support ||
 +	    !dp || !READ_ONCE(dp->u60_rx_works_ready) ||
@@ -4944,6 +5452,7 @@
 +
 +	q = kzalloc(sizeof(*q), GFP_ATOMIC);
 +	if (!q) {
++		atomic_inc(&dp->u60_reo_alloc_fail);
 +		ath12k_dp_rx_tid_cleanup(ab, tid_qbuf);
 +		return;
 +	}
@@ -4955,6 +5464,7 @@
 +	spin_lock_bh(&dp->u60_reo_quar_lock);
 +	list_add_tail(&q->list, &dp->u60_reo_quar_list);
 +	dp->u60_reo_quar_cnt++;
++	dp->u60_reo_peak = max(dp->u60_reo_peak, dp->u60_reo_quar_cnt);
 +	spin_unlock_bh(&dp->u60_reo_quar_lock);
 +	atomic64_inc(&ath12k_u60_reo_quar_queued);
 +
@@ -4964,7 +5474,7 @@
  void ath12k_dp_rx_reo_cmd_list_cleanup(struct ath12k_base *ab)
  {
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
-@@ -405,6 +773,8 @@
+@@ -405,6 +896,8 @@
  		kfree(cmd);
  	}
  	spin_unlock_bh(&dp->reo_cmd_lock);
@@ -4973,7 +5483,7 @@
  }
  
  void ath12k_dp_reo_cmd_free(struct ath12k_dp *dp, void *ctx,
-@@ -416,7 +786,7 @@
+@@ -416,7 +909,7 @@
  		ath12k_warn(dp->ab, "failed to flush rx tid hw desc, tid %d status %d\n",
  			    rx_tid->tid, status);
  
@@ -4982,7 +5492,7 @@
  }
  EXPORT_SYMBOL(ath12k_dp_reo_cmd_free);
  
-@@ -457,13 +827,13 @@
+@@ -457,13 +950,13 @@
  	struct ath12k_dp_rx_tid_rxq *rx_tid = ctx;
  	struct ath12k_dp_rx_reo_cache_flush_elem *elem, *tmp;
  
@@ -4998,7 +5508,7 @@
  	}
  
  	/* Retry the HAL_REO_CMD_UPDATE_RX_QUEUE command for entries
-@@ -511,7 +881,8 @@
+@@ -511,7 +1004,8 @@
  
  	return;
  free_desc:
@@ -5008,7 +5518,7 @@
  }
  EXPORT_SYMBOL(ath12k_dp_rx_tid_del_func);
  
-@@ -1190,6 +1561,18 @@
+@@ -1190,6 +1684,18 @@
  		rx_info->rx_status->flag |= RX_FLAG_8023;
  		break;
  	case DP_RX_DECAP_TYPE_8023:
@@ -5027,22 +5537,74 @@
  		/*
  		 * Note that ethernet decap format indicates that the decapped
  		 * packet is either Ethernet 2 (DIX)  or 802.3 (uses SNAP/LLC).
-@@ -1596,6 +1979,22 @@
+@@ -1216,8 +1722,12 @@
+ 
+ 	peer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+ 
+-	if (peer)
++	/* U60_ATH12K_DP_RX_RECLAIM_DORMANT_2G */
++	if (peer) {
++		ath12k_mac_u60_notify_dormant_2g_peer(dp_pdev, peer,
++						      rxcb->peer_id);
+ 		return peer;
++	}
+ 
+ 	if (rx_info->addr2_present)
+ 		peer = ath12k_dp_link_peer_find_by_addr(dp, rx_info->addr2);
+@@ -1385,9 +1895,20 @@
+ 	bool is_mcbc = rxcb->is_mcbc;
+ 
+ 	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++	/* U60_ATH12K_DP_RX_DELIVER_RECLAIM_DORMANT_2G */
++	ath12k_mac_u60_notify_dormant_2g_peerid(dp_pdev, rxcb->peer_id);
+ 
+ 	pubsta = peer ? peer->sta : NULL;
+ 
++	/* U60_ATH12K_DP_RX_CACHE_MLD_CAPA */
++	if (!(status->flag & RX_FLAG_8023) && msdu->len >= 28) {
++		const struct ieee80211_hdr *rhdr = (const void *)msdu->data;
++
++		if (ieee80211_is_assoc_req(rhdr->frame_control) ||
++		    ieee80211_is_reassoc_req(rhdr->frame_control))
++			ath12k_u60_cache_assoc_req_mld_capa(msdu);
++	}
++
+ 	status->link_valid = 0;
+ 	if (pubsta && pubsta->valid_links)
+ 		ath12k_hw_set_rx_link_id(dp->hw_params, peer, rxcb, status);
+@@ -1590,12 +2111,39 @@
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_h_get_pn);
+ 
++/* U60_DP_RX_STOP_HELPER */
++void ath12k_dp_rx_stop_u60(struct ath12k_dp *dp)
++{
++	/* Serialize the last sysfs reader with WDI3 ring teardown. */
++	spin_lock_bh(&ath12k_u60_stats_dp_lock);
++	if (ath12k_u60_primary_dp == dp)
++		ath12k_u60_primary_dp = NULL;
++	spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++
++	if (READ_ONCE(dp->u60_rx_works_ready)) {
++		WRITE_ONCE(dp->u60_rx_works_ready, false);
++		/* Both workers can queue more work. Block requeue until RX init. */
++		disable_work_sync(&dp->u60_rx_pool_work);
++		disable_delayed_work_sync(&dp->u60_rx_refill_work);
++		disable_delayed_work_sync(&dp->u60_reo_reap_work);
++	}
++}
++
+ void ath12k_dp_rx_free(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
  	struct dp_srng *srng;
  	int i;
  
 +	/* U60_DP_RX_WORKS_STOP */
 +	/* U60_DP_RX_HYDRATE_LIFECYCLE_STOP */
-+	spin_lock_bh(&ath12k_u60_stats_dp_lock);
-+	if (ath12k_u60_primary_dp == dp)
-+		ath12k_u60_primary_dp = NULL;
-+	spin_unlock_bh(&ath12k_u60_stats_dp_lock);
++	/* Also handles partial allocation and error unwind. */
++	ath12k_dp_rx_stop_u60(dp);
 +	atomic_set(&dp->u60_rx_hydrated, 0);
-+	if (READ_ONCE(dp->u60_rx_works_ready)) {
-+		WRITE_ONCE(dp->u60_rx_works_ready, false);
-+		cancel_work_sync(&dp->u60_rx_pool_work);
-+		cancel_delayed_work_sync(&dp->u60_rx_refill_work);
-+	}
 +	if (dp->u60_rx_skb_pool.next)
 +		skb_queue_purge(&dp->u60_rx_skb_pool);
 +	ath12k_u60_reo_quarantine_drain(ab, true);
@@ -5050,7 +5612,7 @@
  	ath12k_dp_srng_cleanup(ab, &dp->rx_refill_buf_ring.refill_buf_ring);
  
  	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
-@@ -1691,6 +2090,18 @@
+@@ -1691,6 +2239,18 @@
  		return ret;
  	}
  
@@ -5069,7 +5631,7 @@
  	return 0;
  }
  
-@@ -1705,6 +2116,20 @@
+@@ -1705,6 +2265,27 @@
  	idr_init(&dp->rxdma_mon_buf_ring.bufs_idr);
  	spin_lock_init(&dp->rxdma_mon_buf_ring.idr_lock);
  
@@ -5080,9 +5642,16 @@
 +	skb_queue_head_init(&dp->u60_rx_skb_pool);
 +	INIT_WORK(&dp->u60_rx_pool_work, ath12k_u60_rx_pool_work_fn);
 +	INIT_DELAYED_WORK(&dp->u60_rx_refill_work, ath12k_u60_rx_refill_work_fn);
++	/* U60_DP_RX_REO_HARDENING_INIT */
++	INIT_DELAYED_WORK(&dp->u60_reo_reap_work, ath12k_u60_reo_reap_work_fn);
 +	spin_lock_init(&dp->u60_reo_quar_lock);
 +	INIT_LIST_HEAD(&dp->u60_reo_quar_list);
 +	dp->u60_reo_quar_cnt = 0;
++	memset(&dp->u60_rx_pressure, 0, sizeof(dp->u60_rx_pressure));
++	dp->u60_reo_peak = 0;
++	dp->u60_reo_early = 0;
++	dp->u60_reo_early_held = 0;
++	atomic_set(&dp->u60_reo_alloc_fail, 0);
 +	atomic_set(&dp->u60_peer_del_inflight, 0);
 +	dp->u60_reo_hold_until = 0;
 +	WRITE_ONCE(dp->u60_rx_works_ready, false);
@@ -5090,7 +5659,7 @@
  	ret = ath12k_dp_srng_setup(ab,
  				   &dp->rx_refill_buf_ring.refill_buf_ring,
  				   HAL_RXDMA_BUF, 0, 0,
-@@ -1772,6 +2197,19 @@
+@@ -1772,6 +2353,19 @@
  		return ret;
  	}
  
@@ -5122,6 +5691,14 @@
  
  enum ath12k_dp_rx_decap_type {
  	DP_RX_DECAP_TYPE_RAW,
+@@ -224,6 +225,7 @@
+ void ath12k_dp_rx_pdev_reo_cleanup(struct ath12k_base *ab);
+ int ath12k_dp_rx_htt_setup(struct ath12k_base *ab);
+ int ath12k_dp_rx_alloc(struct ath12k_base *ab);
++void ath12k_dp_rx_stop_u60(struct ath12k_dp *dp);
+ void ath12k_dp_rx_free(struct ath12k_base *ab);
+ int ath12k_dp_rx_pdev_alloc(struct ath12k_base *ab, int pdev_idx);
+ void ath12k_dp_rx_pdev_free(struct ath12k_base *ab, int pdev_idx);
 --- a/drivers/net/wireless/ath/ath12k/dp_tx.c
 +++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
 @@ -35,6 +35,11 @@
@@ -5218,7 +5795,80 @@
  {
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
-@@ -1543,6 +1543,9 @@
+@@ -1044,6 +1044,10 @@
+ 	ar->txpower_scale = WMI_HOST_TP_SCALE_MAX;
+ }
+ 
++/* U60_ATH12K_SINGLE_PDEV_TXPOWER_RECALC */
++/* U60_ATH12K_SINGLE_PDEV_TXPOWER_RECALC_V2 */
++u32 ath12k_mac_u60_get_arvif_hw_link_id(struct ath12k_link_vif *arvif);
++
+ static int ath12k_mac_txpower_recalc(struct ath12k *ar)
+ {
+ 	struct ath12k_pdev *pdev = ar->pdev;
+@@ -1073,6 +1077,61 @@
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower to set in hw %d\n",
+ 		   txpower / 2);
+ 
++	/* U60_ATH12K_SINGLE_PDEV_TXPOWER_FW_PDEV */
++	if (ar->ab->hw_params->single_pdev_only) {
++		struct ath12k_base *ab = ar->ab;
++		int txp_2g = -1, txp_5g = -1;
++		int i;
++
++		list_for_each_entry(arvif, &ar->arvifs, list) {
++			u32 hwl;
++
++			if (arvif->txpower <= 0)
++				continue;
++			hwl = ath12k_mac_u60_get_arvif_hw_link_id(arvif);
++			for (i = 0; i < ab->fw_pdev_count; i++) {
++				if (ab->fw_pdev[i].hw_link_id != hwl)
++					continue;
++				if (ab->fw_pdev[i].supported_bands & WMI_HOST_WLAN_2GHZ_CAP)
++					txp_2g = (txp_2g == -1) ? arvif->txpower :
++						 min(txp_2g, arvif->txpower);
++				else
++					txp_5g = (txp_5g == -1) ? arvif->txpower :
++						 min(txp_5g, arvif->txpower);
++			}
++		}
++		if (txp_2g == -1)
++			txp_2g = txpower / 2;
++		if (txp_5g == -1)
++			txp_5g = txpower / 2;
++		txp_2g = min_t(u32, max_t(u32, ar->min_tx_power, txp_2g),
++			       ar->max_tx_power) * 2;
++		txp_5g = min_t(u32, max_t(u32, ar->min_tx_power, txp_5g),
++			       ar->max_tx_power) * 2;
++
++		for (i = 0; i < ab->fw_pdev_count; i++) {
++			u32 pid = ab->fw_pdev[i].pdev_id;
++
++			if ((ab->fw_pdev[i].supported_bands & WMI_HOST_WLAN_2GHZ_CAP) &&
++			    ar->txpower_limit_2g != txp_2g) {
++				param = WMI_PDEV_PARAM_TXPOWER_LIMIT2G;
++				ret = ath12k_wmi_pdev_set_param(ar, param, txp_2g, pid);
++				if (ret)
++					goto fail;
++				ar->txpower_limit_2g = txp_2g;
++			}
++			if ((ab->fw_pdev[i].supported_bands & WMI_HOST_WLAN_5GHZ_CAP) &&
++			    ar->txpower_limit_5g != txp_5g) {
++				param = WMI_PDEV_PARAM_TXPOWER_LIMIT5G;
++				ret = ath12k_wmi_pdev_set_param(ar, param, txp_5g, pid);
++				if (ret)
++					goto fail;
++				ar->txpower_limit_5g = txp_5g;
++			}
++		}
++		return 0;
++	}
++
+ 	if ((pdev->cap.supported_bands & WMI_HOST_WLAN_2GHZ_CAP) &&
+ 	    ar->txpower_limit_2g != txpower) {
+ 		param = WMI_PDEV_PARAM_TXPOWER_LIMIT2G;
+@@ -1543,6 +1602,9 @@
  	return ret;
  }
  
@@ -5228,7 +5878,7 @@
  int ath12k_mac_vdev_stop(struct ath12k_link_vif *arvif)
  {
  	struct ath12k_vif *ahvif = arvif->ahvif;
-@@ -1573,8 +1576,11 @@
+@@ -1573,8 +1635,11 @@
  	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "vdev %pM stopped, vdev_id %d\n",
  		   ahvif->vif->addr, arvif->vdev_id);
  
@@ -5242,18 +5892,22 @@
  		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "CAC Stopped for vdev %d\n",
  			   arvif->vdev_id);
  	}
-@@ -3101,6 +3107,69 @@
+@@ -3101,6 +3166,109 @@
  	return MODE_UNKNOWN;
  }
  
 +/* U60_ATH12K_GET_ARVIF_HW_LINK_ID */
-+static u32 ath12k_mac_u60_get_arvif_hw_link_id(struct ath12k_link_vif *arvif)
++/* U60_ATH12K_GET_ARVIF_HW_LINK_ID_V2 */
++/* U60_ATH12K_GET_ARVIF_HW_LINK_ID_V3 */
++u32 ath12k_mac_u60_get_arvif_hw_link_id(struct ath12k_link_vif *arvif)
 +{
 +	struct ath12k *ar = arvif ? arvif->ar : NULL;
 +	struct ath12k_base *ab = ar ? ar->ab : NULL;
 +	struct ieee80211_vif *vif;
 +	struct ieee80211_bss_conf *bss_conf = NULL;
 +	const struct ieee80211_channel *chan = NULL;
++	bool has_higher_highband = false;
++	u32 my_freq = 0;
 +	u32 need_band;
 +	int i;
 +
@@ -5270,12 +5924,48 @@
 +		bss_conf = &vif->bss_conf;
 +	if (bss_conf)
 +		chan = bss_conf->chanreq.oper.chan;
++	if (chan)
++		my_freq = chan->center_freq;
 +	need_band = (chan && chan->band == NL80211_BAND_2GHZ) ?
 +		    WMI_HOST_WLAN_2GHZ_CAP : WMI_HOST_WLAN_5GHZ_CAP;
++
++	if (chan && chan->band != NL80211_BAND_2GHZ && arvif->ahvif) {
++		unsigned long vlinks = vif->valid_links;
++		u8 lid;
++
++		for_each_set_bit(lid, &vlinks, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ieee80211_bss_conf *oconf;
++			const struct ieee80211_channel *ochan;
++
++			if (lid == arvif->link_id)
++				continue;
++			oconf = rcu_dereference(vif->link_conf[lid]);
++			ochan = oconf ? oconf->chanreq.oper.chan : NULL;
++			if (ochan && ochan->band != NL80211_BAND_2GHZ &&
++			    ochan->center_freq > my_freq) {
++				has_higher_highband = true;
++				break;
++			}
++		}
++	}
 +	rcu_read_unlock();
 +
 +	if (!chan)
 +		return ar->pdev->hw_link_id;
++
++	/* On WCN7850 hw_mode 5 (DBS_SBS_2x2):
++	 * - fw_pdev[0] (hw_link_id=0, pdev_id=1) has supported_bands=0x3 (2G|5G)
++	 * - fw_pdev[1] (hw_link_id=1, pdev_id=2) has supported_bands=0x2 (5G/6G 160MHz)
++	 * Always match the dedicated 5G/6G-only fw_pdev (hw_link_id=1) for 5G/6G
++	 * links unless this is the lower 5G link of a 5G+6G SBS pair.
++	 */
++	if (need_band == WMI_HOST_WLAN_5GHZ_CAP && !has_higher_highband) {
++		for (i = 0; i < ab->fw_pdev_count; i++) {
++			if ((ab->fw_pdev[i].supported_bands & WMI_HOST_WLAN_5GHZ_CAP) &&
++			    !(ab->fw_pdev[i].supported_bands & WMI_HOST_WLAN_2GHZ_CAP))
++				return ab->fw_pdev[i].hw_link_id;
++		}
++	}
 +
 +	for (i = 0; i < ab->fw_pdev_count; i++) {
 +		if (ab->fw_pdev[i].supported_bands & need_band)
@@ -5312,7 +6002,7 @@
  static enum wmi_phy_mode ath12k_mac_get_phymode_he(struct ath12k *ar,
  						   struct ieee80211_link_sta *link_sta)
  {
-@@ -3109,7 +3178,7 @@
+@@ -3109,7 +3277,7 @@
  		     IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)
  			return MODE_11AX_HE160;
  
@@ -5321,7 +6011,7 @@
  	}
  
  	if (link_sta->bandwidth == IEEE80211_STA_RX_BW_80)
-@@ -3132,15 +3201,15 @@
+@@ -3132,15 +3300,15 @@
  		    IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ)
  			return MODE_11BE_EHT320;
  
@@ -5340,7 +6030,7 @@
  	}
  
  	if (link_sta->bandwidth == IEEE80211_STA_RX_BW_80)
-@@ -3539,6 +3608,23 @@
+@@ -3539,6 +3707,23 @@
  
  	arg->peer_nss = min(link_sta->rx_nss, max_nss);
  
@@ -5364,7 +6054,16 @@
  	ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
  		   "mac eht peer %pM nss %d mcs cnt %d ru_punct_bitmap 0x%x\n",
  		   arsta->addr, arg->peer_nss, arg->peer_eht_mcs_count,
-@@ -3565,21 +3651,22 @@
+@@ -3558,28 +3743,30 @@
+ 	u8 link_id;
+ 	int i;
+ 
+-	if (!sta->mlo)
++	/* U60_ATH12K_PEER_ASSOC_ISOLATED_2G */
++	if (!sta->mlo || arsta->u60_mlo_dormant_fw_skip)
+ 		return;
+ 
+ 	if (ah->host_alloc_ml_id &&
  	    ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID)
  		return;
  
@@ -5395,7 +6094,16 @@
  	/*
  	 * WMI_MLO_PEER_ASSOC_PARAMS expects the raw ML peer ID without
  	 * the host-side ATH12K_PEER_ML_ID_VALID bookkeeping bit. For chips
-@@ -3611,12 +3698,17 @@
+@@ -3605,24 +3792,206 @@
+ 		arsta_p = rcu_dereference(ahsta->link[link_id]);
+ 		arvif = rcu_dereference(ahsta->ahvif->link[link_id]);
+ 
+-		if (arsta_p == arsta)
++		/* U60_ATH12K_PEER_ASSOC_SKIP_DORMANT_PARTNER */
++		if (!arsta_p || arsta_p == arsta || !arvif ||
++		    arsta_p->u60_mlo_dormant_fw_skip)
+ 			continue;
+ 
  		if (!arvif->is_started)
  			continue;
  
@@ -5417,17 +6125,240 @@
  		ml->num_partner_links++;
  
  		i++;
-@@ -4242,6 +4334,9 @@
+ 	}
+ 
+ 	rcu_read_unlock();
++
++	/* U60_WCN7850_SAP_EMLSR_DORMANT_2G_V13 */
++	/* U60_WCN7850_SAP_EMLSR_SVC_GATE_V2 */
++	/* On single_pdev_only (WCN7850/WCN7851) AP MLO:
++	 * 1) Always designate the high-band (5G/6G) link as ml->assoc_link in
++	 *    WMI_PEER_ASSOC (0x17d2ae0..0x17d2b0c -> 0x19051cc) so FW assigns
++	 *    PRIMARY_UMAC (0x9e01ffff, all 17 Downlink MLD TIDs) to 5G/6G even
++	 *    if the client initially sent AssocReq on 2.4 GHz.
++	 * 2) Populate the full 0x44 (68-byte) WCN7850/WCN7851 partner_info TLV
++	 *    (WMI_TAG_MLO_PARTNER_LINK_PARAMS_PEER_ASSOC = 0x3c8, verified at
++	 *    amss.bin 0x17d2580..0x17d26c0 and stock wlan.ko 0x3b4f30..0x3b5148)
++	 *    with SELF link as Entry #0 + PARTNER link(s) as Entry #1..N, and
++	 *    append per-peer WMI_TAG_MLO_PEER_TID_TO_LINK_MAP_INFO (0x43d)
++	 *    (0x17d3eb0..0x17d3f9c -> 0x1982144) ONLY on the 2.4 GHz link peer
++	 *    with link_mapping_bitmap = 0x0000 (default_map = false). Because
++	 *    WCN7851 wmi_pdev[0..1]->0xa4 == 0, sending 0x0000 on vdev 1 #0x64-
++	 *    pauses ONLY wal_peer_2g TIDs 0..7 while leaving wal_peer_5g 100%
++	 *    unpaused and keeping wal_peer_2g alive & awake in ds_mlo_peer.
++	 * 3) Force max_num_simultaneous_links = 1 and eml_cap = 0 in
++	 *    WMI_PEER_ASSOC so FW never assumes 2-radio STR or SAP EMLSR.
++	 */
++	if (ahsta->ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
++		struct ieee80211_vif *vif = ath12k_ahvif_to_vif(ahsta->ahvif);
++		struct wiphy *wiphy = ath12k_ar_to_hw(arsta->arvif->ar)->wiphy;
++		bool single_pdev = arsta->arvif->ar->ab->hw_params->single_pdev_only;
++		bool enforce_fw_lid = single_pdev &&
++				      ahsta->u60_fw_assoc_link_valid &&
++				      (ahsta->links_map &
++				       BIT(ahsta->u60_fw_assoc_link_id));
++		u8 fw_lid = enforce_fw_lid ? ahsta->u60_fw_assoc_link_id :
++					     ahsta->assoc_link_id;
++		unsigned long plinks = ahsta->links_map;
++		u32 saved_phymode = arg->peer_phymode;
++		struct cfg80211_chan_def sdef;
++		u16 max_simul;
++		u8 plid;
++		int pi = 0;
++
++		if (enforce_fw_lid)
++			ml->assoc_link = (arsta->link_id == fw_lid);
++
++		ml->u60_include_self_link = single_pdev && ml->enabled;
++		if (ml->u60_include_self_link) {
++			ml->u60_self_info.vdev_id = arsta->arvif->vdev_id;
++			ml->u60_self_info.ieee_link_id = arsta->link_id;
++			ether_addr_copy(ml->u60_self_info.ap_link_addr,
++					arsta->arvif->bssid);
++			ether_addr_copy(ml->u60_self_info.addr, arsta->addr);
++			ml->u60_self_info.phymode = saved_phymode;
++			if (!ath12k_mac_vif_link_chan(vif, arsta->arvif->link_id,
++						      &sdef) &&
++			    sdef.chan) {
++				ml->u60_self_info.mhz = sdef.chan->center_freq;
++				ml->u60_self_info.band_center_freq1 =
++					sdef.center_freq1;
++				ml->u60_self_info.band_center_freq2 =
++					sdef.center_freq2;
++			}
++		}
++
++		for_each_set_bit(plid, &plinks, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ath12k_link_sta *parsta;
++			struct ath12k_link_vif *parvif;
++			struct cfg80211_chan_def pdef;
++
++			if (pi >= ml->num_partner_links)
++				break;
++			parsta = wiphy_dereference(wiphy, ahsta->link[plid]);
++			parvif = wiphy_dereference(wiphy, ahsta->ahvif->link[plid]);
++			if (!parsta || parsta == arsta ||
++			    parsta->u60_mlo_dormant_fw_skip ||
++			    !parvif || !parvif->is_started)
++				continue;
++
++			if (enforce_fw_lid)
++				ml->partner_info[pi].assoc_link = (plid == fw_lid);
++			ml->partner_info[pi].ieee_link_id = plid;
++			ether_addr_copy(ml->partner_info[pi].ap_link_addr,
++					parvif->bssid);
++			ether_addr_copy(ml->partner_info[pi].addr, parsta->addr);
++			if (parvif->ar &&
++			    !ath12k_mac_vif_link_chan(vif, parvif->link_id, &pdef) &&
++			    pdef.chan) {
++				ml->partner_info[pi].mhz = pdef.chan->center_freq;
++				ml->partner_info[pi].band_center_freq1 =
++					pdef.center_freq1;
++				ml->partner_info[pi].band_center_freq2 =
++					pdef.center_freq2;
++				ath12k_peer_assoc_h_phymode(parvif->ar, parvif,
++							    parsta, arg);
++				ml->partner_info[pi].phymode = arg->peer_phymode;
++				arg->peer_phymode = saved_phymode;
++			}
++			pi++;
++		}
++
++		ml->u60_t2lm_send = false;
++		ml->u60_t2lm_default_map = true;
++		ml->u60_t2lm_hw_link_map = 0xffff;
++
++		if (single_pdev) {
++			struct ath12k_link_vif *hi_arvif = NULL;
++			unsigned long tlinks = ahsta->links_map;
++			bool have_hi = false, have_2g = false, this_is_2g = false;
++			int hi_rank = -1;
++			u8 hi_lid = 0, tlid;
++
++			for_each_set_bit(tlid, &tlinks, IEEE80211_MLD_MAX_NUM_LINKS) {
++				struct ath12k_link_vif *tvif =
++					wiphy_dereference(wiphy, ahsta->ahvif->link[tlid]);
++				struct ieee80211_bss_conf *tconf;
++				const struct ieee80211_channel *tchan;
++				int trank = 0;
++
++				if (!tvif || !tvif->is_created || !tvif->is_started ||
++				    !tvif->is_up || tvif->u60_cac_running ||
++				    tlid >= ARRAY_SIZE(vif->link_conf))
++					continue;
++				tconf = wiphy_dereference(wiphy, vif->link_conf[tlid]);
++				tchan = tconf ? tconf->chanreq.oper.chan : NULL;
++				if (!tchan)
++					continue;
++				if (tchan->band == NL80211_BAND_2GHZ) {
++					have_2g = true;
++					if (tlid == arsta->link_id)
++						this_is_2g = true;
++				} else if (tchan->band == NL80211_BAND_6GHZ) {
++					trank = 3;
++				} else if (tchan->band == NL80211_BAND_5GHZ) {
++					trank = 2;
++				}
++				if (trank > hi_rank) {
++					hi_rank = trank;
++					hi_lid = tlid;
++					hi_arvif = tvif;
++					have_hi = true;
++				}
++			}
++
++			if (have_hi && have_2g && hi_arvif) {
++				ahsta->u60_t2lm_pinned = true;
++				ahsta->u60_t2lm_link_map = BIT(hi_lid);
++				arsta->u60_wnm_sleep_pinned = this_is_2g;
++			} else {
++				arsta->u60_wnm_sleep_pinned = false;
++			}
++			max_simul = 1;
++		} else {
++			max_simul = ath12k_u60_lookup_mlo_max_simul_links(sta->addr,
++									 arsta->addr);
++			if (!max_simul)
++				max_simul = u16_get_bits(sta->eml_cap,
++							 IEEE80211_EML_CAP_EMLSR_SUPP) ?
++					    1 : min_t(u16, ml->num_partner_links + 1, 2);
++		}
++		ml->max_num_simultaneous_links = max_simul;
++
++		if (ml->num_partner_links == 0 || single_pdev ||
++		    !test_bit(312, arsta->arvif->ar->ab->wmi_ab.svc_map))
++			ml->eml_cap = 0;
++
++		ath12k_info(arsta->arvif->ar->ab,
++			    "u60_mlo: vdev %u peer %pM (mld %pM link %u fw_assoc=%d associd=%u) max_simul_links=%u fw_eml=0x%x partners=%u self=%d t2lm=%d/%d/0x%x\n",
++			    arsta->arvif->vdev_id, arsta->addr, sta->addr,
++			    arsta->link_id, ml->assoc_link, arg->peer_associd,
++			    ml->max_num_simultaneous_links,
++			    ml->eml_cap, ml->num_partner_links,
++			    ml->u60_include_self_link,
++			    ml->u60_t2lm_send, ml->u60_t2lm_default_map,
++			    ml->u60_t2lm_hw_link_map);
++	} else {
++		ml->max_num_simultaneous_links =
++			u16_get_bits(ml->eml_cap, IEEE80211_EML_CAP_EMLSR_SUPP) ?
++			1 : min_t(u16, ml->num_partner_links + 1, 2);
++	}
+ }
+ 
+ static void ath12k_peer_assoc_prepare(struct ath12k *ar,
+@@ -3639,17 +4008,23 @@
+ 	ath12k_peer_assoc_h_basic(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_crypto(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_rates(ar, arvif, arsta, arg);
++	/* U60_ATH12K_PEER_ASSOC_PHYMODE_FIRST */
++	ath12k_peer_assoc_h_phymode(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_ht(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_vht(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_he(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_he_6ghz(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_eht(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_qos(ar, arvif, arsta, arg);
+-	ath12k_peer_assoc_h_phymode(ar, arvif, arsta, arg);
+ 	ath12k_peer_assoc_h_smps(arsta, arg);
+ 	ath12k_peer_assoc_h_mlo(arsta, arg);
++	/* U60_ATH12K_MLO_160_DIAG_MODES */
++	/* U60_ATH12K_MLO_160_DIAG_MODES_CLEAN */
+ 
+ 	arsta->peer_nss = arg->peer_nss;
++	/* U60_ATH12K_PEER_ASSOC_COPY_DEFLINK_NSS */
++	if (arsta->ahsta->deflink.u60_mlo_dormant_fw_skip)
++		arsta->ahsta->deflink.peer_nss = arg->peer_nss;
+ 	/* TODO: amsdu_disable req? */
+ }
+ 
+@@ -4242,6 +4617,26 @@
  	wiphy_work_init(&arvif->bcn_tx_work, ath12k_mac_bcn_tx_work);
  
  	arvif->num_stations = 0;
 +	/* U60_ATH12K_INIT_ARVIF_MLO_RESET */
 +	arvif->u60_mlo_vdev_linked = false;
 +	arvif->u60_cac_running = false;
++	/* U60_ATH12K_ARVIF_WMM_DEFAULTS */
++	arvif->wmm_params.ac_vo.cwmin = 3;
++	arvif->wmm_params.ac_vo.cwmax = 7;
++	arvif->wmm_params.ac_vo.aifs = 1;
++	arvif->wmm_params.ac_vo.txop = 47;
++	arvif->wmm_params.ac_vi.cwmin = 7;
++	arvif->wmm_params.ac_vi.cwmax = 15;
++	arvif->wmm_params.ac_vi.aifs = 1;
++	arvif->wmm_params.ac_vi.txop = 94;
++	arvif->wmm_params.ac_be.cwmin = 15;
++	arvif->wmm_params.ac_be.cwmax = 63;
++	arvif->wmm_params.ac_be.aifs = 3;
++	arvif->wmm_params.ac_be.txop = 0;
++	arvif->wmm_params.ac_bk.cwmin = 15;
++	arvif->wmm_params.ac_bk.cwmax = 1023;
++	arvif->wmm_params.ac_bk.aifs = 7;
++	arvif->wmm_params.ac_bk.txop = 0;
  
  	for (i = 0; i < ARRAY_SIZE(arvif->bitrate_mask.control); i++) {
  		arvif->bitrate_mask.control[i].legacy = 0xffffffff;
-@@ -5525,12 +5620,25 @@
+@@ -5525,12 +5920,25 @@
  
  	ar = arvif->ar;
  	ab = ar->ab;
@@ -5455,7 +6386,7 @@
  	/* Limit the requests to Firmware for fetching the tx power */
  	if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID &&
  	    time_before(jiffies,
-@@ -5538,12 +5646,22 @@
+@@ -5538,12 +5946,22 @@
  					 ar->last_tx_power_update))
  		goto send_tx_power;
  
@@ -5478,27 +6409,90 @@
  		goto err_fallback;
  	}
  
-@@ -6265,8 +6383,30 @@
+@@ -5710,6 +6128,9 @@
+ 	if (ret)
+ 		goto exit;
+ 
++	/* U60_MAC_DBS_CROSS_BAND_SCAN */
++	ath12k_u60_ensure_dbs_for_cross_band_scan(ar, n_channels, chan_list);
++
+ 	arg = kzalloc_flex(*arg, chan_list, n_channels);
+ 	if (!arg) {
+ 		ret = -ENOMEM;
+@@ -6141,6 +6562,47 @@
+ 		ath12k_warn(ab, "ath12k_install_key failed (%d)\n", ret);
+ 		return ret;
+ 	}
++	/* U60_ATH12K_SET_KEY_DEAUTH_DORMANT_2G_V3 */
++	/* WCN7851 FW WMI_VDEV_INSTALL_KEY_CMDID (0x18694e0) unconditionally
++	 * invokes wal_peer_set_param(wal_peer, 7, 2), setting ds_peer->0x48
++	 * BIT(4) (0x10 = AUTHORIZED) and migrating ds_mlo_peer to that link.
++	 * On a dual-link 2.4G+5G/6G AP MLO STA whose 2.4 GHz setup link is
++	 * unmapped by Advertised TTLM Ext 109, immediately clear ds_peer_2g
++	 * BIT(4) back to 0 via WMI_PEER_AUTHORIZE=0 and re-assert primary
++	 * high-band WMI_PEER_AUTHORIZE=1 so MLO DL queues stay on 5G/6G.
++	 */
++	if (cmd == SET_KEY && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++	    arsta && arsta->u60_wnm_sleep_pinned) {
++		struct ath12k_sta *ahsta = arsta->ahsta;
++		int auth_ret = ath12k_wmi_set_peer_param(ar, arsta->addr,
++							 arvif->vdev_id,
++							 WMI_PEER_AUTHORIZE, 0);
++		ath12k_info(ab,
++			    "u60_mlo: post-PTK deauth-gate dormant 2.4G peer %pM vdev %u ret=%d\n",
++			    arsta->addr, arvif->vdev_id, auth_ret);
++		if (ahsta && ahsta->u60_t2lm_pinned &&
++		    ahsta->u60_t2lm_link_map && arvif->ahvif) {
++			struct wiphy *wiphy = ath12k_ar_to_hw(ar)->wiphy;
++			u8 prim_lid = __ffs(ahsta->u60_t2lm_link_map);
++			struct ath12k_link_vif *prim_arvif =
++				wiphy_dereference(wiphy,
++						  arvif->ahvif->link[prim_lid]);
++			struct ath12k_link_sta *prim_arsta =
++				wiphy_dereference(wiphy, ahsta->link[prim_lid]);
++
++			if (prim_arvif && prim_arvif->ar &&
++			    prim_arvif->is_created && prim_arvif->is_up &&
++			    !prim_arvif->u60_cac_running && prim_arsta &&
++			    !prim_arsta->u60_roam_evicted &&
++			    ahsta->state >= IEEE80211_STA_AUTHORIZED) {
++				ath12k_wmi_set_peer_param(prim_arvif->ar,
++							  prim_arsta->addr,
++							  prim_arvif->vdev_id,
++							  WMI_PEER_AUTHORIZE,
++							  1);
++			}
++		}
++	}
+ 
+ 	ret = ath12k_dp_rx_peer_pn_replay_config(arvif, peer_addr, cmd, key);
+ 	if (ret) {
+@@ -6265,8 +6727,35 @@
  		 * hence do set key for all link STAs which are active.
  		 */
  		if (sta->mlo) {
 +			/* U60_ATH12K_MLO_SET_KEY_ASSOC_FIRST */
++			/* U60_ATH12K_MLO_SET_KEY_ASSOC_FIRST_V2 */
 +			u8 ordered_links[IEEE80211_MLD_MAX_NUM_LINKS];
++			u8 key_prim_lid = ahsta->assoc_link_id;
 +			int n_links = 0, lidx;
 +
  			links = ahsta->links_map;
 -			for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
-+			if (links & BIT(ahsta->assoc_link_id)) {
++			if (ahsta->u60_fw_assoc_link_valid &&
++			    (links & BIT(ahsta->u60_fw_assoc_link_id)))
++				key_prim_lid = ahsta->u60_fw_assoc_link_id;
++			if (links & BIT(key_prim_lid)) {
 +				unsigned long partner_links =
-+					links & ~BIT(ahsta->assoc_link_id);
++					links & ~BIT(key_prim_lid);
 +
 +				if (cmd == SET_KEY)
-+					ordered_links[n_links++] = ahsta->assoc_link_id;
++					ordered_links[n_links++] = key_prim_lid;
 +				for_each_set_bit(link_id, &partner_links,
 +						 IEEE80211_MLD_MAX_NUM_LINKS)
 +					ordered_links[n_links++] = link_id;
 +				if (cmd != SET_KEY)
-+					ordered_links[n_links++] = ahsta->assoc_link_id;
++					ordered_links[n_links++] = key_prim_lid;
 +			} else {
 +				for_each_set_bit(link_id, &links,
 +						 IEEE80211_MLD_MAX_NUM_LINKS)
@@ -5510,16 +6504,193 @@
  				arvif = wiphy_dereference(hw->wiphy,
  							  ahvif->link[link_id]);
  				arsta = wiphy_dereference(hw->wiphy,
-@@ -6749,6 +6889,8 @@
+@@ -6278,6 +6767,11 @@
+ 					 */
+ 					continue;
+ 
++				/* U60_ATH12K_SET_KEY_SKIP_DORMANT_2G */
++				if (arsta->u60_mlo_dormant_fw_skip ||
++				    arsta->u60_roam_evicted)
++					continue;
++
+ 				ret = ath12k_mac_set_key(arvif->ar, cmd, arvif,
+ 							 arsta, key);
+ 				if (ret)
+@@ -6727,6 +7221,163 @@
+ 	return 0;
+ }
+ 
++/* U60_ATH12K_MLO_RECLAIM_WK_IMPL */
++static void ath12k_mac_u60_mlo_reclaim_wk(struct wiphy *wiphy,
++					  struct wiphy_work *wk)
++{
++	struct ath12k_link_sta *arsta =
++		container_of(wk, struct ath12k_link_sta, u60_mlo_reclaim_wk);
++	struct ath12k_sta *ahsta;
++	struct ath12k_vif *ahvif;
++	struct ath12k_link_vif *arvif, *prim_arvif;
++	struct ath12k_link_sta *prim_arsta;
++	struct ieee80211_sta *sta;
++	u16 prim_map;
++	u8 prim_lid;
++	int ret_2g, ret_hi;
++
++	lockdep_assert_wiphy(wiphy);
++
++	if (arsta->u60_roam_evicted || !arsta->u60_wnm_sleep_pinned)
++		return;
++
++	ahsta = arsta->ahsta;
++	arvif = arsta->arvif;
++	if (!ahsta || !arvif || !arvif->ar || !arvif->is_created ||
++	    !ahsta->u60_t2lm_pinned || ahsta->state < IEEE80211_STA_AUTHORIZED)
++		return;
++
++	ahvif = arvif->ahvif;
++	prim_map = ahsta->u60_t2lm_link_map;
++	if (!ahvif || !prim_map)
++		return;
++
++	prim_lid = __ffs(prim_map);
++	if (prim_lid >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    prim_lid == arsta->link_id ||
++	    !(ahsta->links_map & BIT(prim_lid)))
++		return;
++
++	prim_arvif = wiphy_dereference(wiphy, ahvif->link[prim_lid]);
++	prim_arsta = wiphy_dereference(wiphy, ahsta->link[prim_lid]);
++	if (!prim_arvif || !prim_arvif->ar || !prim_arvif->is_created ||
++	    !prim_arvif->is_up || prim_arvif->u60_cac_running || !prim_arsta ||
++	    prim_arsta->u60_roam_evicted)
++		return;
++
++	sta = ath12k_ahsta_to_sta(ahsta);
++
++	/* WCN7851 FW 0x192aba8 -> 0x1904104 -> 0x190628c(ds_peer_2g) migrates
++	 * ds_mlo_peer to 2.4 GHz when the client transmits a periodic ~26-30s
++	 * over-the-air PM=0 keepalive frame on 2.4 GHz. Re-asserting
++	 * WMI_PEER_AUTHORIZE=1 on the primary 5 GHz / 6 GHz link executes
++	 * 0x18233dc -> 0x17ab250 -> 0x1826ba4 -> 0x190628c(ds_peer_hi) ->
++	 * 0x17ae004, switching MLO DL TQM queues back to 5 GHz / 6 GHz in <1ms.
++	 */
++	ret_2g = ath12k_wmi_set_peer_param(arvif->ar, arsta->addr,
++					   arvif->vdev_id,
++					   WMI_PEER_AUTHORIZE, 0);
++	ret_hi = ath12k_wmi_set_peer_param(prim_arvif->ar, prim_arsta->addr,
++					   prim_arvif->vdev_id,
++					   WMI_PEER_AUTHORIZE, 1);
++	ath12k_dbg(prim_arvif->ar->ab, ATH12K_DBG_MAC,
++		   "u60_mlo: reclaimed MLO DL link %u -> %u for mld %pM (ret2g=%d rethi=%d)\n",
++		   arsta->link_id, prim_lid, sta->addr, ret_2g, ret_hi);
++}
++
++static void ath12k_mac_u60_queue_arsta_reclaim(struct ath12k_sta *ahsta,
++					       struct ath12k_link_sta *arsta)
++{
++	struct ath12k_vif *ahvif;
++	unsigned long now, last;
++
++	if (!arsta || !READ_ONCE(arsta->u60_wnm_sleep_pinned) ||
++	    READ_ONCE(arsta->u60_roam_evicted))
++		return;
++
++	ahvif = READ_ONCE(ahsta->ahvif);
++	if (!ahvif || !ahvif->ah || !ahvif->ah->hw || !ahvif->ah->hw->wiphy)
++		return;
++
++	now = jiffies;
++	last = READ_ONCE(arsta->u60_last_reclaim_jiffies);
++	if (last && time_before(now, last + msecs_to_jiffies(15)))
++		return;
++
++	WRITE_ONCE(arsta->u60_last_reclaim_jiffies, now);
++	wiphy_work_queue(ahvif->ah->hw->wiphy, &arsta->u60_mlo_reclaim_wk);
++}
++
++void ath12k_mac_u60_notify_dormant_2g_peer(struct ath12k_pdev_dp *dp_pdev,
++					   struct ath12k_dp_link_peer *peer,
++					   u16 raw_peer_id)
++{
++	struct ath12k_sta *ahsta;
++	struct ath12k_link_sta *arsta;
++
++	if (likely(!dp_pdev || !peer || !peer->mlo || !peer->sta ||
++		   (raw_peer_id & ATH12K_PEER_ML_ID_VALID) ||
++		   peer->peer_id != raw_peer_id))
++		return;
++
++	ahsta = ath12k_sta_to_ahsta(peer->sta);
++	if (likely(!READ_ONCE(ahsta->u60_t2lm_pinned) ||
++		   (READ_ONCE(ahsta->u60_t2lm_link_map) & BIT(peer->link_id)) ||
++		   peer->link_id >= IEEE80211_MLD_MAX_NUM_LINKS))
++		return;
++
++	arsta = rcu_dereference(ahsta->link[peer->link_id]);
++	ath12k_mac_u60_queue_arsta_reclaim(ahsta, arsta);
++}
++EXPORT_SYMBOL_GPL(ath12k_mac_u60_notify_dormant_2g_peer);
++
++void ath12k_mac_u60_notify_dormant_2g_peerid(struct ath12k_pdev_dp *dp_pdev,
++					     u16 raw_peer_id)
++{
++	struct ath12k_dp_link_peer *peer;
++
++	if (likely(!dp_pdev || (raw_peer_id & ATH12K_PEER_ML_ID_VALID) ||
++		   raw_peer_id >= ATH12K_DP_PEER_ID_INVALID))
++		return;
++
++	peer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, raw_peer_id);
++	if (peer)
++		ath12k_mac_u60_notify_dormant_2g_peer(dp_pdev, peer, raw_peer_id);
++}
++EXPORT_SYMBOL_GPL(ath12k_mac_u60_notify_dormant_2g_peerid);
++
++void ath12k_mac_u60_notify_mlo_2g_ppdu_peerid(struct ath12k_pdev_dp *dp_pdev,
++					      u16 raw_peer_id)
++{
++	struct ath12k_dp_peer *dp_peer;
++	struct ath12k_sta *ahsta;
++	unsigned long links_map;
++	u8 lid;
++
++	if (likely(!dp_pdev || raw_peer_id >= ATH12K_DP_PEER_ID_INVALID))
++		return;
++
++	dp_peer = ath12k_dp_peer_find_by_peerid(dp_pdev, raw_peer_id);
++	if (!dp_peer || !dp_peer->is_mlo || !dp_peer->sta)
++		return;
++
++	ahsta = ath12k_sta_to_ahsta(dp_peer->sta);
++	if (!READ_ONCE(ahsta->u60_t2lm_pinned))
++		return;
++
++	links_map = READ_ONCE(ahsta->links_map);
++	for_each_set_bit(lid, &links_map, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct ath12k_link_sta *arsta =
++			rcu_dereference(ahsta->link[lid]);
++
++		if (arsta && READ_ONCE(arsta->u60_wnm_sleep_pinned)) {
++			ath12k_mac_u60_queue_arsta_reclaim(ahsta, arsta);
++			break;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(ath12k_mac_u60_notify_mlo_2g_ppdu_peerid);
++
+ static void ath12k_sta_rc_update_wk(struct wiphy *wiphy, struct wiphy_work *wk)
+ {
+ 	struct ieee80211_link_sta *link_sta;
+@@ -6749,6 +7400,9 @@
  	lockdep_assert_wiphy(wiphy);
  
  	arsta = container_of(wk, struct ath12k_link_sta, update_wk);
-+	if (arsta->u60_roam_evicted)
++	/* U60_ATH12K_RC_WK_SKIP_DORMANT_2G */
++	if (arsta->u60_roam_evicted || arsta->u60_mlo_dormant_fw_skip)
 +		return;
  	sta = ath12k_ahsta_to_sta(arsta->ahsta);
  	arvif = arsta->arvif;
  	vif = ath12k_ahvif_to_vif(arvif->ahvif);
-@@ -6992,7 +7134,9 @@
+@@ -6992,7 +7646,9 @@
  	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA && !sta->tdls)
  		return;
  
@@ -5530,17 +6701,21 @@
  
  	if (arvif->num_stations) {
  		arvif->num_stations--;
-@@ -7017,7 +7161,8 @@
+@@ -7017,7 +7673,12 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
 -	ath12k_mac_dec_num_stations(arvif, arsta);
++	/* U60_ATH12K_MLO_RECLAIM_WK_LIFECYCLE */
++	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy,
++			  &arsta->u60_mlo_reclaim_wk);
++
 +	if (!arsta->u60_roam_evicted)
 +		ath12k_mac_dec_num_stations(arvif, arsta);
  
  	spin_lock_bh(&dp->dp_lock);
  
-@@ -7105,6 +7250,62 @@
+@@ -7105,6 +7766,64 @@
  	return 0;
  }
  
@@ -5583,6 +6758,8 @@
 +
 +	old->u60_roam_evicted = true;
 +	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &old->update_wk);
++	/* U60_ATH12K_MLO_RECLAIM_WK_CANCEL_ROAM */
++	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &old->u60_mlo_reclaim_wk);
 +
 +	ath12k_dp_peer_cleanup(ar, old_arvif->vdev_id, old->addr);
 +	ret = ath12k_peer_delete(ar, old_arvif->vdev_id, old->addr);
@@ -5603,7 +6780,16 @@
  static int ath12k_mac_station_remove(struct ath12k *ar,
  				     struct ath12k_link_vif *arvif,
  				     struct ath12k_link_sta *arsta)
-@@ -7129,6 +7330,9 @@
+@@ -7117,6 +7836,8 @@
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+ 	wiphy_work_cancel(ar->ah->hw->wiphy, &arsta->update_wk);
++	/* U60_ATH12K_MLO_RECLAIM_WK_CANCEL_REMOVE */
++	wiphy_work_cancel(ar->ah->hw->wiphy, &arsta->u60_mlo_reclaim_wk);
+ 
+ 	if (ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
+ 		ath12k_bss_disassoc(ar, arvif);
+@@ -7129,6 +7850,9 @@
  	if (sta->mlo)
  		return ret;
  
@@ -5613,7 +6799,7 @@
  	ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
  
  	ret = ath12k_peer_delete(ar, arvif->vdev_id, arsta->addr);
-@@ -7139,13 +7343,14 @@
+@@ -7139,13 +7863,14 @@
  		ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "Removed peer: %pM for VDEV: %d\n",
  			   arsta->addr, arvif->vdev_id);
  
@@ -5630,17 +6816,67 @@
  		ath12k_link_sta_rhash_delete(ar->ab, arsta);
  
  	spin_unlock_bh(&ar->ab->base_lock);
-@@ -7170,6 +7375,9 @@
+@@ -7157,6 +7882,23 @@
+ 	return ret;
+ }
+ 
++/* U60_ATH12K_DORMANT_AP_MLO_2G_HELPER */
++static bool ath12k_mac_u60_should_skip_dormant_ap_mlo_2g(struct ath12k_link_vif *arvif,
++							 struct ath12k_link_sta *arsta,
++							 u16 extra_links)
++{
++	/* WCN7850 FW 0x1903e28..0x1903ffc requires partners >= 1 in ds_mlo_peer
++	 * so 0x1c9f060() returns non-zero on PM=1->PM=0 off-channel scan wakeup
++	 * and invokes 0x192c1f4 MLO TQM unpause. Keep both MLO link peers in
++	 * ds_mlo_peer and rely on stamped Basic MLE TTLM cap (0x0020) + Ext 109
++	 * ordered before Vendor Specific IEs to pin TIDs 0..7 to Link 0 (5G/6G).
++	 */
++	(void)arvif;
++	(void)arsta;
++	(void)extra_links;
++	return false;
++}
++
+ static int ath12k_mac_station_add(struct ath12k *ar,
+ 				  struct ath12k_link_vif *arvif,
+ 				  struct ath12k_link_sta *arsta)
+@@ -7170,6 +7912,11 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
 +	arsta->u60_roam_evicted = false;
++	arsta->u60_mlo_dormant_fw_skip =
++		ath12k_mac_u60_should_skip_dormant_ap_mlo_2g(arvif, arsta, 0);
 +	ath12k_mac_u60_evict_stale_link_sta(ar, arvif, arsta);
 +
  	ret = ath12k_mac_inc_num_stations(arvif, arsta);
  	if (ret) {
  		ath12k_warn(ab, "refusing to associate station: too many connected already (%d)\n",
-@@ -7361,6 +7569,10 @@
+@@ -7200,7 +7947,12 @@
+ 	peer_param.vdev_id = arvif->vdev_id;
+ 	peer_param.peer_addr = arsta->addr;
+ 	peer_param.peer_type = WMI_PEER_TYPE_DEFAULT;
+-	peer_param.ml_enabled = sta->mlo;
++	/* U60_ATH12K_STATION_ADD_ISOLATED_2G */
++	peer_param.ml_enabled = sta->mlo && !arsta->u60_mlo_dormant_fw_skip;
++	if (arsta->u60_mlo_dormant_fw_skip)
++		ath12k_info(ab,
++			    "u60_mlo: creating isolated non-TQM 2.4G MLO setup peer link %u (%pM, mld %pM, vdev %u)\n",
++			    arsta->link_id, arsta->addr, sta->addr, arvif->vdev_id);
+ 
+ 	ret = ath12k_peer_create(ar, arvif, sta, &peer_param);
+ 	if (ret) {
+@@ -7299,6 +8051,9 @@
+ 	ahsta->ahvif = ahvif;
+ 
+ 	wiphy_work_init(&arsta->update_wk, ath12k_sta_rc_update_wk);
++	/* U60_ATH12K_MLO_RECLAIM_WK_INIT */
++	wiphy_work_init(&arsta->u60_mlo_reclaim_wk,
++			ath12k_mac_u60_mlo_reclaim_wk);
+ 
+ 	rcu_assign_pointer(ahsta->link[link_id], arsta);
+ 
+@@ -7361,6 +8116,10 @@
  	ath12k_dbg(ab, ATH12K_DBG_MAC, "mac handle link %u sta %pM state %d -> %d\n",
  		   arsta->link_id, arsta->addr, old_state, new_state);
  
@@ -5651,17 +6887,42 @@
  	/* IEEE80211_STA_NONE -> IEEE80211_STA_NOTEXIST: Remove the station
  	 * from driver
  	 */
-@@ -7422,7 +7634,8 @@
+@@ -7400,7 +8159,12 @@
+ 	 */
+ 	} else if (old_state == IEEE80211_STA_ASSOC &&
+ 		   new_state == IEEE80211_STA_AUTHORIZED) {
+-		ret = ath12k_mac_station_authorize(ar, arvif, arsta);
++		/* U60_ATH12K_AUTHORIZE_SKIP_DORMANT_2G */
++		if (arsta->u60_wnm_sleep_pinned ||
++		    arsta->u60_mlo_dormant_fw_skip)
++			ret = 0;
++		else
++			ret = ath12k_mac_station_authorize(ar, arvif, arsta);
+ 		if (ret) {
+ 			ath12k_warn(ab, "Failed to authorize station: %pM\n",
+ 				    arsta->addr);
+@@ -7422,7 +8186,9 @@
  	 */
  	} else if (old_state == IEEE80211_STA_AUTHORIZED &&
  		   new_state == IEEE80211_STA_ASSOC) {
 -		ath12k_mac_station_unauthorize(ar, arvif, arsta);
-+		if (!arsta->u60_roam_evicted)
++		/* U60_ATH12K_DISCONNECT_SKIP_DORMANT_2G */
++		if (!arsta->u60_roam_evicted && !arsta->u60_mlo_dormant_fw_skip)
 +			ath12k_mac_station_unauthorize(ar, arvif, arsta);
  
  	/* IEEE80211_STA_ASSOC -> IEEE80211_STA_AUTH: disassoc peer connected to
  	 * AP/mesh/ADHOC vif type.
-@@ -7763,6 +7976,41 @@
+@@ -7432,7 +8198,8 @@
+ 		   (vif->type == NL80211_IFTYPE_AP ||
+ 		    vif->type == NL80211_IFTYPE_MESH_POINT ||
+ 		    vif->type == NL80211_IFTYPE_ADHOC)) {
+-		ret = ath12k_mac_station_disassoc(ar, arvif, arsta);
++		if (!arsta->u60_roam_evicted && !arsta->u60_mlo_dormant_fw_skip)
++			ret = ath12k_mac_station_disassoc(ar, arvif, arsta);
+ 		if (ret)
+ 			ath12k_warn(ab, "Failed to disassociate station: %pM\n",
+ 				    arsta->addr);
+@@ -7763,6 +8530,200 @@
  	return 0;
  }
  
@@ -5686,6 +6947,8 @@
 +
 +		rb_ar = rb_arvif->ar;
 +		wiphy_work_cancel(ah->hw->wiphy, &rb_arsta->update_wk);
++		/* U60_ATH12K_MLO_RECLAIM_WK_CANCEL_RB */
++		wiphy_work_cancel(ah->hw->wiphy, &rb_arsta->u60_mlo_reclaim_wk);
 +		ath12k_dp_peer_cleanup(rb_ar, rb_arvif->vdev_id, rb_arsta->addr);
 +		ath12k_peer_delete(rb_ar, rb_arvif->vdev_id, rb_arsta->addr);
 +		ath12k_mac_station_post_remove(rb_ar, rb_arvif, rb_arsta);
@@ -5700,10 +6963,180 @@
 +	}
 +}
 +
++/* U60_ATH12K_SYNC_AP_MLO_DORMANT_HELPERS_V8 */
++static u8 ath12k_mac_u60_pick_ap_mlo_primary_link_from_mask(struct ieee80211_hw *hw,
++							    struct ieee80211_vif *vif,
++							    struct ath12k_vif *ahvif,
++							    unsigned long links,
++							    u8 fallback_lid)
++{
++	u8 best_lid = fallback_lid;
++	int best_rank = -1;
++	u8 lid;
++
++	for_each_set_bit(lid, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct ath12k_link_vif *arvif;
++		struct ieee80211_bss_conf *lconf;
++		const struct ieee80211_channel *lchan;
++		int rank = 0;
++
++		arvif = wiphy_dereference(hw->wiphy, ahvif->link[lid]);
++		if (!arvif || !arvif->is_created || !arvif->is_started ||
++		    !arvif->is_up || arvif->u60_cac_running ||
++		    !arvif->ar || !arvif->ar->ab->hw_params->single_pdev_only)
++			continue;
++
++		lconf = wiphy_dereference(hw->wiphy, vif->link_conf[lid]);
++		lchan = lconf ? lconf->chanreq.oper.chan : NULL;
++		if (lchan) {
++			if (lchan->band == NL80211_BAND_6GHZ)
++				rank = 3;
++			else if (lchan->band == NL80211_BAND_5GHZ)
++				rank = 2;
++			else
++				rank = 1;
++		}
++		if (rank > best_rank ||
++		    (rank == best_rank && lid == fallback_lid)) {
++			best_rank = rank;
++			best_lid = lid;
++		}
++	}
++
++	return best_lid;
++}
++
++static u8 ath12k_mac_u60_pick_ap_mlo_primary_link(struct ieee80211_hw *hw,
++						  struct ieee80211_vif *vif,
++						  struct ath12k_vif *ahvif,
++						  struct ath12k_sta *ahsta)
++{
++	return ath12k_mac_u60_pick_ap_mlo_primary_link_from_mask(
++		hw, vif, ahvif, ahsta->links_map, ahsta->assoc_link_id);
++}
++
++static void ath12k_mac_u60_sync_ap_mlo_dl_pin(struct ieee80211_hw *hw,
++					      struct ieee80211_vif *vif,
++					      struct ieee80211_sta *sta,
++					      bool is_active)
++{
++	struct ath12k_vif *ahvif;
++	struct ath12k_sta *ahsta;
++	struct ath12k_link_vif *prim_arvif = NULL;
++	struct ath12k_link_sta *prim_arsta = NULL;
++	struct ieee80211_bss_conf *lconf;
++	const struct ieee80211_channel *lchan;
++	bool have_hi = false, deauth_2g = false;
++	u8 prim_lid = 0, lid;
++
++	if (!hw || !vif || !sta || !sta->mlo || vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	ahvif = ath12k_vif_to_ahvif(vif);
++	ahsta = ath12k_sta_to_ahsta(sta);
++	if (ahvif->vdev_type != WMI_VDEV_TYPE_AP)
++		return;
++
++	if (is_active && hweight16(ahsta->links_map) > 1) {
++		prim_lid = ath12k_mac_u60_pick_ap_mlo_primary_link(
++			hw, vif, ahvif, ahsta);
++		if ((ahsta->links_map & BIT(prim_lid)) &&
++		    prim_lid < ARRAY_SIZE(vif->link_conf)) {
++			prim_arvif = wiphy_dereference(hw->wiphy,
++						       ahvif->link[prim_lid]);
++			prim_arsta = wiphy_dereference(hw->wiphy,
++						       ahsta->link[prim_lid]);
++			lconf = wiphy_dereference(hw->wiphy,
++						  vif->link_conf[prim_lid]);
++			lchan = lconf ? lconf->chanreq.oper.chan : NULL;
++			if (prim_arvif && prim_arvif->ar && prim_arsta &&
++			    prim_arvif->ar->ab->hw_params->single_pdev_only &&
++			    lchan && (lchan->band == NL80211_BAND_5GHZ ||
++				      lchan->band == NL80211_BAND_6GHZ))
++				have_hi = true;
++		}
++	}
++
++	ahsta->u60_t2lm_pinned = have_hi;
++	ahsta->u60_t2lm_link_map = have_hi ? BIT(prim_lid) : 0;
++
++	for (lid = 0; lid < IEEE80211_MLD_MAX_NUM_LINKS; lid++) {
++		struct ath12k_link_vif *lvif =
++			wiphy_dereference(hw->wiphy, ahvif->link[lid]);
++		struct ath12k_link_sta *lsta =
++			wiphy_dereference(hw->wiphy, ahsta->link[lid]);
++		bool prev_pinned, should_pin = false;
++
++		if (!lsta)
++			continue;
++
++		if (!(ahsta->links_map & BIT(lid)) || !lvif || !lvif->ar ||
++		    !lvif->is_created ||
++		    !lvif->ar->ab->hw_params->single_pdev_only) {
++			lsta->u60_wnm_sleep_pinned = false;
++			continue;
++		}
++
++		if (have_hi && lid != prim_lid &&
++		    lid < ARRAY_SIZE(vif->link_conf)) {
++			lconf = wiphy_dereference(hw->wiphy,
++						  vif->link_conf[lid]);
++			lchan = lconf ? lconf->chanreq.oper.chan : NULL;
++			if (lchan && lchan->band == NL80211_BAND_2GHZ)
++				should_pin = true;
++		}
++
++		prev_pinned = lsta->u60_wnm_sleep_pinned;
++		lsta->u60_wnm_sleep_pinned = should_pin;
++		if (should_pin && !lsta->u60_roam_evicted) {
++			int auth_ret = ath12k_wmi_set_peer_param(
++				lvif->ar, lsta->addr, lvif->vdev_id,
++				WMI_PEER_AUTHORIZE, 0);
++			deauth_2g = true;
++			ath12k_info(lvif->ar->ab,
++				    "u60_mlo: sync deauth-gate dormant 2.4G link %u (%pM, mld %pM, vdev %u) ret=%d\n",
++				    lid, lsta->addr, sta->addr,
++				    lvif->vdev_id, auth_ret);
++		} else if (prev_pinned && !should_pin &&
++			   is_active && !lsta->u60_roam_evicted) {
++			int auth_ret = ath12k_wmi_set_peer_param(
++				lvif->ar, lsta->addr, lvif->vdev_id,
++				WMI_PEER_AUTHORIZE, 1);
++			ath12k_info(lvif->ar->ab,
++				    "u60_mlo: sync re-authorize 2.4G link %u (%pM, mld %pM, vdev %u) ret=%d\n",
++				    lid, lsta->addr, sta->addr,
++				    lvif->vdev_id, auth_ret);
++		}
++	}
++
++	if (deauth_2g && have_hi && prim_arvif && prim_arvif->ar &&
++	    prim_arvif->is_created && prim_arvif->is_up &&
++	    !prim_arvif->u60_cac_running && prim_arsta &&
++	    !prim_arsta->u60_roam_evicted &&
++	    ahsta->state >= IEEE80211_STA_AUTHORIZED) {
++		ath12k_wmi_set_peer_param(prim_arvif->ar, prim_arsta->addr,
++					  prim_arvif->vdev_id,
++					  WMI_PEER_AUTHORIZE, 1);
++	}
++}
++
  int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
  			    struct ieee80211_vif *vif,
  			    struct ieee80211_sta *sta,
-@@ -7796,14 +8044,38 @@
+@@ -7787,6 +8748,12 @@
+ 	if (ieee80211_vif_is_mld(vif) && sta->valid_links) {
+ 		WARN_ON(!sta->mlo && hweight16(sta->valid_links) != 1);
+ 		link_id = ffs(sta->valid_links) - 1;
++		/* U60_ATH12K_STA_STATE_PICK_HIGH_BAND_DEFLINK */
++		if (sta->mlo && vif->type == NL80211_IFTYPE_AP &&
++		    ahvif->vdev_type == WMI_VDEV_TYPE_AP &&
++		    hweight16(sta->valid_links) > 1)
++			link_id = ath12k_mac_u60_pick_ap_mlo_primary_link_from_mask(
++				hw, vif, ahvif, sta->valid_links, link_id);
+ 	}
+ 
+ 	/* IEEE80211_STA_NOTEXIST -> IEEE80211_STA_NONE:
+@@ -7796,14 +8763,41 @@
  	 */
  	if (old_state == IEEE80211_STA_NOTEXIST &&
  	    new_state == IEEE80211_STA_NONE) {
@@ -5724,6 +7157,9 @@
 +				if (!old_arsta)
 +					continue;
 +				wiphy_work_cancel(hw->wiphy, &old_arsta->update_wk);
++				/* U60_ATH12K_MLO_RECLAIM_WK_CANCEL_PREV */
++				wiphy_work_cancel(hw->wiphy,
++						  &old_arsta->u60_mlo_reclaim_wk);
 +				if (old_arsta != &ahsta->deflink)
 +					kfree(old_arsta);
 +			}
@@ -5744,7 +7180,7 @@
  			if (ah->host_alloc_ml_id) {
  				ahsta->ml_peer_id = ath12k_peer_ml_alloc(ah);
  				if (ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID) {
-@@ -7861,6 +8133,39 @@
+@@ -7861,6 +8855,39 @@
  
  			arsta->is_assoc_link = true;
  			ahsta->assoc_link_id = link_id;
@@ -5784,7 +7220,7 @@
  		}
  	}
  
-@@ -7894,29 +8199,82 @@
+@@ -7894,29 +8921,112 @@
  	}
  
  	/* Handle all the other state transitions in generic way */
@@ -5797,23 +7233,53 @@
 -			continue;
 +	/* U60_ATH12K_STA_STATE_ROLLBACK_CALL */
 +	/* U60_ATH12K_MLO_ASSOC_LINK_FIRST */
++	/* U60_ATH12K_MLO_ASSOC_LINK_FIRST_V2 */
 +	{
 +		u8 ordered_links[IEEE80211_MLD_MAX_NUM_LINKS];
++		u8 prim_lid = ahsta->assoc_link_id;
 +		unsigned long added_links = 0;
 +		int n_links = 0, lidx;
 +
 +		valid_links = ahsta->links_map;
-+		if (sta->mlo && (valid_links & BIT(ahsta->assoc_link_id))) {
++		if (sta->mlo && vif->type == NL80211_IFTYPE_AP &&
++		    ahvif->vdev_type == WMI_VDEV_TYPE_AP &&
++		    hweight16(valid_links) > 1) {
++			if (old_state == IEEE80211_STA_AUTH &&
++			    new_state == IEEE80211_STA_ASSOC) {
++				prim_lid = ath12k_mac_u60_pick_ap_mlo_primary_link(
++					hw, vif, ahvif, ahsta);
++				ahsta->u60_fw_assoc_link_id = prim_lid;
++				ahsta->u60_fw_assoc_link_valid = true;
++				/* U60_ATH12K_STA_STATE_SYNC_ASSOC_LINK_ID */
++				if (!(valid_links & BIT(ahsta->assoc_link_id))) {
++					u8 clid;
++
++					ahsta->assoc_link_id = prim_lid;
++					for_each_set_bit(clid, &valid_links,
++							 IEEE80211_MLD_MAX_NUM_LINKS) {
++						struct ath12k_link_sta *csta =
++							wiphy_dereference(hw->wiphy,
++									  ahsta->link[clid]);
++						if (csta)
++							csta->is_assoc_link = (clid == prim_lid);
++					}
++				}
++			} else if (ahsta->u60_fw_assoc_link_valid &&
++				   (valid_links & BIT(ahsta->u60_fw_assoc_link_id))) {
++				prim_lid = ahsta->u60_fw_assoc_link_id;
++			}
++		}
++		if (sta->mlo && (valid_links & BIT(prim_lid))) {
 +			unsigned long partner_links =
-+				valid_links & ~BIT(ahsta->assoc_link_id);
++				valid_links & ~BIT(prim_lid);
 +
 +			if (new_state >= old_state)
-+				ordered_links[n_links++] = ahsta->assoc_link_id;
++				ordered_links[n_links++] = prim_lid;
 +			for_each_set_bit(link_id, &partner_links,
 +					 IEEE80211_MLD_MAX_NUM_LINKS)
 +				ordered_links[n_links++] = link_id;
 +			if (new_state < old_state)
-+				ordered_links[n_links++] = ahsta->assoc_link_id;
++				ordered_links[n_links++] = prim_lid;
 +		} else {
 +			for_each_set_bit(link_id, &valid_links,
 +					 IEEE80211_MLD_MAX_NUM_LINKS)
@@ -5886,10 +7352,22 @@
  		}
  	}
  
-@@ -7951,11 +8309,17 @@
+@@ -7951,11 +9061,29 @@
  		ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
  	}
  
++	/* U60_ATH12K_STA_STATE_SYNC_AP_MLO_T2LM_PIN_V3 */
++	if (sta->mlo && vif->type == NL80211_IFTYPE_AP) {
++		if (old_state == IEEE80211_STA_ASSOC &&
++		    new_state == IEEE80211_STA_AUTHORIZED)
++			ath12k_mac_u60_sync_ap_mlo_dl_pin(hw, vif, sta, true);
++		else if ((old_state == IEEE80211_STA_AUTHORIZED &&
++			  new_state == IEEE80211_STA_ASSOC) ||
++			 (old_state == IEEE80211_STA_ASSOC &&
++			  new_state == IEEE80211_STA_AUTH))
++			ath12k_mac_u60_sync_ap_mlo_dl_pin(hw, vif, sta, false);
++	}
++
 +	/* U60_MAC_STA_STATE_WDI3 */
 +	ath12k_u60_wdi3_on_sta_state(hw, vif, sta, old_state, new_state);
 +
@@ -5905,7 +7383,36 @@
  peer_delete:
  	ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
  ml_peer_id_clear:
-@@ -8221,30 +8585,46 @@
+@@ -7985,11 +9113,14 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+-	/* TODO: use link id from mac80211 once that's implemented */
+-	link_id = 0;
++	/* U60_ATH12K_STA_TXPWR_SKIP_DORMANT_2G */
++	link_id = ahsta->u60_fw_assoc_link_valid ?
++		  ahsta->u60_fw_assoc_link_id : ahsta->assoc_link_id;
+ 
+ 	arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+ 	arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
++	if (!arvif || !arvif->ar || !arsta || arsta->u60_mlo_dormant_fw_skip)
++		return 0;
+ 
+ 	if (sta->deflink.txpwr.type == NL80211_TX_POWER_AUTOMATIC) {
+ 		txpwr = 0;
+@@ -8078,6 +9209,11 @@
+ 			    link_sta->link_id, sta->addr);
+ 		return;
+ 	}
++	/* U60_ATH12K_LINK_STA_RC_SKIP_DORMANT_2G */
++	if (arsta->u60_mlo_dormant_fw_skip) {
++		rcu_read_unlock();
++		return;
++	}
+ 	spin_lock_bh(&dp->dp_lock);
+ 
+ 	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, arvif->vdev_id,
+@@ -8221,30 +9357,50 @@
  	if (WARN_ON(ahsta->links_map == 0))
  		return -EINVAL;
  
@@ -5963,6 +7470,10 @@
 +			}
 +			added_links |= BIT(link_id);
  		}
++		/* U60_ATH12K_CHANGE_LINKS_SYNC_AP_MLO_WNM_PIN */
++		if (ahsta->state >= IEEE80211_STA_AUTHORIZED)
++			ath12k_mac_u60_sync_ap_mlo_dl_pin(hw, vif, sta, true);
++
 +		/* U60_ATH12K_CHANGE_LINKS_WDI3_RESYNC_V2 */
 +		if (added_links)
 +			ath12k_u60_wdi3_on_sta_state(hw, vif, sta,
@@ -5971,7 +7482,155 @@
  	}
  
  	return 0;
-@@ -9619,6 +9999,18 @@
+@@ -8383,7 +9539,8 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+-	if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
++	/* U60_ATH12K_CONF_TX_PER_AC_CACHE */
++	if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS || ac >= IEEE80211_NUM_ACS)
+ 		return -EINVAL;
+ 
+ 	arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+@@ -8392,9 +9549,9 @@
+ 		if (!cache)
+ 			return -ENOSPC;
+ 
+-		cache->tx_conf.changed = true;
+-		cache->tx_conf.ac = ac;
+-		cache->tx_conf.tx_queue_params = *params;
++		cache->tx_conf[ac].changed = true;
++		cache->tx_conf[ac].ac = ac;
++		cache->tx_conf[ac].tx_queue_params = *params;
+ 
+ 		return 0;
+ 	}
+@@ -9266,6 +10423,11 @@
+ 		}
+ 	}
+ 
++	/* U60_ATH12K_MGMT_TX_STAMP_TTLM_CAPA */
++	if (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_AP &&
++	    !skb_is_nonlinear(skb) && !skb_cloned(skb))
++		ath12k_u60_stamp_ap_ttlm_mld_capa_buf(skb->data, skb->len);
++
+ 	paddr = dma_map_single(ab->dev, skb->data, skb->len, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(ab->dev, paddr)) {
+ 		ath12k_warn(ab, "failed to DMA map mgmt Tx buffer\n");
+@@ -9604,6 +10766,112 @@
+ }
+ EXPORT_SYMBOL(ath12k_mlo_mcast_update_tx_link_address);
+ 
++/* U60_ATH12K_MLO_ASSOC_CTRL_HELPER_V2 */
++#include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/udp.h>
++
++static bool ath12k_u60_is_mlo_assoc_link_ctrl_skb(const struct sk_buff *skb)
++{
++	const struct ethhdr *eth;
++	struct ethhdr _eth;
++	unsigned int off = ETH_HLEN;
++	u16 proto;
++	int vdepth;
++
++	eth = skb_header_pointer(skb, 0, sizeof(_eth), &_eth);
++	if (!eth || is_multicast_ether_addr(eth->h_dest))
++		return false;
++
++	proto = ntohs(eth->h_proto);
++	for (vdepth = 0; vdepth < 2 &&
++	     (proto == ETH_P_8021Q || proto == ETH_P_8021AD); vdepth++) {
++		const struct vlan_hdr *vh;
++		struct vlan_hdr _vh;
++
++		vh = skb_header_pointer(skb, off, sizeof(_vh), &_vh);
++		if (!vh)
++			return true;
++		proto = ntohs(vh->h_vlan_encapsulated_proto);
++		off += sizeof(_vh);
++	}
++
++	/* U60_ATH12K_MLO_ASSOC_EAPOL_ONLY */
++	if (proto == ETH_P_PAE || proto == 0x88c7)
++		return true;
++
++	if (false && proto == ETH_P_IP) {
++		const struct iphdr *iph;
++		struct iphdr _iph;
++
++		iph = skb_header_pointer(skb, off, sizeof(_iph), &_iph);
++		if (!iph || iph->version != 4 || iph->ihl < 5)
++			return true;
++		if (iph->protocol == IPPROTO_UDP &&
++		    !(ntohs(iph->frag_off) & 0x1fff)) {
++			const struct udphdr *uh;
++			struct udphdr _uh;
++
++			uh = skb_header_pointer(skb, off + iph->ihl * 4,
++						sizeof(_uh), &_uh);
++			if (uh) {
++				u16 sp = ntohs(uh->source);
++				u16 dp = ntohs(uh->dest);
++
++				if (sp == 67 || sp == 68 || dp == 67 || dp == 68)
++					return true;
++			}
++		}
++		return false;
++	}
++
++	/* U60_ATH12K_MLO_ASSOC_EAPOL_ONLY_V6 */
++	if (false && proto == ETH_P_IPV6) {
++		const struct ipv6hdr *ip6h;
++		struct ipv6hdr _ip6h;
++		unsigned int l4_off;
++		u8 nexthdr;
++
++		ip6h = skb_header_pointer(skb, off, sizeof(_ip6h), &_ip6h);
++		if (!ip6h)
++			return true;
++		nexthdr = ip6h->nexthdr;
++		l4_off = off + sizeof(_ip6h);
++		if (nexthdr == IPPROTO_HOPOPTS) {
++			u8 _hbh[2];
++			const u8 *hbh = skb_header_pointer(skb, l4_off,
++							   sizeof(_hbh), _hbh);
++			if (!hbh)
++				return true;
++			nexthdr = hbh[0];
++			l4_off += ((unsigned int)hbh[1] + 1) * 8;
++		}
++		if (nexthdr == IPPROTO_UDP) {
++			const struct udphdr *uh;
++			struct udphdr _uh;
++
++			uh = skb_header_pointer(skb, l4_off, sizeof(_uh), &_uh);
++			if (uh) {
++				u16 sp = ntohs(uh->source);
++				u16 dp = ntohs(uh->dest);
++
++				if (sp == 546 || sp == 547 || dp == 546 || dp == 547)
++					return true;
++			}
++		} else if (nexthdr == IPPROTO_ICMPV6) {
++			u8 _ict;
++			const u8 *ict = skb_header_pointer(skb, l4_off, 1, &_ict);
++
++			if (!ict || (*ict >= 130 && *ict <= 137) || *ict == 143)
++				return true;
++		}
++		return false;
++	}
++
++	return false;
++}
++
+ /* Note: called under rcu_read_lock() */
+ u8 ath12k_mac_get_tx_link(struct ieee80211_sta *sta, struct ieee80211_vif *vif,
+ 			  u8 link, struct sk_buff *skb, u32 info_flags)
+@@ -9619,6 +10887,18 @@
  		if (link != IEEE80211_LINK_UNSPECIFIED)
  			return link;
  
@@ -5990,63 +7649,139 @@
  		return ahvif->deflink.link_id;
  	}
  
-@@ -9644,11 +10036,50 @@
+@@ -9644,16 +10924,123 @@
  		return link;
  	}
  
 -	/* enqueue eth enacap & data frames on primary link, FW does link
 -	 * selection and address translation.
--	 */
++	/* U60_ATH12K_MLO_HIGH_BAND_TX_LINK_V2 */
++	/* Keep link-critical L2/L3 control frames (ARP, DHCPv4/v6, EAPOL, ICMPv6 ND/RA)
++	 * on ahsta->assoc_link_id where WCN7850 FW's primary MLD peer handles AC_VO/TID6
++	 * promotion and single-radio EMLSR/NSTR clients listen after broadcast TX, while
++	 * steering bulk HW-encap data frames to the highest-band active MLO link.
+ 	 */
 -	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP ||
 -	    ieee80211_is_data(hdr->frame_control))
-+	/* U60_ATH12K_MLO_HIGH_BAND_TX_LINK */
-+	/* Steer HW-encap data frames to the
-+	 * highest-band active MLO link (6 GHz > 5 GHz > 2.4 GHz) so 2.4G+5G MLO
-+	 * clients that performed initial Assoc on 2.4 GHz still transmit/receive
-+	 * data over 5 GHz / 6 GHz instead of being pinned to 2.4 GHz.
-+	 */
-+	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
-+		unsigned long lmap = ahsta->links_map;
-+		u8 best_lid = ahsta->assoc_link_id;
-+		int best_rank = -1;
-+		u8 lid;
+-		return ahsta->assoc_link_id;
++	/* U60_ATH12K_TX_LINK_SKIP_DORMANT_2G_V2 */
++	{
++		u8 eff_assoc_lid =
++			(ahsta->u60_fw_assoc_link_valid &&
++			 ahsta->u60_fw_assoc_link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++			 (ahsta->links_map & BIT(ahsta->u60_fw_assoc_link_id))) ?
++			ahsta->u60_fw_assoc_link_id : ahsta->assoc_link_id;
 +
-+		for_each_set_bit(lid, &lmap, IEEE80211_MLD_MAX_NUM_LINKS) {
-+			struct ath12k_link_vif *lvif;
-+			struct ieee80211_bss_conf *lconf;
-+			const struct ieee80211_channel *lchan;
-+			int rank = 5;
++		if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
++			unsigned long lmap = ahsta->links_map;
++			u8 assoc_lid = eff_assoc_lid;
++			u8 best_lid = assoc_lid;
++			int best_rank = -1;
++			u8 lid;
 +
-+			lvif = rcu_dereference(ahvif->link[lid]);
-+			if (!lvif || !lvif->is_created || !lvif->is_started)
-+				continue;
-+			if (vif->type == NL80211_IFTYPE_AP &&
-+			    (!lvif->is_up || lvif->u60_cac_running))
-+				continue;
-+			lconf = rcu_dereference(vif->link_conf[lid]);
-+			lchan = lconf ? lconf->chanreq.oper.chan : NULL;
-+			if (lchan) {
-+				if (lchan->band == NL80211_BAND_6GHZ)
-+					rank = 30;
-+				else if (lchan->band == NL80211_BAND_5GHZ)
-+					rank = 20;
-+				else if (lchan->band == NL80211_BAND_2GHZ)
-+					rank = 10;
++			if (assoc_lid < IEEE80211_MLD_MAX_NUM_LINKS &&
++			    (lmap & BIT(assoc_lid)) &&
++			    ath12k_u60_is_mlo_assoc_link_ctrl_skb(skb)) {
++				struct ath12k_link_vif *alvif =
++					rcu_dereference(ahvif->link[assoc_lid]);
++				struct ath12k_link_sta *alsta =
++					rcu_dereference(ahsta->link[assoc_lid]);
++
++				if (alvif && alvif->is_created && alvif->is_started &&
++				    alsta && !alsta->u60_mlo_dormant_fw_skip &&
++				    !alsta->u60_wnm_sleep_pinned &&
++				    (vif->type != NL80211_IFTYPE_AP ||
++				     (alvif->is_up && !alvif->u60_cac_running)))
++					return assoc_lid;
 +			}
-+			if (lid == ahsta->assoc_link_id)
-+				rank += 1;
-+			if (rank > best_rank) {
-+				best_rank = rank;
-+				best_lid = lid;
++
++			for_each_set_bit(lid, &lmap, IEEE80211_MLD_MAX_NUM_LINKS) {
++				struct ath12k_link_vif *lvif;
++				struct ath12k_link_sta *lsta;
++				struct ieee80211_bss_conf *lconf;
++				const struct ieee80211_channel *lchan;
++				int rank = 5;
++
++				lsta = rcu_dereference(ahsta->link[lid]);
++				if (!lsta || lsta->u60_mlo_dormant_fw_skip ||
++				    lsta->u60_wnm_sleep_pinned)
++					continue;
++				lvif = rcu_dereference(ahvif->link[lid]);
++				if (!lvif || !lvif->is_created || !lvif->is_started)
++					continue;
++				if (vif->type == NL80211_IFTYPE_AP &&
++				    (!lvif->is_up || lvif->u60_cac_running))
++					continue;
++				lconf = rcu_dereference(vif->link_conf[lid]);
++				lchan = lconf ? lconf->chanreq.oper.chan : NULL;
++				if (lchan) {
++					if (lchan->band == NL80211_BAND_6GHZ)
++						rank = 30;
++					else if (lchan->band == NL80211_BAND_5GHZ)
++						rank = 20;
++					else if (lchan->band == NL80211_BAND_2GHZ)
++						rank = 10;
++				}
++				if (lid == assoc_lid)
++					rank += 1;
++				if (rank > best_rank) {
++					best_rank = rank;
++					best_lid = lid;
++				}
 +			}
++			return best_lid;
 +		}
-+		return best_lid;
-+	}
-+	if (ieee80211_is_data(hdr->frame_control))
- 		return ahsta->assoc_link_id;
  
- 	/* 802.11 frame cases */
-@@ -9934,6 +10365,10 @@
+-	/* 802.11 frame cases */
+-	if (link == IEEE80211_LINK_UNSPECIFIED)
+-		link = ahsta->deflink.link_id;
++		if (ieee80211_is_data(hdr->frame_control)) {
++			u8 dlid = (link < IEEE80211_MLD_MAX_NUM_LINKS &&
++				   (ahsta->links_map & BIT(link))) ?
++				  link : eff_assoc_lid;
++			struct ath12k_link_sta *dsta =
++				dlid < IEEE80211_MLD_MAX_NUM_LINKS ?
++				rcu_dereference(ahsta->link[dlid]) : NULL;
++
++			if (dsta && (dsta->u60_mlo_dormant_fw_skip ||
++				     dsta->u60_wnm_sleep_pinned))
++				dlid = eff_assoc_lid;
++			if (vif->type == NL80211_IFTYPE_AP &&
++			    dlid < IEEE80211_MLD_MAX_NUM_LINKS) {
++				bss_conf = rcu_dereference(vif->link_conf[dlid]);
++				link_sta = rcu_dereference(sta->link[dlid]);
++				if (bss_conf && link_sta) {
++					ether_addr_copy(hdr->addr1, link_sta->addr);
++					ether_addr_copy(hdr->addr2, bss_conf->addr);
++					if (!ieee80211_has_tods(hdr->frame_control) &&
++					    !ieee80211_has_fromds(hdr->frame_control))
++						ether_addr_copy(hdr->addr3, bss_conf->addr);
++				}
++			}
++			return dlid;
++		}
++
++		/* 802.11 frame cases */
++		/* U60_ATH12K_MLO_MGMT_ASSOC_LINK_FALLBACK */
++		if (link == IEEE80211_LINK_UNSPECIFIED) {
++			if (sta->mlo && (ahsta->links_map & BIT(eff_assoc_lid)))
++				link = eff_assoc_lid;
++			else
++				link = ahsta->deflink.link_id;
++		} else if (link < IEEE80211_MLD_MAX_NUM_LINKS &&
++			   (ahsta->links_map & BIT(eff_assoc_lid))) {
++			struct ath12k_link_sta *msta =
++				rcu_dereference(ahsta->link[link]);
++
++			if (msta && (msta->u60_mlo_dormant_fw_skip ||
++				     msta->u60_wnm_sleep_pinned))
++				link = eff_assoc_lid;
++		}
++	}
+ 
+ 	if (!ieee80211_is_mgmt(hdr->frame_control))
+ 		return link;
+@@ -9934,6 +11321,10 @@
  		return -EINVAL;
  	}
  
@@ -6057,7 +7792,7 @@
  	for_each_ar(ah, ar, i) {
  		ret = ath12k_mac_start(ar);
  		if (ret) {
-@@ -10085,6 +10520,7 @@
+@@ -10085,6 +11476,7 @@
  	for_each_ar(ah, ar, i)
  		ath12k_mac_stop(ar);
  
@@ -6065,7 +7800,7 @@
  	mutex_unlock(&ah->hw_mutex);
  }
  EXPORT_SYMBOL(ath12k_mac_op_stop);
-@@ -10205,12 +10641,33 @@
+@@ -10205,12 +11597,33 @@
  	return 0;
  }
  
@@ -6100,7 +7835,7 @@
  	u32 param_id, param_value;
  	int ret;
  
-@@ -10221,6 +10678,23 @@
+@@ -10221,6 +11634,23 @@
  					IEEE80211_OFFLOAD_DECAP_ENABLED |
  					IEEE80211_OFFLOAD_ENCAP_MCAST |
  					IEEE80211_OFFLOAD_ENCAP_4ADDR);
@@ -6124,7 +7859,7 @@
  
  	if (vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED)
  		ahvif->dp_vif.tx_encap_type = ATH12K_HW_TXRX_ETHERNET;
-@@ -10256,6 +10730,9 @@
+@@ -10256,6 +11686,9 @@
  			    arvif->vdev_id, ret);
  		vif->offload_flags &= ~IEEE80211_OFFLOAD_DECAP_ENABLED;
  	}
@@ -6134,7 +7869,7 @@
  }
  
  void ath12k_mac_op_update_vif_offload(struct ieee80211_hw *hw,
-@@ -10268,7 +10745,10 @@
+@@ -10268,7 +11701,10 @@
  
  	lockdep_assert_wiphy(hw->wiphy);
  
@@ -6145,7 +7880,7 @@
  		links = vif->valid_links;
  		for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
  			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
-@@ -10276,9 +10756,11 @@
+@@ -10276,9 +11712,11 @@
  				continue;
  
  			ath12k_mac_update_vif_offload(arvif);
@@ -6158,7 +7893,33 @@
  	}
  
  	ath12k_mac_update_vif_offload(&ahvif->deflink);
-@@ -10799,20 +11281,24 @@
+@@ -10514,6 +11952,9 @@
+ 
+ 	ar->num_created_vdevs++;
+ 	arvif->is_created = true;
++	/* U60_ATH12K_VDEV_CREATE_CLEAR_MLO_LINKED */
++	arvif->u60_mlo_vdev_linked = false;
++	arvif->u60_cac_running = false;
+ 	ath12k_dbg(ab, ATH12K_DBG_MAC, "vdev %pM created, vdev_id %d\n",
+ 		   vif->addr, arvif->vdev_id);
+ 	ar->allocated_vdev_map |= 1LL << arvif->vdev_id;
+@@ -10747,9 +12188,12 @@
+ 	if (!cache)
+ 		return;
+ 
+-	if (cache->tx_conf.changed) {
+-		ret = ath12k_mac_conf_tx(arvif, cache->tx_conf.ac,
+-					 &cache->tx_conf.tx_queue_params);
++	/* U60_ATH12K_FLUSH_PER_AC_TX_CONF */
++	for (int ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
++		if (!cache->tx_conf[ac].changed)
++			continue;
++		ret = ath12k_mac_conf_tx(arvif, ac,
++					 &cache->tx_conf[ac].tx_queue_params);
+ 		if (ret)
+ 			ath12k_warn(ab,
+ 				    "unable to apply tx config parameters to vdev %d\n",
+@@ -10799,20 +12243,24 @@
  	if (!ar)
  		return NULL;
  
@@ -6196,7 +7957,7 @@
  		}
  	}
  
-@@ -10899,6 +11385,8 @@
+@@ -10899,6 +12347,8 @@
  	vif->driver_flags |= IEEE80211_VIF_SUPPORTS_UAPSD;
  
  	ath12k_mac_determine_vdev_type(vif, ahvif);
@@ -6205,7 +7966,7 @@
  
  	for_each_ar(ah, ar, i) {
  		if (!ath12k_wmi_supports_6ghz_cc_ext(ar))
-@@ -10956,6 +11444,16 @@
+@@ -10956,6 +12406,16 @@
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
@@ -6222,7 +7983,26 @@
  	reinit_completion(&ar->vdev_delete_done);
  
  	ret = ath12k_wmi_vdev_delete(ar, arvif->vdev_id);
-@@ -11146,9 +11644,15 @@
+@@ -11142,13 +12602,34 @@
+ 	if (!ar)
+ 		return -EINVAL;
+ 
++	/* U60_ATH12K_AMPDU_SKIP_DORMANT_2G_V2 */
++	{
++		struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(params->sta);
++		struct ath12k_link_sta *arsta =
++			wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
++
++		if (arsta && (arsta->u60_mlo_dormant_fw_skip ||
++			      arsta->u60_wnm_sleep_pinned)) {
++			if (params->action == IEEE80211_AMPDU_RX_START ||
++			    params->action == IEEE80211_AMPDU_RX_STOP)
++				return 0;
++			return -EOPNOTSUPP;
++		}
++	}
++
+ 	switch (params->action) {
  	case IEEE80211_AMPDU_RX_START:
  		ret = ath12k_dp_rx_ampdu_start(ar, params, link_id);
  		break;
@@ -6239,7 +8019,25 @@
  	case IEEE80211_AMPDU_TX_START:
  	case IEEE80211_AMPDU_TX_STOP_CONT:
  	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-@@ -11367,7 +11871,9 @@
+@@ -11335,11 +12816,13 @@
+ 
+ 	ml_arg->enabled = true;
+ 
+-	/* Driver always add a new link via VDEV START, FW takes
+-	 * care of internally adding this link to existing
+-	 * link vdevs which are advertised as partners below
++	/* U60_ATH12K_MLO_LINK_ADD_ONCE_PER_VDEV */
++	/* Match Stock WCN7850 vdev_mgr_start_send (0x2ba0a8..0x2ba0f4): always
++	 * include WMI_TAG_MLO_VDEV_START_PARAMS (MLO_ENABLED | IEEE_LINK_IDX_VALID)
++	 * and WMI_TAG_MLO_PARTNER_LINK_PARAMS on post-CAC VDEV_START, while only
++	 * setting MLO_LINK_ADD on the first VDEV_START after VDEV_CREATE.
+ 	 */
+-	ml_arg->link_add = true;
++	ml_arg->link_add = !arvif->u60_mlo_vdev_linked;
+ 
+ 	ml_arg->assoc_link = arvif->is_sta_assoc_link;
+ 
+@@ -11367,7 +12850,9 @@
  			continue;
  
  		partner_info->vdev_id = arvif_p->vdev_id;
@@ -6250,21 +8048,52 @@
  		partner_info->ieee_link_id = arvif_p->link_id;
  		ether_addr_copy(partner_info->addr, link_conf->addr);
  		ml_arg->num_partner_links++;
-@@ -11454,7 +11960,12 @@
+@@ -11438,12 +12923,15 @@
+ 		arg.ssid_len = ahvif->u.ap.ssid_len;
+ 		arg.hidden_ssid = ahvif->u.ap.hidden_ssid;
  
- 	arg.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
+-		/* For now allow DFS for AP mode */
+-		arg.chan_radar = !!(chandef->chan->flags & IEEE80211_CHAN_RADAR);
++		/* U60_WCN7850_AP_NO_WMI_DFS */
++		if (!ab->hw_params->single_pdev_only) {
++			/* For now allow DFS for AP mode */
++			arg.chan_radar = !!(chandef->chan->flags & IEEE80211_CHAN_RADAR);
  
--	if (!restart)
-+	/* U60_ATH12K_MLO_VDEV_NO_DUP_LINK_ADD */
-+	/* Post-DFS-CAC START_AP runs
-+	 * after VDEV_STOP (not VDEV_DELETE); WCN7850 FW retains MLD membership
-+	 * until VDEV_DELETE and asserts if MLO_LINK_ADD is sent a second time.
-+	 */
-+	if (!restart && !arvif->u60_mlo_vdev_linked)
+-		arg.freq2_radar = ctx->radar_enabled;
++			arg.freq2_radar = ctx->radar_enabled;
+ 
+-		arg.passive = arg.chan_radar;
++			arg.passive = arg.chan_radar;
++		}
+ 
+ 		spin_lock_bh(&ab->base_lock);
+ 		arg.regdomain = ar->ab->dfs_region;
+@@ -11452,8 +12940,14 @@
+ 		/* TODO: Notify if secondary 80Mhz also needs radar detection */
+ 	}
+ 
+-	arg.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
++	if (!ab->hw_params->single_pdev_only ||
++	    ahvif->vdev_type != WMI_VDEV_TYPE_AP)
++		arg.passive |= !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
+ 
++	/* U60_ATH12K_MAC_VDEV_START_TX_REFRESH */
++	ath12k_dp_u60_vdev_tx_refresh(ar, arvif);
++
++	/* U60_ATH12K_MLO_VDEV_START_POST_CAC_V2 */
+ 	if (!restart)
  		ath12k_mac_mlo_get_vdev_args(arvif, &arg.ml);
  
- 	ath12k_dbg(ab, ATH12K_DBG_MAC,
-@@ -11468,6 +11979,8 @@
+@@ -11462,12 +12956,17 @@
+ 		   arg.vdev_id, arg.freq,
+ 		   ath12k_mac_phymode_str(arg.mode), arg.punct_bitmap);
+ 
++	/* U60_MAC_RESTORE_SINGLE_FOR_320MHZ */
++	if (!restart)
++		ath12k_u60_prepare_single_mac_320mhz(arvif, chandef);
+ 	ret = ath12k_wmi_vdev_start(ar, &arg, restart);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to %s WMI vdev %i\n",
  			    restart ? "restart" : "start", arg.vdev_id);
  		return ret;
  	}
@@ -6273,7 +8102,7 @@
  
  	ret = ath12k_mac_vdev_setup_sync(ar);
  	if (ret) {
-@@ -11495,14 +12008,19 @@
+@@ -11495,14 +12994,19 @@
  	 * during CAC.
  	 */
  	/* TODO: Set the flag for other interface types as required */
@@ -6294,30 +8123,37 @@
  	}
  
  	ret = ath12k_mac_set_txbf_conf(arvif);
-@@ -11510,6 +12028,9 @@
+@@ -11510,6 +13014,12 @@
  		ath12k_warn(ab, "failed to set txbf conf for vdev %d: %d\n",
  			    arvif->vdev_id, ret);
  
++	/* U60_ATH12K_VDEV_START_RECALC_TXPOWER */
++	ath12k_mac_txpower_recalc(ar);
++
 +	/* U60_MAC_VDEV_START_WDI3 */
 +	ath12k_u60_wdi3_on_vdev_start(arvif, restart);
 +
  	return 0;
  }
  
-@@ -13768,13 +14289,44 @@
+@@ -13768,13 +15278,56 @@
  
  	lockdep_assert_wiphy(hw->wiphy);
  
-+	/* U60_ATH12K_MLO_STA_STATS_ACTIVE_LINK */
++	/* U60_ATH12K_MLO_STA_STATS_ACTIVE_LINK_V2 */
  	arsta = &ahsta->deflink;
 +	if (sta->valid_links && ahsta->links_map) {
 +		unsigned long lmap = ahsta->links_map;
 +		struct ath12k_link_sta *cand;
++		bool cur_recent = false;
++		u32 cur_kbps = 0;
 +		u8 lid;
 +
 +		for_each_set_bit(lid, &lmap, IEEE80211_MLD_MAX_NUM_LINKS) {
 +			struct ath12k_dp_link_peer_rate_info cinfo = {};
 +			struct ath12k *car;
++			bool cand_recent;
++			u32 cand_kbps;
 +
 +			cand = wiphy_dereference(hw->wiphy, ahsta->link[lid]);
 +			if (!cand)
@@ -6327,11 +8163,19 @@
 +				continue;
 +			ath12k_dp_link_peer_get_sta_rate_info_stats(ath12k_ab_to_dp(car->ab),
 +								    cand->addr, &cinfo);
-+			if ((cinfo.txrate.legacy || cinfo.txrate.nss) &&
-+			    (!(rate_info.txrate.legacy || rate_info.txrate.nss) ||
-+			     cand->link_id > arsta->link_id)) {
-+				arsta = cand;
-+				rate_info = cinfo;
++			if (cinfo.txrate.legacy || cinfo.txrate.nss) {
++				cand_recent = cinfo.u60_last_tx_jiffies &&
++					      time_before(jiffies,
++							  cinfo.u60_last_tx_jiffies + 3 * HZ);
++				cand_kbps = cfg80211_calculate_bitrate(&cinfo.txrate);
++				if (!(rate_info.txrate.legacy || rate_info.txrate.nss) ||
++				    (cand_recent && !cur_recent) ||
++				    (cand_recent == cur_recent && cand_kbps > cur_kbps)) {
++					arsta = cand;
++					rate_info = cinfo;
++					cur_recent = cand_recent;
++					cur_kbps = cand_kbps;
++				}
 +			} else if (!(rate_info.txrate.legacy || rate_info.txrate.nss) &&
 +				   cinfo.rssi_comb && !rate_info.rssi_comb) {
 +				arsta = cand;
@@ -6350,7 +8194,7 @@
  
  	db2dbm = test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
  			  ar->ab->wmi_ab.svc_map);
-@@ -13816,6 +14368,11 @@
+@@ -13816,6 +15369,11 @@
  		ath12k_fw_stats_reset(ar);
  	}
  
@@ -6362,7 +8206,7 @@
  	params.stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
  	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL)) &&
  	    ahsta->ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
-@@ -13833,12 +14390,20 @@
+@@ -13833,12 +15391,20 @@
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
  	}
  
@@ -6389,7 +8233,7 @@
  
  	spin_lock_bh(&dp->dp_lock);
  	peer = ath12k_dp_link_peer_find_by_addr(dp, arsta->addr);
-@@ -13915,12 +14480,24 @@
+@@ -13915,12 +15481,24 @@
  		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
  	}
  
@@ -6419,7 +8263,7 @@
  
  	link_sinfo->tx_retries = peer->tx_retry_count;
  	link_sinfo->tx_failed = peer->tx_retry_failed;
-@@ -14633,7 +15210,7 @@
+@@ -14633,7 +16211,7 @@
  			comb = combinations + 1;
  			memcpy(comb, combinations, sizeof(*comb));
  			comb->num_different_channels = 2;
@@ -6428,7 +8272,18 @@
  		}
  
  		goto out;
-@@ -14924,7 +15501,9 @@
+@@ -14743,7 +16321,9 @@
+ 		.extended_capabilities_len =
+ 				sizeof(ath12k_if_types_ext_capa_ap),
+ 		.eml_capabilities = 0,
+-		.mld_capa_and_ops = 0,
++		/* U60_ATH12K_IFTYPE_AP_DEFAULT_TTLM_CAPA_V3 */
++		.mld_capa_and_ops =
++			(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME << 5),
+ 	},
+ };
+ 
+@@ -14924,7 +16504,9 @@
  	ieee80211_hw_set(hw, REPORTS_LOW_ACK);
  	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
  
@@ -6439,6 +8294,58 @@
  		ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
  		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
  	}
+@@ -14970,8 +16552,20 @@
+ 	 * WMI_SERVICE_READY_EXT2_EVENT if single_chip_mlo_supp is set.
+ 	 */
+ 	if (ab->ag->mlo_capable) {
+-		ath12k_iftypes_ext_capa[2].eml_capabilities = cap->eml_cap;
+-		ath12k_iftypes_ext_capa[2].mld_capa_and_ops = cap->mld_cap;
++		/* U60_WCN7850_IFTYPE_AP_EMLSR_TTLM_CAPA_V3 */
++		ath12k_iftypes_ext_capa[1].eml_capabilities = cap->eml_cap;
++		ath12k_iftypes_ext_capa[1].mld_capa_and_ops = cap->mld_cap;
++		if (!ab->hw_params->single_pdev_only &&
++		    test_bit(312, ab->wmi_ab.svc_map)) {
++			ath12k_iftypes_ext_capa[2].eml_capabilities = cap->eml_cap;
++			ath12k_iftypes_ext_capa[2].mld_capa_and_ops = cap->mld_cap;
++		} else {
++			ath12k_iftypes_ext_capa[2].eml_capabilities = 0;
++			ath12k_iftypes_ext_capa[2].mld_capa_and_ops =
++				(cap->mld_cap & IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS) |
++				u16_encode_bits(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME,
++						IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP);
++		}
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
+ 
+ 		ieee80211_hw_set(hw, MLO_MCAST_MULTI_LINK_TX);
+@@ -14989,6 +16583,8 @@
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_STA_TX_PWR);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_ACK_SIGNAL_SUPPORT);
++	/* U60_ATH12K_ENABLE_AQL */
++	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AQL);
+ 	if (test_bit(WMI_TLV_SERVICE_BSS_COLOR_OFFLOAD,
+ 		     ab->wmi_ab.svc_map)) {
+ 		wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BSS_COLOR);
+@@ -15417,6 +17013,19 @@
+ 
+ 		ag->hw_links[ar->hw_link_id].device_id = ab->device_id;
+ 		ag->hw_links[ar->hw_link_id].pdev_idx = pdev_idx;
++		/* U60_ATH12K_SINGLE_PDEV_AG_HW_LINKS */
++		if (ab->hw_params->single_pdev_only) {
++			int k;
++
++			for (k = 0; k < ab->fw_pdev_count; k++) {
++				u32 hwl = ab->fw_pdev[k].hw_link_id;
++
++				if (hwl < ATH12K_GROUP_MAX_RADIO) {
++					ag->hw_links[hwl].device_id = ab->device_id;
++					ag->hw_links[hwl].pdev_idx = pdev_idx;
++				}
++			}
++		}
+ 
+ 		ath12k_mac_setup(ar);
+ 		ath12k_dp_pdev_pre_alloc(ar);
 --- a/drivers/net/wireless/ath/ath12k/mhi.c
 +++ b/drivers/net/wireless/ath/ath12k/mhi.c
 @@ -149,6 +149,15 @@
@@ -6668,8 +8575,43 @@
  	if (time_left == 0) {
  		ath12k_warn(ar->ab, "Timeout in receiving peer delete response\n");
  		return -ETIMEDOUT;
-@@ -152,12 +152,17 @@
+@@ -150,16 +150,54 @@
+ 	return 0;
+ }
  
++/* U60_ATH12K_PEER_ARVIF_HW_LINK_ID */
++u32 ath12k_mac_u60_get_arvif_hw_link_id(struct ath12k_link_vif *arvif);
++
++static u32 ath12k_peer_u60_vdev_hw_link_id(struct ath12k *ar, u32 vdev_id)
++{
++	struct ath12k_link_vif *arvif = ath12k_mac_get_arvif(ar, vdev_id);
++
++	return arvif ? ath12k_mac_u60_get_arvif_hw_link_id(arvif) : ar->hw_link_id;
++}
++
++/* U60_REO_DELETE_HOLD_HELPERS */
++/* In-flight deletes guard the entire operation, including ML link cleanup.
++ * A later success on the same DP must not shorten a failed delete's hold.
++ */
++static void ath12k_u60_reo_delete_begin(struct ath12k_dp *dp)
++{
++	spin_lock_bh(&dp->u60_reo_quar_lock);
++	atomic_inc(&dp->u60_peer_del_inflight);
++	spin_unlock_bh(&dp->u60_reo_quar_lock);
++}
++
++static void ath12k_u60_reo_delete_end(struct ath12k_dp *dp, int ret)
++{
++	unsigned long until;
++
++	spin_lock_bh(&dp->u60_reo_quar_lock);
++	until = jiffies + (ret ? 30 * HZ : 5 * HZ);
++	if (!dp->u60_reo_hold_until || time_after(until, dp->u60_reo_hold_until))
++		dp->u60_reo_hold_until = until ?: 1UL;
++	atomic_dec(&dp->u60_peer_del_inflight);
++	spin_unlock_bh(&dp->u60_reo_quar_lock);
++}
++
  int ath12k_peer_delete(struct ath12k *ar, u32 vdev_id, u8 *addr)
  {
 +	/* U60_PEER_DEL_REO_HOLD */
@@ -6680,47 +8622,94 @@
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
  
 -	ath12k_dp_link_peer_unassign(ath12k_ab_to_dp(ar->ab),
-+	atomic_inc(&dp->u60_peer_del_inflight);
-+	WRITE_ONCE(dp->u60_reo_hold_until, jiffies + 8 * HZ);
++	ath12k_u60_reo_delete_begin(dp);
 +
++	/* U60_ATH12K_PEER_UNASSIGN_VDEV_HWL_1 */
 +	ath12k_dp_link_peer_unassign(dp,
  				     &(ath12k_ar_to_ah(ar)->dp_hw), vdev_id,
- 				     addr, ar->hw_link_id);
+-				     addr, ar->hw_link_id);
++				     addr, ath12k_peer_u60_vdev_hw_link_id(ar, vdev_id));
  
-@@ -179,6 +184,9 @@
+ 	/*
+ 	 * Register the stack waiter before sending so the resp_event for
+@@ -179,6 +217,7 @@
  
  out:
  	ath12k_peer_delete_wait_unregister(ar, &wait);
-+	WRITE_ONCE(dp->u60_reo_hold_until,
-+		   jiffies + (ret ? 30 * HZ : 5 * HZ));
-+	atomic_dec(&dp->u60_peer_del_inflight);
++	ath12k_u60_reo_delete_end(dp, ret);
  	return ret;
  }
  
-@@ -417,16 +425,22 @@
- 		ath12k_peer_delete_wait_register(ar, &waits[link_id],
- 						 arvif->vdev_id, arsta->addr);
+@@ -287,7 +326,8 @@
+ 		peer->link_id = arsta->link_id;
+ 
+ 		/* Fill ML info into created peer */
+-		if (sta->mlo) {
++		/* U60_ATH12K_PEER_CREATE_ISOLATED_MLO_2G */
++		if (sta->mlo && arg->ml_enabled) {
+ 			ml_peer_id = ahsta->ml_peer_id;
+ 			/*
+ 			 * For chips where firmware allocates the ML peer ID,
+@@ -306,7 +346,7 @@
+ 			peer->mlo = true;
+ 		} else {
+ 			peer->ml_id = ATH12K_MLO_PEER_ID_INVALID;
+-			peer->primary_link = true;
++			peer->primary_link = !sta->mlo;
+ 			peer->mlo = false;
+ 		}
+ 	}
+@@ -316,11 +356,12 @@
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
+ 	if (arvif->link_id < IEEE80211_MLD_MAX_NUM_LINKS) {
++		/* U60_ATH12K_PEER_ASSIGN_VDEV_HWL */
+ 		ret = ath12k_dp_link_peer_assign(ath12k_ab_to_dp(ar->ab),
+ 						 &(ath12k_ar_to_ah(ar)->dp_hw),
+ 						 arvif->vdev_id, sta,
+ 						 (u8 *)arg->peer_addr, link_id,
+-						 ar->hw_link_id);
++						 ath12k_mac_u60_get_arvif_hw_link_id(arvif));
+ 	}
+ 
+ 	if (vif->type == NL80211_IFTYPE_AP && peer->dp_peer)
+@@ -400,19 +441,25 @@
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(ah->hw->wiphy, ahvif->link[link_id]);
+ 		arsta = wiphy_dereference(ah->hw->wiphy, ahsta->link[link_id]);
+-		if (!arvif || !arsta)
++		/* U60_ATH12K_ML_PEER_DEL_SKIP_DORMANT_2G */
++		if (!arvif || !arsta || arsta->u60_mlo_dormant_fw_skip ||
++		    arsta->u60_roam_evicted)
+ 			continue;
+ 
+ 		ar = arvif->ar;
+ 		if (!ar)
+ 			continue;
  
 +		/* U60_ML_PEER_DEL_REO_HOLD */
-+		WRITE_ONCE(ath12k_ab_to_dp(ar->ab)->u60_reo_hold_until,
-+			   jiffies + 8 * HZ);
- 		ret = ath12k_peer_delete_send(ar, arvif->vdev_id, arsta->addr);
- 		if (ret) {
- 			ath12k_warn(ar->ab,
++		/* U60_ML_PEER_DEL_REO_HOLD_SERIALIZED */
++		ath12k_u60_reo_delete_begin(ath12k_ab_to_dp(ar->ab));
+ 		ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
+ 
++		/* U60_ATH12K_PEER_UNASSIGN_VDEV_HWL_2 */
+ 		ath12k_dp_link_peer_unassign(ath12k_ab_to_dp(ar->ab),
+ 					     &(ath12k_ar_to_ah(ar)->dp_hw),
+ 					     arvif->vdev_id, arsta->addr,
+-					     ar->hw_link_id);
++					     ath12k_mac_u60_get_arvif_hw_link_id(arvif));
+ 
+ 		ath12k_peer_delete_wait_register(ar, &waits[link_id],
+ 						 arvif->vdev_id, arsta->addr);
+@@ -423,6 +470,7 @@
  				    "failed to delete peer vdev_id %d addr %pM ret %d\n",
  				    arvif->vdev_id, arsta->addr, ret);
  			err_ret = ret;
-+			WRITE_ONCE(ath12k_ab_to_dp(ar->ab)->u60_reo_hold_until,
-+				   jiffies + 30 * HZ);
++			ath12k_u60_reo_delete_end(ath12k_ab_to_dp(ar->ab), ret);
  			ath12k_peer_delete_wait_unregister(ar, &waits[link_id]);
  			continue;
  		}
- 
-+		atomic_inc(&ath12k_ab_to_dp(ar->ab)->u60_peer_del_inflight);
- 		set_bit(link_id, registered);
- 	}
- 
-@@ -436,14 +450,20 @@
+@@ -436,14 +484,18 @@
  	 */
  	links = ahsta->links_map;
  	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
@@ -6735,9 +8724,7 @@
  
  		ret = ath12k_wait_for_peer_delete_done(ar, &waits[link_id]);
  		ath12k_peer_delete_wait_unregister(ar, &waits[link_id]);
-+		WRITE_ONCE(link_dp->u60_reo_hold_until,
-+			   jiffies + (ret ? 30 * HZ : 5 * HZ));
-+		atomic_dec(&link_dp->u60_peer_del_inflight);
++		ath12k_u60_reo_delete_end(link_dp, ret);
  		if (ret) {
  			err_ret = ret;
  			continue;
@@ -6997,7 +8984,15 @@
  	if (!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
  	    !ieee80211_is_data(hdr->frame_control))
  		return -EOPNOTSUPP;
-@@ -253,7 +264,8 @@
+@@ -250,10 +261,16 @@
+ 	ti.flags1 |= u32_encode_bits(1, HAL_TCL_DATA_CMD_INFO3_TID_OVERWRITE);
+ 
+ 	ti.tid = ath12k_dp_tx_get_tid(skb);
++	/* U60_ATH12K_MLO_NON_ASSOC_TID0 */
++	if ((skb_cb->flags & ATH12K_SKB_HW_80211_ENCAP) &&
++	    (skb_cb->flags & ATH12K_SKB_MLO_NON_ASSOC_LINK) &&
++	    !is_mcast)
++		ti.tid = 0;
  
  	switch (ti.encap_type) {
  	case HAL_TCL_ENCAP_TYPE_NATIVE_WIFI:
@@ -7007,7 +9002,7 @@
  		if (ahvif->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
  			if ((skb->protocol == cpu_to_be16(ETH_P_PAE) &&
  			     !(skb_cb->flags & ATH12K_SKB_CIPHER_SET)) || is_null_frame)
-@@ -362,11 +374,20 @@
+@@ -362,11 +379,20 @@
  	skb_cb->paddr = ti.paddr;
  
  	if (msdu_ext_desc) {
@@ -7029,7 +9024,7 @@
  
  		skb_put(skb_ext_desc, sizeof(struct hal_tx_msdu_ext_desc));
  		memset(skb_ext_desc->data, 0, skb_ext_desc->len);
-@@ -408,6 +429,7 @@
+@@ -408,6 +434,7 @@
  		/* NOTE: It is highly unlikely we'll be running out of tcl_ring
  		 * desc because the desc is directly enqueued onto hw queue.
  		 */
@@ -7037,7 +9032,7 @@
  		ath12k_hal_srng_access_end(ab, tcl_ring);
  		dp->device_stats.tx_err.desc_na[ti.ring_id]++;
  		spin_unlock_bh(&tcl_ring->lock);
-@@ -427,22 +449,32 @@
+@@ -427,22 +454,32 @@
  		goto fail_unmap_dma_ext;
  	}
  
@@ -7078,9 +9073,75 @@
  
  	spin_unlock_bh(&tcl_ring->lock);
  
-@@ -855,7 +887,8 @@
+@@ -565,6 +602,8 @@
+ 		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
+ 		goto exit;
+ 	} else {
++		/* U60_ATH12K_DP_TX_RECLAIM_DORMANT_2G */
++		ath12k_mac_u60_notify_dormant_2g_peer(dp_pdev, peer, peer_id);
+ 		status.sta = peer->sta;
+ 	}
+ 
+@@ -610,13 +649,13 @@
+ 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_VDEVID_MISMATCH:
+ 		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
++	/* U60_ATH12K_WIFI7_HTT_TX_COMP_FREE_ALL */
+ 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_MEC_NOTIFY:
+-		/* This event is to be handled only when the driver decides to
+-		 * use WDS offload functionality.
+-		 */
++		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
+ 	default:
+ 		ath12k_warn(dp->ab, "Unknown htt wbm tx status %d\n", wbm_status);
++		ath12k_dp_tx_free_txbuf(dp, tx_ring, desc_params);
+ 		break;
+ 	}
+ }
+@@ -739,6 +778,10 @@
+ 
+ 	spin_lock_bh(&dp->dp_lock);
+ 	peer->txrate = txrate;
++	/* U60_ATH12K_UPDATE_LAST_TXRATE_FOR_AQL */
++	peer->last_txrate = txrate;
++	/* U60_ATH12K_RECORD_LAST_TX_JIFFIES */
++	peer->u60_last_tx_jiffies = jiffies;
+ 	spin_unlock_bh(&dp->dp_lock);
+ }
+ 
+@@ -761,8 +804,16 @@
+ 	struct ath12k_dp_link_peer *peer;
+ 	struct rate_info rate;
+ 
+-	if (WARN_ON_ONCE(ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)) {
+-		/* Must not happen */
++	/* U60_ATH12K_WIFI7_NON_TQM_REL_CLEANUP */
++	if (unlikely(ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)) {
++		skb_cb = ATH12K_SKB_CB(msdu);
++		dma_unmap_single(dp->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++		if (skb_cb->paddr_ext_desc) {
++			dma_unmap_single(dp->dev, skb_cb->paddr_ext_desc,
++					 desc_params->skb_ext_desc->len, DMA_TO_DEVICE);
++			dev_kfree_skb_any(desc_params->skb_ext_desc);
++		}
++		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
+ 		return;
+ 	}
+ 
+@@ -854,8 +905,18 @@
+ 	ath12k_wifi7_dp_tx_update_txcompl(dp_pdev, ts);
  
  	peer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, ts->peer_id);
++	/* U60_ATH12K_DP_TX_COMPL_RECLAIM_DORMANT_2G */
++	if (peer) {
++		if (ts->pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11B)
++			ath12k_mac_u60_notify_mlo_2g_ppdu_peerid(dp_pdev,
++								 ts->peer_id);
++		else
++			ath12k_mac_u60_notify_dormant_2g_peer(dp_pdev, peer,
++							      ts->peer_id);
++	}
  	if (!peer || !peer->sta) {
 -		ath12k_err(ab,
 +		/* U60_ATH12K_DPTX_PEER_DBG */
@@ -7088,6 +9149,30 @@
  			   "dp_tx: failed to find the peer with peer_id %d\n",
  			   ts->peer_id);
  		ieee80211_free_txskb(ath12k_pdev_dp_to_hw(dp_pdev), msdu);
+@@ -968,6 +1029,8 @@
+ 		tx_ring->tx_status_tail =
+ 			ATH12K_TX_COMPL_NEXT(ring_size, tx_ring->tx_status_tail);
+ 		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
++		/* U60_ATH12K_WIFI7_TX_STATUS_ZERO_INIT */
++		memset(&ts, 0, sizeof(ts));
+ 		ath12k_wifi7_dp_tx_status_parse(dp, tx_status, &ts);
+ 
+ 		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
+@@ -1074,10 +1137,13 @@
+ 					HAL_TX_ADDRY_EN),
+ 					HAL_TX_BANK_CONFIG_ADDRY_EN);
+ 
++	/* U60_ATH12K_WIFI7_BANK_CONFIG_PMAC_ID */
+ 	bank_config |= u32_encode_bits(ieee80211_vif_is_mesh(ahvif->vif) ? 3 : 0,
+ 					HAL_TX_BANK_CONFIG_MESH_EN) |
+ 			u32_encode_bits(dp_link_vif->vdev_id_check_en,
+-					HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN);
++					HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN) |
++			u32_encode_bits(dp_link_vif->lmac_id,
++					HAL_TX_BANK_CONFIG_PMAC_ID);
+ 
+ 	bank_config |= u32_encode_bits(0, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);
+ 
 --- a/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
 +++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_tx.h
 @@ -13,4 +13,7 @@
@@ -7170,7 +9255,37 @@
  		.download_calib = false,
  		.supports_suspend = true,
  		.tcl_ring_retry = false,
-@@ -1160,9 +1162,56 @@
+@@ -997,8 +999,18 @@
+ 
+ 	if (sta) {
+ 		ahsta = ath12k_sta_to_ahsta(control->sta);
+-		if (ahsta && ahsta->enable_4addr)
+-			arsta = rcu_dereference(ahsta->link[link_id]);
++		if (ahsta) {
++			u8 fw_assoc_lid;
++
++			if (ahsta->enable_4addr)
++				arsta = rcu_dereference(ahsta->link[link_id]);
++			/* U60_ATH12K_MLO_NON_ASSOC_TID0_V2 */
++			fw_assoc_lid = ahsta->u60_fw_assoc_link_valid ?
++				       ahsta->u60_fw_assoc_link_id :
++				       ahsta->assoc_link_id;
++			if (sta->mlo && link_id != fw_assoc_lid)
++				skb_cb->flags |= ATH12K_SKB_MLO_NON_ASSOC_LINK;
++		}
+ 	}
+ 
+ 	/* This is case only for P2P_GO */
+@@ -1091,6 +1103,8 @@
+ 									info_flags);
+ 			}
+ 
++			/* U60_ATH12K_MLO_MCAST_CLEAR_AQL_EST */
++			ieee80211_info_set_tx_time_est(IEEE80211_SKB_CB(msdu_copied), 0);
+ 			skb_cb = ATH12K_SKB_CB(msdu_copied);
+ 			skb_cb->link_id = link_id;
+ 			skb_cb->vif = vif;
+@@ -1160,9 +1174,56 @@
  	}
  }
  
@@ -7328,15 +9443,523 @@
  #include <linux/cleanup.h>
  #include <linux/percpu.h>
  #include <linux/refcount.h>
-@@ -513,6 +514,7 @@
+@@ -26,6 +27,253 @@
+ #include "p2p.h"
+ #include "testmode.h"
+ 
++/* U60_ATH12K_MLD_CAPA_CACHE_HELPERS */
++#include <linux/ieee80211-eht.h>
++
++struct ath12k_u60_mld_capa_entry {
++	u8 mld_addr[ETH_ALEN];
++	u8 link_addr[ETH_ALEN];
++	u16 mld_capa_op;
++	u16 max_simul_links;
++	unsigned long updated;
++	bool valid;
++};
++
++static DEFINE_SPINLOCK(ath12k_u60_mld_capa_lock);
++static struct ath12k_u60_mld_capa_entry ath12k_u60_mld_capa_tbl[32];
++
++void ath12k_u60_cache_assoc_req_mld_capa(const struct sk_buff *skb)
++{
++	const struct ieee80211_mgmt *mgmt;
++	const struct element *elem;
++	const struct ieee80211_multi_link_elem *mle;
++	const struct ieee80211_mle_basic_common_info *ci;
++	const u8 *ies;
++	size_t hdr_ies_off, ies_len, mle_len, min_common;
++	u16 control, mld_capa_op = 0, max_simul = 1;
++	unsigned int i, target = 0;
++	unsigned long oldest = jiffies;
++
++	if (!skb || skb_is_nonlinear(skb) || skb->len < 28)
++		return;
++
++	mgmt = (const struct ieee80211_mgmt *)skb->data;
++	if (ieee80211_is_assoc_req(mgmt->frame_control))
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.assoc_req.variable);
++	else if (ieee80211_is_reassoc_req(mgmt->frame_control))
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.reassoc_req.variable);
++	else
++		return;
++
++	if (skb->len <= hdr_ies_off)
++		return;
++
++	ies = skb->data + hdr_ies_off;
++	ies_len = skb->len - hdr_ies_off;
++	elem = cfg80211_find_ext_elem(WLAN_EID_EXT_EHT_MULTI_LINK, ies, ies_len);
++	if (!elem || elem->datalen < 1 + sizeof(*mle) + sizeof(*ci))
++		return;
++
++	mle = (const void *)(elem->data + 1);
++	mle_len = elem->datalen - 1;
++	control = le16_to_cpu(mle->control);
++	if (u16_get_bits(control, IEEE80211_ML_CONTROL_TYPE) !=
++	    IEEE80211_ML_CONTROL_TYPE_BASIC)
++		return;
++
++	min_common = sizeof(*ci);
++	if (control & IEEE80211_MLC_BASIC_PRES_LINK_ID)
++		min_common += 1;
++	if (control & IEEE80211_MLC_BASIC_PRES_BSS_PARAM_CH_CNT)
++		min_common += 1;
++	if (control & IEEE80211_MLC_BASIC_PRES_MED_SYNC_DELAY)
++		min_common += 2;
++	if (control & IEEE80211_MLC_BASIC_PRES_EML_CAPA)
++		min_common += 2;
++	if (control & IEEE80211_MLC_BASIC_PRES_MLD_CAPA_OP)
++		min_common += 2;
++
++	ci = (const void *)mle->variable;
++	if (ci->len < min_common || mle_len < sizeof(*mle) + ci->len)
++		return;
++
++	if (control & IEEE80211_MLC_BASIC_PRES_MLD_CAPA_OP) {
++		mld_capa_op = ieee80211_mle_get_mld_capa_op((const u8 *)mle);
++		max_simul = (mld_capa_op & IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS) + 1;
++	}
++
++	spin_lock_bh(&ath12k_u60_mld_capa_lock);
++	for (i = 0; i < ARRAY_SIZE(ath12k_u60_mld_capa_tbl); i++) {
++		struct ath12k_u60_mld_capa_entry *e = &ath12k_u60_mld_capa_tbl[i];
++
++		if (e->valid &&
++		    (ether_addr_equal(e->mld_addr, ci->mld_mac_addr) ||
++		     ether_addr_equal(e->link_addr, mgmt->sa))) {
++			target = i;
++			break;
++		}
++		if (!e->valid) {
++			target = i;
++			oldest = 0;
++		} else if (oldest && time_before(e->updated, oldest)) {
++			oldest = e->updated;
++			target = i;
++		}
++	}
++	ether_addr_copy(ath12k_u60_mld_capa_tbl[target].mld_addr, ci->mld_mac_addr);
++	ether_addr_copy(ath12k_u60_mld_capa_tbl[target].link_addr, mgmt->sa);
++	ath12k_u60_mld_capa_tbl[target].mld_capa_op = mld_capa_op;
++	ath12k_u60_mld_capa_tbl[target].max_simul_links = max_simul;
++	ath12k_u60_mld_capa_tbl[target].updated = jiffies;
++	ath12k_u60_mld_capa_tbl[target].valid = true;
++	spin_unlock_bh(&ath12k_u60_mld_capa_lock);
++}
++
++u16 ath12k_u60_lookup_mlo_max_simul_links(const u8 *mld_addr,
++					  const u8 *link_addr)
++{
++	u16 res = 0;
++	unsigned int i;
++
++	spin_lock_bh(&ath12k_u60_mld_capa_lock);
++	for (i = 0; i < ARRAY_SIZE(ath12k_u60_mld_capa_tbl); i++) {
++		const struct ath12k_u60_mld_capa_entry *e =
++			&ath12k_u60_mld_capa_tbl[i];
++
++		if (!e->valid)
++			continue;
++		if ((mld_addr && ether_addr_equal(e->mld_addr, mld_addr)) ||
++		    (link_addr && ether_addr_equal(e->link_addr, link_addr))) {
++			res = e->max_simul_links;
++			break;
++		}
++	}
++	spin_unlock_bh(&ath12k_u60_mld_capa_lock);
++
++	return res;
++}
++
++/* U60_ATH12K_STAMP_AP_TTLM_MLD_CAPA_IMPL_V3 */
++void ath12k_u60_stamp_ap_ttlm_mld_capa_buf(u8 *frame, size_t frame_len)
++{
++	static bool logged_bcn, logged_assoc;
++	const struct ieee80211_mgmt *mgmt;
++	const struct element *ttlm_elem, *ml_elem, *elem;
++	struct ieee80211_multi_link_elem *mle;
++	size_t hdr_ies_off, ies_len, mle_len, off, ttlm_tot;
++	const u8 *ml_end, *ttlm_ptr, *vs_ptr = NULL;
++	bool is_bcn = false, is_assoc = false, reordered = false;
++	u16 control, capa;
++	u8 common_len;
++	u8 *ies;
++
++	if (!frame || frame_len < 32)
++		return;
++
++	mgmt = (const struct ieee80211_mgmt *)frame;
++	if (ieee80211_is_beacon(mgmt->frame_control)) {
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++		is_bcn = true;
++	} else if (ieee80211_is_probe_resp(mgmt->frame_control)) {
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.probe_resp.variable);
++	} else if (ieee80211_is_assoc_resp(mgmt->frame_control)) {
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
++		is_assoc = true;
++	} else if (ieee80211_is_reassoc_resp(mgmt->frame_control)) {
++		hdr_ies_off = offsetof(struct ieee80211_mgmt, u.reassoc_resp.variable);
++		is_assoc = true;
++	} else {
++		return;
++	}
++
++	if (frame_len <= hdr_ies_off)
++		return;
++
++	ies = frame + hdr_ies_off;
++	ies_len = frame_len - hdr_ies_off;
++	ttlm_elem = cfg80211_find_ext_elem(WLAN_EID_EXT_TID_TO_LINK_MAPPING,
++					   ies, ies_len);
++	if (!ttlm_elem)
++		return;
++
++	ml_elem = cfg80211_find_ext_elem(WLAN_EID_EXT_EHT_MULTI_LINK,
++					 ies, ies_len);
++	if (!ml_elem ||
++	    ml_elem->datalen < 1 + sizeof(*mle) +
++			       sizeof(struct ieee80211_mle_basic_common_info))
++		return;
++
++	mle = (struct ieee80211_multi_link_elem *)((u8 *)ml_elem->data + 1);
++	mle_len = ml_elem->datalen - 1;
++	control = le16_to_cpu(mle->control);
++	if (u16_get_bits(control, IEEE80211_ML_CONTROL_TYPE) !=
++	    IEEE80211_ML_CONTROL_TYPE_BASIC ||
++	    !(control & IEEE80211_MLC_BASIC_PRES_MLD_CAPA_OP))
++		return;
++
++	common_len = mle->variable[0];
++	off = sizeof(struct ieee80211_mle_basic_common_info);
++	if (control & IEEE80211_MLC_BASIC_PRES_LINK_ID)
++		off += 1;
++	if (control & IEEE80211_MLC_BASIC_PRES_BSS_PARAM_CH_CNT)
++		off += 1;
++	if (control & IEEE80211_MLC_BASIC_PRES_MED_SYNC_DELAY)
++		off += 2;
++	if (control & IEEE80211_MLC_BASIC_PRES_EML_CAPA)
++		off += 2;
++
++	if (common_len < off + 2 || mle_len < sizeof(*mle) + common_len)
++		return;
++
++	capa = get_unaligned_le16(mle->variable + off);
++	if (u16_get_bits(capa, IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP) !=
++	    IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME &&
++	    u16_get_bits(capa, IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP) !=
++	    IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_DIFF) {
++		capa = (capa & ~IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP) |
++		       u16_encode_bits(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME,
++				       IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP);
++		put_unaligned_le16(capa, mle->variable + off);
++	}
++
++	/* IEEE Std 802.11be-2024 Table 9-35 / 9-36 / 9-42: relocate Ext 109
++	 * (TID-To-Link Mapping) before trailing Vendor Specific (EID 221) IEs
++	 * without altering total frame length or earlier TIM/MBSSID/MLE offsets.
++	 */
++	ml_end = (const u8 *)ml_elem + 2 + ml_elem->datalen;
++	ttlm_ptr = (const u8 *)ttlm_elem;
++	ttlm_tot = 2 + ttlm_elem->datalen;
++	if (ml_end < ies + ies_len && ttlm_ptr >= ml_end &&
++	    ttlm_tot <= 32 && ttlm_ptr + ttlm_tot <= ies + ies_len) {
++		for_each_element(elem, ml_end, (ies + ies_len) - ml_end) {
++			if (elem->id == WLAN_EID_VENDOR_SPECIFIC) {
++				vs_ptr = (const u8 *)elem;
++				break;
++			}
++		}
++		if (vs_ptr && vs_ptr < ttlm_ptr) {
++			u8 saved[32];
++			u8 *dst = frame + (vs_ptr - frame);
++			size_t shift = ttlm_ptr - vs_ptr;
++
++			memcpy(saved, ttlm_ptr, ttlm_tot);
++			memmove(dst + ttlm_tot, dst, shift);
++			memcpy(dst, saved, ttlm_tot);
++			reordered = true;
++		}
++	}
++
++	if (is_bcn && !logged_bcn) {
++		logged_bcn = true;
++		pr_info("u60_mlo: stamped Beacon Basic MLE TTLM cap=0x%04x & Ext 109 before VS IEs (reordered=%d len=%zu)\n",
++			capa, reordered, frame_len);
++	} else if (is_assoc && !logged_assoc) {
++		logged_assoc = true;
++		pr_info("u60_mlo: stamped AssocResp Basic MLE TTLM cap=0x%04x & Ext 109 before VS IEs (reordered=%d len=%zu)\n",
++			capa, reordered, frame_len);
++	}
++}
++
+ struct ath12k_wmi_svc_ready_parse {
+ 	bool wmi_svc_bitmap_done;
+ };
+@@ -427,8 +675,10 @@
+ 		(ret != -EAGAIN);
+ 	}), WMI_SEND_TIMEOUT_HZ);
+ 
+-	if (ret == -EAGAIN)
++	if (ret == -EAGAIN) {
+ 		ath12k_warn(wmi_ab->ab, "wmi command %d timeout\n", cmd_id);
++		ath12k_u60_wmi_timeout_watchdog(wmi_ab->ab, cmd_id); /* U60_WMI_TIMEOUT_WD_HOOK */
++	}
+ 
+ 	return ret;
+ }
+@@ -513,6 +763,12 @@
  	fw_pdev->supported_bands = supported_bands;
  	fw_pdev->pdev_id = ath12k_wmi_mac_phy_get_pdev_id(mac_caps);
  	fw_pdev->phy_id = le32_to_cpu(mac_caps->phy_id);
-+	fw_pdev->hw_link_id = ath12k_wmi_mac_phy_get_hw_link_id(mac_caps); /* U60_WMI_FW_PDEV_HW_LINK_ID */
++	/* U60_WMI_FW_PDEV_HW_LINK_ID_V3 */
++	fw_pdev->hw_link_id = ath12k_wmi_mac_phy_get_hw_link_id(mac_caps);
++	ath12k_info(ab,
++		    "u60_wmi: fw_pdev[%u] pdev_id=%u phy_id=%u hw_link_id=%u bands=0x%x\n",
++		    ab->fw_pdev_count, fw_pdev->pdev_id, fw_pdev->phy_id,
++		    fw_pdev->hw_link_id, fw_pdev->supported_bands);
  	ab->fw_pdev_count++;
  
  	/* Take non-zero tx/rx chainmask. If tx/rx chainmask differs from
-@@ -4199,6 +4201,7 @@
+@@ -2083,6 +2339,8 @@
+ 	tlv = ptr;
+ 	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_BYTE, aligned_len);
+ 	memcpy(tlv->value, bcn->data, bcn->len);
++	/* U60_ATH12K_BCN_TMPL_STAMP_TTLM_CAPA */
++	ath12k_u60_stamp_ap_ttlm_mld_capa_buf(tlv->value, bcn->len);
+ 
+ 	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_BCN_TMPL_CMDID);
+ 	if (ret) {
+@@ -2265,11 +2523,21 @@
+ 	      (sizeof(*he_mcs) * arg->peer_he_mcs_count) +
+ 	      TLV_HDR_SIZE + (sizeof(*eht_mcs) * arg->peer_eht_mcs_count);
+ 
+-	if (arg->ml.enabled)
++	if (arg->ml.enabled) {
++		u32 u60_num_partner_tlvs =
++			arg->ml.num_partner_links +
++			(arg->ml.u60_include_self_link ? 1 : 0);
++
+ 		len += TLV_HDR_SIZE + sizeof(*ml_params) +
+-		       TLV_HDR_SIZE + (arg->ml.num_partner_links * sizeof(*partner_info));
+-	else
++		       TLV_HDR_SIZE + (u60_num_partner_tlvs * sizeof(*partner_info));
++		/* U60_WMI_PEER_ASSOC_T2LM_LEN_V2 */
++		if (arg->ml.u60_t2lm_send)
++			len += TLV_HDR_SIZE +
++			       (ATH12K_WMI_T2LM_MAX_NUM_TIDS *
++				sizeof(struct wmi_mlo_tid_to_link_map_ie_info));
++	} else {
+ 		len += (2 * TLV_HDR_SIZE);
++	}
+ 
+ 	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, len);
+ 	if (!skb)
+@@ -2425,6 +2693,9 @@
+ 	ml_params->logical_link_idx = cpu_to_le32(arg->ml.logical_link_idx);
+ 	ml_params->ml_peer_id = cpu_to_le32(arg->ml.ml_peer_id);
+ 	ml_params->ieee_link_id = cpu_to_le32(arg->ml.ieee_link_id);
++	/* U60_WCN7850_WMI_SEND_MAX_SIMUL_LINKS_V3 */
++	ml_params->max_num_simultaneous_links =
++		cpu_to_le32(arg->ml.max_num_simultaneous_links);
+ 
+ 	eml_cap = arg->ml.eml_cap;
+ 	if (u16_get_bits(eml_cap, IEEE80211_EML_CAP_EMLSR_SUPP)) {
+@@ -2468,7 +2739,10 @@
+ 		cmd->peer_eht_ops = cpu_to_le32(IEEE80211_EHT_OPER_MCS15_DISABLE);
+ 
+ 	tlv = ptr;
+-	len = arg->ml.enabled ? arg->ml.num_partner_links * sizeof(*partner_info) : 0;
++	len = arg->ml.enabled ?
++	      ((arg->ml.num_partner_links +
++		(arg->ml.u60_include_self_link ? 1 : 0)) *
++	       sizeof(*partner_info)) : 0;
+ 	/* fill ML Partner links */
+ 	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, len);
+ 	ptr += TLV_HDR_SIZE;
+@@ -2476,10 +2750,37 @@
+ 	if (len == 0)
+ 		goto send;
+ 
++	/* U60_WCN7850_WMI_FILL_PARTNER_INFO_68B_V2 */
++	if (arg->ml.u60_include_self_link) {
++		partner_info = ptr;
++		memset(partner_info, 0, sizeof(*partner_info));
++		partner_info->tlv_header =
++			ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_PARTNER_LINK_PARAMS_PEER_ASSOC,
++					       sizeof(*partner_info));
++		partner_info->vdev_id =
++			cpu_to_le32(arg->ml.u60_self_info.vdev_id);
++		partner_info->ieee_link_id =
++			cpu_to_le32(arg->ml.u60_self_info.ieee_link_id);
++		ether_addr_copy(partner_info->ap_link_addr.addr,
++				arg->ml.u60_self_info.ap_link_addr);
++		partner_info->mhz =
++			cpu_to_le32(arg->ml.u60_self_info.mhz);
++		partner_info->band_center_freq1 =
++			cpu_to_le32(arg->ml.u60_self_info.band_center_freq1);
++		partner_info->band_center_freq2 =
++			cpu_to_le32(arg->ml.u60_self_info.band_center_freq2);
++		partner_info->phymode =
++			cpu_to_le32(arg->ml.u60_self_info.phymode & 0x3f);
++		ether_addr_copy(partner_info->sta_link_addr.addr,
++				arg->ml.u60_self_info.addr);
++		ptr += sizeof(*partner_info);
++	}
++
+ 	for (i = 0; i < arg->ml.num_partner_links; i++) {
+ 		u32 cmd = WMI_TAG_MLO_PARTNER_LINK_PARAMS_PEER_ASSOC;
+ 
+ 		partner_info = ptr;
++		memset(partner_info, 0, sizeof(*partner_info));
+ 		partner_info->tlv_header = ath12k_wmi_tlv_cmd_hdr(cmd,
+ 								  sizeof(*partner_info));
+ 		partner_info->vdev_id = cpu_to_le32(arg->ml.partner_info[i].vdev_id);
+@@ -2502,10 +2803,55 @@
+ 
+ 		partner_info->logical_link_idx =
+ 			cpu_to_le32(arg->ml.partner_info[i].logical_link_idx);
++		partner_info->ieee_link_id =
++			cpu_to_le32(arg->ml.partner_info[i].ieee_link_id);
++		ether_addr_copy(partner_info->ap_link_addr.addr,
++				arg->ml.partner_info[i].ap_link_addr);
++		partner_info->mhz =
++			cpu_to_le32(arg->ml.partner_info[i].mhz);
++		partner_info->band_center_freq1 =
++			cpu_to_le32(arg->ml.partner_info[i].band_center_freq1);
++		partner_info->band_center_freq2 =
++			cpu_to_le32(arg->ml.partner_info[i].band_center_freq2);
++		partner_info->phymode =
++			cpu_to_le32(arg->ml.partner_info[i].phymode & 0x3f);
++		ether_addr_copy(partner_info->sta_link_addr.addr,
++				arg->ml.partner_info[i].addr);
+ 		ptr += sizeof(*partner_info);
+ 	}
+ 
+ send:
++	/* U60_WMI_PEER_ASSOC_ADD_T2LM_TLV */
++	if (arg->ml.enabled && arg->ml.u60_t2lm_send) {
++		struct wmi_mlo_tid_to_link_map_ie_info *t2lm_info;
++		size_t t2lm_arr_len = ATH12K_WMI_T2LM_MAX_NUM_TIDS *
++				      sizeof(*t2lm_info);
++		u32 tid;
++
++		tlv = ptr;
++		tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT,
++						 t2lm_arr_len);
++		ptr += TLV_HDR_SIZE;
++
++		for (tid = 0; tid < ATH12K_WMI_T2LM_MAX_NUM_TIDS; tid++) {
++			u32 val;
++
++			t2lm_info = ptr;
++			t2lm_info->tlv_header =
++				ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_PEER_TID_TO_LINK_MAP_INFO,
++						       sizeof(*t2lm_info));
++			val = u32_encode_bits(tid, WMI_MLO_T2LM_INFO_TID_NUM) |
++			      u32_encode_bits(ATH12K_WMI_T2LM_DIR_BIDI,
++					      WMI_MLO_T2LM_INFO_DIRECTION) |
++			      u32_encode_bits(arg->ml.u60_t2lm_hw_link_map,
++					      WMI_MLO_T2LM_INFO_LINK_MAP);
++			if (arg->ml.u60_t2lm_default_map)
++				val |= WMI_MLO_T2LM_INFO_DEFAULT_LINK_MAP;
++			t2lm_info->tid_to_link_map_info = cpu_to_le32(val);
++			ptr += sizeof(*t2lm_info);
++		}
++	}
++
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_WMI,
+ 		   "wmi peer assoc vdev id %d assoc id %d peer mac %pM peer_flags %x rate_caps %x peer_caps %x listen_intval %d ht_caps %x max_mpdu %d nss %d phymode %d peer_mpdu_density %d vht_caps %x he cap_info %x he ops %x he cap_info_ext %x he phy %x %x %x peer_bw_rxnss_override %x peer_flags_ext %x eht mac_cap %x %x eht phy_cap %x %x %x peer_eht_ops %x\n",
+ 		   cmd->vdev_id, cmd->peer_associd, arg->peer_mac,
+@@ -2532,6 +2878,77 @@
+ 	return ret;
+ }
+ 
++/* U60_WMI_MLO_PEER_T2LM_SEND_IMPL_V2 */
++int ath12k_wmi_u60_send_mlo_peer_t2lm_cmd(struct ath12k *ar,
++					  u32 pdev_id,
++					  const u8 *link_peer_addr,
++					  u16 ieee_link_map,
++					  bool default_map)
++{
++	struct ath12k_wmi_pdev *wmi = ar ? ar->wmi : NULL;
++	struct wmi_mlo_peer_tid_to_link_map_fixed_param *cmd;
++	struct wmi_mlo_tid_to_link_map_ie_info *info;
++	struct wmi_tlv *tlv;
++	struct sk_buff *skb;
++	size_t arr_len, total_len;
++	void *ptr;
++	u32 tid;
++	int ret;
++
++	if (!wmi || !link_peer_addr || pdev_id > 2)
++		return -EINVAL;
++
++	arr_len = ATH12K_WMI_T2LM_MAX_NUM_TIDS * sizeof(*info);
++	total_len = sizeof(*cmd) + TLV_HDR_SIZE + arr_len;
++	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, total_len);
++	if (!skb)
++		return -ENOMEM;
++
++	ptr = skb->data;
++	cmd = ptr;
++	cmd->tlv_header =
++		ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_PEER_TID_TO_LINK_MAP_FIXED_PARAM,
++				       sizeof(*cmd));
++	cmd->pdev_id = cpu_to_le32(pdev_id);
++	ether_addr_copy(cmd->link_peer_macaddr.addr, link_peer_addr);
++	cmd->mapping_switch_time = 0;
++	cmd->expected_duration = 0;
++	ptr += sizeof(*cmd);
++
++	tlv = ptr;
++	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, arr_len);
++	ptr += TLV_HDR_SIZE;
++
++	for (tid = 0; tid < ATH12K_WMI_T2LM_MAX_NUM_TIDS; tid++) {
++		u32 val;
++
++		info = ptr;
++		info->tlv_header =
++			ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_TID_TO_LINK_MAP_IE_INFO,
++					       sizeof(*info));
++		val = u32_encode_bits(tid, WMI_MLO_T2LM_INFO_TID_NUM) |
++		      u32_encode_bits(ATH12K_WMI_T2LM_DIR_BIDI,
++				      WMI_MLO_T2LM_INFO_DIRECTION) |
++		      u32_encode_bits(ieee_link_map,
++				      WMI_MLO_T2LM_INFO_LINK_MAP);
++		if (default_map)
++			val |= WMI_MLO_T2LM_INFO_DEFAULT_LINK_MAP;
++		info->tid_to_link_map_info = cpu_to_le32(val);
++		ptr += sizeof(*info);
++	}
++
++	ret = ath12k_wmi_cmd_send(wmi, skb,
++				  WMI_MLO_PEER_TID_TO_LINK_MAP_CMDID);
++	if (ret) {
++		ath12k_warn(ar->ab,
++			    "u60_mlo: failed to send WMI_MLO_PEER_TID_TO_LINK_MAP_CMDID for %pM: %d\n",
++			    link_peer_addr, ret);
++		dev_kfree_skb(skb);
++	}
++
++	return ret;
++}
++
+ void ath12k_wmi_start_scan_init(struct ath12k *ar,
+ 				struct ath12k_wmi_scan_req_arg *arg)
+ {
+@@ -4009,6 +4426,8 @@
+ 	tlv = ptr;
+ 	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_BYTE, aligned_len);
+ 	memcpy(tlv->value, tmpl->data, tmpl->len);
++	/* U60_ATH12K_PRB_TMPL_STAMP_TTLM_CAPA */
++	ath12k_u60_stamp_ap_ttlm_mld_capa_buf(tlv->value, tmpl->len);
+ 
+ 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_PRB_TMPL_CMDID);
+ 	if (ret) {
+@@ -4199,6 +4618,7 @@
  	wmi_cfg->bpf_instruction_size = cpu_to_le32(tg_cfg->bpf_instruction_size);
  	wmi_cfg->max_bssid_rx_filters = cpu_to_le32(tg_cfg->max_bssid_rx_filters);
  	wmi_cfg->use_pdev_id = cpu_to_le32(tg_cfg->use_pdev_id);
@@ -7344,7 +9967,7 @@
  	wmi_cfg->flag1 = cpu_to_le32(tg_cfg->atf_config |
  				     WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64 |
  				     WMI_RSRC_CFG_FLAG1_ACK_RSSI);
-@@ -7089,6 +7092,8 @@
+@@ -7089,6 +7509,8 @@
  
  		ether_addr_copy(ab->mac_addr,
  				fixed_param.ready_event_min.mac_addr.addr);
@@ -7353,7 +9976,7 @@
  		ab->pktlog_defs_checksum = le32_to_cpu(fixed_param.pktlog_defs_checksum);
  		ab->wmi_ready = true;
  		break;
-@@ -7325,7 +7330,11 @@
+@@ -7325,7 +7747,11 @@
  		goto exit;
  	}
  
@@ -7366,7 +9989,35 @@
  	    (rx_ev.status & (WMI_RX_STATUS_ERR_DECRYPT |
  			     WMI_RX_STATUS_ERR_KEY_CACHE_MISS |
  			     WMI_RX_STATUS_ERR_CRC))) {
-@@ -8447,8 +8456,11 @@
+@@ -7428,6 +7854,10 @@
+ 
+ 	if (ieee80211_is_beacon(hdr->frame_control))
+ 		ath12k_mac_handle_beacon(ar, skb);
++	/* U60_ATH12K_MGMT_RX_CACHE_MLD_CAPA */
++	if (ieee80211_is_assoc_req(hdr->frame_control) ||
++	    ieee80211_is_reassoc_req(hdr->frame_control))
++		ath12k_u60_cache_assoc_req_mld_capa(skb);
+ 
+ send_rx:
+ 	ath12k_dbg(ab, ATH12K_DBG_MGMT,
+@@ -7625,6 +8055,16 @@
+ 		   "peer sta kickout event %pM reason: %d rssi: %d\n",
+ 		   arg.mac_addr, arg.reason, arg.rssi);
+ 
++	/* U60_WCN7850_IGNORE_WNM_PINNED_2G_KICKOUT */
++	if ((arsta->u60_wnm_sleep_pinned || arsta->u60_mlo_dormant_fw_skip) &&
++	    arvif->ahvif->vif->type == NL80211_IFTYPE_AP &&
++	    hweight16(ahsta->links_map) > 1) {
++		ath12k_dbg(ab, ATH12K_DBG_WMI,
++			   "u60_mlo: ignoring kickout reason %d on dormant 2.4G peer %pM\n",
++			   arg.reason, arg.mac_addr);
++		goto exit;
++	}
++
+ 	switch (arg.reason) {
+ 	case WMI_PEER_STA_KICKOUT_REASON_INACTIVITY:
+ 		if (arvif->ahvif->vif->type == NL80211_IFTYPE_STATION) {
+@@ -8447,8 +8887,11 @@
  			goto exit;
  		}
  
@@ -7379,7 +10030,7 @@
  			spin_lock_bh(&ab->base_lock);
  			arsta = ath12k_link_sta_find_by_addr(ab, arvif->bssid);
  			if (arsta) {
-@@ -8563,6 +8575,12 @@
+@@ -8563,6 +9006,12 @@
  		return -EPROTO;
  	}
  
@@ -7392,7 +10043,7 @@
  	ath12k_dbg(ab, ATH12K_DBG_WMI,
  		   "stats bssid %pM vif %p\n",
  		   arvif->bssid, arvif->ahvif->vif);
-@@ -8661,9 +8679,9 @@
+@@ -8661,9 +9110,9 @@
  		}
  		rcu_read_unlock();
  
@@ -7405,6 +10056,148 @@
  
  		list_splice_tail_init(&stats->vdevs,
  				      &ar->fw_stats.vdevs);
+@@ -10377,6 +10826,11 @@
+ 	case WMI_VDEV_START_RESP_EVENTID:
+ 		ath12k_vdev_start_resp_event(ab, skb);
+ 		break;
++	/* U60_WMI_HW_MODE_RESP_EVENT */
++	case WMI_PDEV_SET_HW_MODE_RESP_EVENTID:
++	case WMI_PDEV_HW_MODE_TRANSITION_EVENTID:
++		ath12k_u60_wmi_on_hw_mode_event(ab, id, skb);
++		break;
+ 	case WMI_OFFLOAD_BCN_TX_STATUS_EVENTID:
+ 		ath12k_bcn_tx_status_event(ab, skb);
+ 		break;
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -714,6 +714,7 @@
+ 	WMI_MLO_SETUP_CMDID,
+ 	WMI_MLO_READY_CMDID,
+ 	WMI_MLO_TEARDOWN_CMDID,
++	WMI_MLO_PEER_TID_TO_LINK_MAP_CMDID, /* U60_WMI_MLO_PEER_T2LM_CMDID */
+ };
+ 
+ enum wmi_tlv_event_id {
+@@ -2035,6 +2036,10 @@
+ 	WMI_TAG_RSSI_DBM_CONVERSION_PARAMS_INFO_FIXED_PARAM = 0x427,
+ 	WMI_TAG_RSSI_DBM_CONVERSION_PARAMS_INFO,
+ 	WMI_TAG_RSSI_DBM_CONVERSION_TEMP_OFFSET_INFO,
++	/* U60_WMI_TAG_MLO_PEER_T2LM */
++	WMI_TAG_MLO_TID_TO_LINK_MAP_IE_INFO = 0x43B,
++	WMI_TAG_MLO_PEER_TID_TO_LINK_MAP_FIXED_PARAM = 0x43C,
++	WMI_TAG_MLO_PEER_TID_TO_LINK_MAP_INFO = 0x43D,
+ 	WMI_TAG_HALPHY_CTRL_PATH_CMD_FIXED_PARAM = 0x442,
+ 	WMI_TAG_HALPHY_CTRL_PATH_EVENT_FIXED_PARAM,
+ 	WMI_TAG_MAX
+@@ -3135,6 +3140,12 @@
+ 	bool logical_link_idx_valid;
+ 	u32 logical_link_idx;
+ 	u32 ieee_link_id;
++	/* U60_WCN7850_WMI_ML_PARTNER_INFO_68B_V2 */
++	u32 mhz;
++	u32 band_center_freq1;
++	u32 band_center_freq2;
++	u32 phymode;
++	u8 ap_link_addr[ETH_ALEN];
+ };
+ 
+ struct wmi_ml_arg {
+@@ -3905,6 +3916,12 @@
+ 	u8 num_partner_links;
+ 	struct wmi_ml_partner_info partner_info[ATH12K_WMI_MLO_MAX_LINKS];
+ 	u16 eml_cap;
++	u16 max_num_simultaneous_links; /* U60_WCN7850_WMI_MLO_MAX_SIMUL_LINKS_V5 */
++	bool u60_include_self_link;
++	struct wmi_ml_partner_info u60_self_info;
++	bool u60_t2lm_send;
++	bool u60_t2lm_default_map;
++	u16 u60_t2lm_hw_link_map;
+ };
+ 
+ struct wmi_rate_set_arg {
+@@ -3998,7 +4015,19 @@
+ 	__le32 hw_link_id;
+ 	__le32 flags;
+ 	__le32 logical_link_idx;
++	/* U60_WCN7850_WMI_PARTNER_LINK_PARAMS_68B_V2 */
++	__le32 ieee_link_id;
++	struct ath12k_wmi_mac_addr_params ap_link_addr;
++	__le32 reserved0;
++	__le32 mhz;
++	__le32 band_center_freq1;
++	__le32 band_center_freq2;
++	__le32 phymode;
++	__le32 reserved1;
++	__le32 reserved2;
++	struct ath12k_wmi_mac_addr_params sta_link_addr;
+ } __packed;
++static_assert(sizeof(struct wmi_peer_assoc_mlo_partner_info_params) == 0x44);
+ 
+ struct wmi_peer_assoc_mlo_params {
+ 	__le32 tlv_header;
+@@ -4010,7 +4039,51 @@
+ 	__le32 emlsr_trans_timeout_us;
+ 	__le32 emlsr_trans_delay_us;
+ 	__le32 emlsr_padding_delay_us;
++	/* U60_WCN7850_WMI_MLO_PEER_ASSOC_68B_V2 */
++	__le32 msd_dur_subfield;
++	__le32 msd_ofdm_ed_thr;
++	__le32 msd_max_num_txops;
++	__le32 max_num_simultaneous_links;
++	__le32 nstr_indication_bitmap;
++	__le32 assoc_id;
++	__le32 reserved;
+ } __packed;
++static_assert(sizeof(struct wmi_peer_assoc_mlo_params) == 0x44);
++
++void ath12k_u60_cache_assoc_req_mld_capa(const struct sk_buff *skb);
++u16 ath12k_u60_lookup_mlo_max_simul_links(const u8 *mld_addr,
++					  const u8 *link_addr);
++/* U60_ATH12K_STAMP_AP_TTLM_MLD_CAPA_DECL_V2 */
++void ath12k_u60_stamp_ap_ttlm_mld_capa_buf(u8 *frame, size_t frame_len);
++
++#define ATH12K_WMI_T2LM_MAX_NUM_TIDS		8
++#define ATH12K_WMI_T2LM_DIR_DOWNLINK		0
++#define ATH12K_WMI_T2LM_DIR_UPLINK		1
++#define ATH12K_WMI_T2LM_DIR_BIDI		2
++
++#define WMI_MLO_T2LM_INFO_TID_NUM		GENMASK(4, 0)
++#define WMI_MLO_T2LM_INFO_DIRECTION		GENMASK(6, 5)
++#define WMI_MLO_T2LM_INFO_DEFAULT_LINK_MAP	BIT(7)
++#define WMI_MLO_T2LM_INFO_LINK_MAP		GENMASK(23, 8)
++
++struct wmi_mlo_peer_tid_to_link_map_fixed_param {
++	__le32 tlv_header;
++	__le32 pdev_id;
++	struct ath12k_wmi_mac_addr_params link_peer_macaddr;
++	__le32 mapping_switch_time;
++	__le32 expected_duration;
++} __packed;
++
++struct wmi_mlo_tid_to_link_map_ie_info {
++	__le32 tlv_header;
++	__le32 tid_to_link_map_info;
++} __packed;
++
++int ath12k_wmi_u60_send_mlo_peer_t2lm_cmd(struct ath12k *ar,
++					  u32 pdev_id,
++					  const u8 *link_peer_addr,
++					  u16 ieee_link_map,
++					  bool default_map);
+ 
+ struct wmi_peer_assoc_complete_cmd {
+ 	__le32 tlv_header;
+@@ -6670,6 +6743,10 @@
+ int ath12k_wmi_send_stats_request_cmd(struct ath12k *ar, u32 stats_id,
+ 				      u32 vdev_id, u32 pdev_id);
+ __le32 ath12k_wmi_tlv_hdr(u32 cmd, u32 len);
++/* U60_WMI_WD_AND_HW_MODE_PROTOS */
++void ath12k_u60_wmi_timeout_watchdog(struct ath12k_base *ab, u32 cmd_id);
++void ath12k_u60_wmi_on_hw_mode_event(struct ath12k_base *ab, u32 event_id,
++				     struct sk_buff *skb);
+ 
+ int ath12k_wmi_send_tpc_stats_request(struct ath12k *ar,
+ 				      enum wmi_halphy_ctrl_path_stats_id tpc_stats_type);
 --- a/drivers/pci/controller/dwc/pcie-designware-host.c
 +++ b/drivers/pci/controller/dwc/pcie-designware-host.c
 @@ -367,6 +367,11 @@
@@ -7679,10 +10472,45 @@
  
  	return 0;
  disable_icc_mem:
-@@ -2506,6 +2533,97 @@
+@@ -2506,6 +2533,221 @@
  	return ret;
  }
  
++/* U60_PCIE_EP_OFF_WAKE_RP_RESET */
++static void qcom_pcie_u60_clear_rp_aer(struct dw_pcie_rp *pp)
++{
++#ifdef CONFIG_PCIEAER
++	struct pci_dev *rp;
++
++	if (!pp || !pp->bridge || !pp->bridge->bus)
++		return;
++	rp = pci_get_slot(pp->bridge->bus, 0);
++	if (!rp)
++		return;
++	if (rp->aer_cap)
++		pci_write_config_dword(rp, rp->aer_cap + PCI_ERR_COR_STATUS,
++				       0xffffffff);
++	pci_dev_put(rp);
++#endif
++}
++
++static void qcom_pcie_u60_clear_parf_flush(struct qcom_pcie *pcie)
++{
++	u32 val;
++
++	readl_relaxed_poll_timeout(pcie->parf + PARF_STATUS, val,
++				   val & FLUSH_COMPLETED, 10,
++				   FLUSH_TIMEOUT_US);
++	val = readl(pcie->parf + PARF_LTSSM);
++	if (val & FLUSH_MODE) {
++		val |= SW_CLEAR_FLUSH_MODE;
++		writel(val, pcie->parf + PARF_LTSSM);
++		readl_relaxed_poll_timeout(pcie->parf + PARF_LTSSM, val,
++					   !(val & FLUSH_MODE), 10,
++					   FLUSH_TIMEOUT_US);
++	}
++}
++
 +bool qcom_pcie_u60_get_ep_off(void)
 +{
 +	struct qcom_pcie *pcie = READ_ONCE(g_u60_pcie);
@@ -7696,7 +10524,7 @@
 +	struct qcom_pcie *pcie = READ_ONCE(g_u60_pcie);
 +	struct dw_pcie *pci;
 +	struct dw_pcie_rp *pp;
-+	int ret = 0;
++	int attempt, ret = 0;
 +
 +	if (!pcie || !pcie->pci)
 +		return -ENODEV;
@@ -7721,10 +10549,18 @@
 +		if (rp) {
 +			if (rp->subordinate && !list_empty(&rp->subordinate->devices))
 +				ret = -EBUSY;
-+			pci_dev_put(rp);
 +		}
-+		if (ret)
++		if (ret) {
++			pci_dev_put(rp);
 +			goto out_unlock;
++		}
++
++		if (rp) {
++			pci_save_state(rp);
++			if (rp->aer_cap)
++				pcie_capability_clear_word(rp, PCI_EXP_DEVCTL,
++							   PCI_EXP_DEVCTL_CERE);
++		}
 +
 +		WRITE_ONCE(pp->u60_ep_off, true);
 +		if (pcie->global_irq) {
@@ -7733,6 +10569,9 @@
 +		}
 +		dw_pcie_stop_link(pci);
 +		qcom_pcie_perst_assert(pcie);
++		qcom_pcie_u60_clear_rp_aer(pp);
++		if (rp)
++			pci_dev_put(rp);
 +		if (pcie->global_irq)
 +			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
 +		if (!pp->skip_pwrctrl_off)
@@ -7743,28 +10582,106 @@
 +			icc_set_bw(pcie->icc_mem, 0, 0);
 +		dev_info(pci->dev, "u60_pcie: powered off WCN7850 endpoint & zeroed ICC for idle-sleep\n");
 +	} else {
++		struct pci_dev *rp = pci_get_slot(pp->bridge->bus, 0);
++
 +		pinctrl_pm_select_default_state(pci->dev);
++		if (pcie->use_pm_opp)
++			qcom_pcie_set_max_opp(pci->dev);
++		if (pcie->icc_cpu)
++			icc_set_bw(pcie->icc_cpu, 0, kBps_to_icc(1));
 +		if (pcie->icc_mem)
 +			icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(1));
-+		if (!pp->skip_pwrctrl_off) {
-+			ret = pci_pwrctrl_power_on_devices(pci->dev);
-+			if (ret)
-+				goto out_unlock;
++
++		if (rp && !rp->state_saved)
++			pci_save_state(rp);
++
++		/*
++		 * Link-down during ep_off=1 latches PARF_LTSSM FLUSH_MODE in
++		 * Qualcomm PCIe RC hardware, locking LTSSM in PRE_DETECT_QUIET
++		 * unless the Root Port controller & PHY undergo a full deinit +
++		 * GCC reset + init + dw_pcie_setup_rc cycle (same as
++		 * qcom_pcie_reset_root_port()).
++		 */
++		qcom_pcie_u60_clear_parf_flush(pcie);
++		qcom_pcie_host_deinit(pp);
++
++		for (attempt = 0; attempt < 2; attempt++) {
++			WRITE_ONCE(pp->u60_ep_off, false);
++			ret = qcom_pcie_host_init(pp);
++			if (ret) {
++				WRITE_ONCE(pp->u60_ep_off, true);
++				if (attempt == 0) {
++					msleep(40);
++					continue;
++				}
++				if (!qcom_pcie_host_init(pp)) {
++					dw_pcie_setup_rc(pp);
++					if (pp->ops && pp->ops->post_init)
++						pp->ops->post_init(pp);
++				}
++				break;
++			}
++
++			ret = dw_pcie_setup_rc(pp);
++			if (!ret)
++				ret = dw_pcie_start_link(pci);
++			if (!ret)
++				ret = dw_pcie_wait_for_link(pci);
++			if (!ret)
++				break;
++
++			dev_warn(pci->dev,
++				 "u60_pcie: WCN7850 link-up attempt %d failed (%d), resetting Root Port & endpoint\n",
++				 attempt + 1, ret);
++			dw_pcie_stop_link(pci);
++			if (attempt == 0) {
++				qcom_pcie_u60_clear_parf_flush(pcie);
++				qcom_pcie_host_deinit(pp);
++				WRITE_ONCE(pp->u60_ep_off, true);
++				msleep(50);
++			} else {
++				qcom_pcie_perst_assert(pcie);
++				if (!pp->skip_pwrctrl_off)
++					pci_pwrctrl_power_off_devices(pci->dev);
++				WRITE_ONCE(pp->u60_ep_off, true);
++			}
 +		}
-+		qcom_pcie_perst_deassert(pcie);
-+		ret = dw_pcie_start_link(pci);
-+		if (!ret)
-+			ret = dw_pcie_wait_for_link(pci);
-+		if (!ret && pp->ops && pp->ops->post_init)
++
++		if (ret) {
++			if (rp) {
++				pci_restore_state(rp);
++				if (rp->aer_cap)
++					pcie_capability_clear_word(rp, PCI_EXP_DEVCTL,
++								   PCI_EXP_DEVCTL_CERE);
++				pci_dev_put(rp);
++			}
++			pinctrl_pm_select_sleep_state(pci->dev);
++			if (pcie->icc_mem)
++				icc_set_bw(pcie->icc_mem, 0, 0);
++			dev_err(pci->dev,
++				"u60_pcie: failed to power on WCN7850 endpoint (ret=%d), keeping ep_off=1 for retry\n",
++				ret);
++			goto out_unlock;
++		}
++
++		if (pp->ops && pp->ops->post_init)
 +			pp->ops->post_init(pp);
++		if (rp) {
++			pci_restore_state(rp);
++			qcom_pcie_u60_clear_rp_aer(pp);
++			if (rp->aer_cap)
++				pcie_capability_set_word(rp, PCI_EXP_DEVCTL,
++							 PCI_EXP_DEVCTL_CERE);
++			pci_dev_put(rp);
++		}
 +		if (pcie->global_irq) {
 +			writel_relaxed(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_CLEAR);
 +			writel_relaxed(PARF_INT_ALL_LINK_DOWN | PARF_INT_MSI_DEV_0_7,
 +				       pcie->parf + PARF_INT_ALL_MASK);
 +		}
-+		WRITE_ONCE(pp->u60_ep_off, false);
 +		qcom_pcie_icc_opp_update(pcie);
-+		dev_info(pci->dev, "u60_pcie: powered on WCN7850 endpoint from idle-sleep (ret=%d)\n", ret);
++		dev_info(pci->dev, "u60_pcie: powered on WCN7850 endpoint from idle-sleep (attempt=%d)\n",
++			 attempt + 1);
 +	}
 +
 +out_unlock:
@@ -7777,7 +10694,7 @@
  static const struct of_device_id qcom_pcie_match[] = {
  	{ .compatible = "qcom,hawi-pcie", .data = &cfg_1_9_0 },
  	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
-@@ -2528,6 +2646,7 @@
+@@ -2528,6 +2770,7 @@
  	{ .compatible = "qcom,pcie-sc8280xp", .data = &cfg_sc8280xp },
  	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
  	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
@@ -9681,8 +12598,144 @@
  	skb_reset_redirect(skb);
  skip_classify:
  	if (pfmemalloc && !skb_pfmemalloc_protocol(skb)) {
+--- a/net/mac80211/airtime.c
++++ b/net/mac80211/airtime.c
+@@ -807,7 +807,8 @@
+ 		agg_shift = 3;
+ 	else if (duration > 70 * 1024) /* <= VHT20 MCS5 2S */
+ 		agg_shift = 4;
+-	else if (stat.encoding != RX_ENC_HE ||
++	/* U60_MAC80211_EHT_AGG_AND_MLO_BAND_AQL */
++	else if ((stat.encoding != RX_ENC_HE && stat.encoding != RX_ENC_EHT) ||
+ 		 duration > 20 * 1024) /* <= HE40 MCS6 2S */
+ 		agg_shift = 5;
+ 	else
+@@ -825,6 +826,7 @@
+ 				       struct ieee80211_sta *pubsta,
+ 				       int len, bool ampdu)
+ {
++	const struct ieee80211_bss_conf *bss_conf = &vif->bss_conf;
+ 	struct ieee80211_supported_band *sband;
+ 	struct ieee80211_chanctx_conf *conf;
+ 	int rateidx;
+@@ -836,8 +838,30 @@
+ 	len += 38; /* Ethernet header length */
+ 
+ 	conf = rcu_dereference(vif->bss_conf.chanctx_conf);
+-	if (conf)
++	if (conf) {
+ 		band = conf->def.chan->band;
++	} else if (vif->valid_links) {
++		unsigned long valid_links = vif->valid_links;
++		unsigned int link_id;
++
++		for_each_set_bit(link_id, &valid_links,
++				 IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ieee80211_bss_conf *lconf;
++			struct ieee80211_chanctx_conf *cconf;
++
++			lconf = rcu_dereference(vif->link_conf[link_id]);
++			if (!lconf)
++				continue;
++			cconf = rcu_dereference(lconf->chanctx_conf);
++			if (!cconf)
++				continue;
++			if (!conf || cconf->def.chan->band != NL80211_BAND_2GHZ) {
++				conf = cconf;
++				bss_conf = lconf;
++				band = cconf->def.chan->band;
++			}
++		}
++	}
+ 
+ 	if (pubsta) {
+ 		struct sta_info *sta = container_of(pubsta, struct sta_info,
+@@ -861,8 +885,8 @@
+ 	 */
+ 	sband = hw->wiphy->bands[band];
+ 
+-	basic_rates = vif->bss_conf.basic_rates;
+-	short_pream = vif->bss_conf.use_short_preamble;
++	basic_rates = bss_conf->basic_rates;
++	short_pream = bss_conf->use_short_preamble;
+ 
+ 	rateidx = basic_rates ? ffs(basic_rates) - 1 : 0;
+ 	rate = sband->bitrates[rateidx].bitrate;
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2291,7 +2291,10 @@
+ {
+ 	struct ieee80211_supported_band *sband = NULL;
+ 	struct ieee80211_sub_if_data *sdata = sta->sdata;
+-	u32 link_id = params->link_id < 0 ? 0 : params->link_id;
++	/* U60_MAC80211_STA_LINK_DEFAULT_VALID */
++	u32 link_id = params->link_id < 0 ?
++		      (sta->sta.valid_links ? __ffs(sta->sta.valid_links) : 0) :
++		      params->link_id;
+ 	struct ieee80211_link_data *link =
+ 		sdata_dereference(sdata->link[link_id], sdata);
+ 	struct link_sta_info *link_sta =
+@@ -2824,8 +2827,14 @@
+ 	lockdep_assert_wiphy(local->hw.wiphy);
+ 
+ 	sta = sta_info_get_bss(sdata, mac);
+-	if (!sta)
++	if (!sta) {
++		/* U60_MAC80211_AP_MLD_SET_STA_FALLBACK_ADD */
++		if (sdata->vif.type == NL80211_IFTYPE_AP &&
++		    sdata->vif.valid_links &&
++		    (params->sta_flags_set & BIT(NL80211_STA_FLAG_ASSOCIATED)))
++			return ieee80211_add_station(wiphy, wdev, mac, params);
+ 		return -ENOENT;
++	}
+ 
+ 	switch (sdata->vif.type) {
+ 	case NL80211_IFTYPE_MESH_POINT:
+@@ -5866,8 +5875,19 @@
+ 	if (!sta->sta.valid_links)
+ 		return -EINVAL;
+ 
+-	if (sta->sta.valid_links & BIT(params->link_id))
++	/* U60_MAC80211_ADD_LINK_STA_IDEMPOTENT */
++	if (sta->sta.valid_links & BIT(params->link_id)) {
++		struct link_sta_info *cur_lsta =
++			rcu_dereference_protected(sta->link[params->link_id],
++						  lockdep_is_held(&local->hw.wiphy->mtx));
++
++		if (cur_lsta && params->link_mac &&
++		    ether_addr_equal(cur_lsta->addr, params->link_mac))
++			return sta_link_apply_parameters(local, sta,
++							 STA_LINK_MODE_LINK_MODIFY,
++							 params);
+ 		return -EALREADY;
++	}
+ 
+ 	ret = ieee80211_sta_allocate_link(sta, params->link_id);
+ 	if (ret)
 --- a/net/mac80211/main.c
 +++ b/net/mac80211/main.c
+@@ -987,17 +987,17 @@
+ 	spin_lock_init(&local->queue_stop_reason_lock);
+ 
+ 	local->aql_txq_limit_mc = IEEE80211_DEFAULT_AQL_TXQ_LIMIT_MC;
++	/* U60_MAC80211_WIFI7_LOWLAT_AQL_LIMITS */
+ 	for (i = 0; i < IEEE80211_NUM_ACS; i++) {
+ 		INIT_LIST_HEAD(&local->active_txqs[i]);
+ 		spin_lock_init(&local->active_txq_lock[i]);
+-		local->aql_txq_limit_low[i] = IEEE80211_DEFAULT_AQL_TXQ_LIMIT_L;
+-		local->aql_txq_limit_high[i] =
+-			IEEE80211_DEFAULT_AQL_TXQ_LIMIT_H;
++		local->aql_txq_limit_low[i] = 4000;
++		local->aql_txq_limit_high[i] = 8000;
+ 		atomic_set(&local->aql_ac_pending_airtime[i], 0);
+ 	}
+ 
+ 	local->airtime_flags = AIRTIME_USE_TX | AIRTIME_USE_RX;
+-	local->aql_threshold = IEEE80211_AQL_THRESHOLD;
++	local->aql_threshold = 16000;
+ 	atomic_set(&local->aql_total_pending_airtime, 0);
+ 
+ 	spin_lock_init(&local->handle_wake_tx_queue_lock);
 @@ -1107,8 +1107,9 @@
  
  	for (i = 0; i < n_comb; i++, c++) {
@@ -9696,7 +12749,18 @@
  		/* mac80211 doesn't support more than one IBSS interface */
 --- a/net/mac80211/offchannel.c
 +++ b/net/mac80211/offchannel.c
-@@ -947,13 +947,10 @@
+@@ -868,6 +868,10 @@
+ 		    mgmt->u.action.category == WLAN_CATEGORY_PUBLIC ||
+ 		    mgmt->u.action.category == WLAN_CATEGORY_SELF_PROTECTED ||
+ 		    mgmt->u.action.category == WLAN_CATEGORY_SPECTRUM_MGMT) {
++			/* U60_MAC80211_MLO_MGMT_TX_KEEP_LINK_ID */
++			if (params->link_id >= 0 &&
++			    (sdata->vif.valid_links & BIT(params->link_id)))
++				link_id = params->link_id;
+ 			rcu_read_unlock();
+ 			break;
+ 		}
+@@ -947,13 +951,10 @@
  			}
  
  			if (ether_addr_equal(conf->addr, mgmt->sa)) {
@@ -9713,6 +12777,123 @@
  					link_id = i;
  
  				break;
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -4036,6 +4036,114 @@
+ 		info.ack_tstamp = ktime_to_ns(status->ack_tx_hwtstamp);
+ 	}
+ 
++	/* U60_MAC80211_AP_MLO_DISASSOC_REAUTH_GUARD */
++	/* U60_MAC80211_AP_MLO_DISASSOC_REAUTH_GUARD_V2 */
++	if (rx->sdata->vif.type == NL80211_IFTYPE_AP &&
++	    rx->sdata->vif.valid_links &&
++	    rx->skb->len >= offsetofend(struct ieee80211_mgmt,
++					u.disassoc.reason_code)) {
++		struct ieee80211_mgmt *umgmt = (void *)rx->skb->data;
++
++		if (ieee80211_is_disassoc(umgmt->frame_control) &&
++		    rx->sta && rx->sta->sta.mlo) {
++			u16 fc = le16_to_cpu(umgmt->frame_control);
++
++			umgmt->frame_control =
++				cpu_to_le16((fc & ~IEEE80211_FCTL_STYPE) |
++					    IEEE80211_STYPE_DEAUTH);
++		} else if (ieee80211_is_auth(umgmt->frame_control) &&
++			   rx->skb->len >= offsetofend(struct ieee80211_mgmt,
++						       u.auth.status_code) &&
++			   le16_to_cpu(umgmt->u.auth.auth_transaction) == 1 &&
++			   le16_to_cpu(umgmt->u.auth.auth_alg) != WLAN_AUTH_FT) {
++			struct sta_info *ml_sta = rx->sta;
++
++			if (!ml_sta)
++				ml_sta = sta_info_get_bss(rx->sdata, umgmt->sa);
++			if (!ml_sta) {
++				const u8 *body = (const u8 *)umgmt +
++						 offsetofend(struct ieee80211_mgmt,
++							     u.auth.status_code);
++				size_t blen = rx->skb->len -
++					      offsetofend(struct ieee80211_mgmt,
++							  u.auth.status_code);
++				size_t pos;
++
++				for (pos = 0; pos + 12 <= blen; pos++) {
++					u8 elen, cinfo_len;
++					struct sta_info *cand;
++
++					if (body[pos] != WLAN_EID_EXTENSION)
++						continue;
++					elen = body[pos + 1];
++					if (elen < 10 || pos + 2 + elen > blen)
++						continue;
++					if (body[pos + 2] != WLAN_EID_EXT_EHT_MULTI_LINK)
++						continue;
++					if ((body[pos + 3] & 0x07) != 0)
++						continue;
++					cinfo_len = body[pos + 5];
++					if (cinfo_len < 7 || 3 + cinfo_len > elen)
++						continue;
++					cand = sta_info_get_bss(rx->sdata, &body[pos + 6]);
++					if (cand && cand->sta.mlo) {
++						ml_sta = cand;
++						break;
++					}
++				}
++			}
++			if (ml_sta && ml_sta->sta.mlo && ml_sta->sta.valid_links) {
++				bool same_unassoc_auth =
++					!test_sta_flag(ml_sta, WLAN_STA_ASSOC) &&
++					rx->sta == ml_sta &&
++					rx->link_id >= 0 &&
++					ml_sta->sta.valid_links == BIT(rx->link_id);
++				bool should_flush =
++					!same_unassoc_auth &&
++					(!test_sta_flag(ml_sta, WLAN_STA_AUTHORIZED) ||
++					 !rx->sta);
++
++				if (should_flush) {
++					unsigned long vlinks = ml_sta->sta.valid_links;
++					u8 old_lid;
++
++					for_each_set_bit(old_lid, &vlinks,
++							 IEEE80211_MLD_MAX_NUM_LINKS) {
++						struct ieee80211_bss_conf *bconf =
++							rcu_dereference(rx->sdata->vif.link_conf[old_lid]);
++						struct link_sta_info *lsta =
++							rcu_dereference(ml_sta->link[old_lid]);
++
++						if (bconf && bconf->chanreq.oper.chan) {
++							struct ieee80211_mgmt df = {};
++							struct cfg80211_rx_info dinfo = {
++								.freq = ieee80211_channel_to_khz(
++									bconf->chanreq.oper.chan),
++								.buf = (const u8 *)&df,
++								.len = offsetofend(struct ieee80211_mgmt,
++										   u.deauth.reason_code),
++								.link_id = old_lid,
++								.have_link_id = true,
++							};
++
++							df.frame_control =
++								cpu_to_le16(IEEE80211_FTYPE_MGMT |
++									    IEEE80211_STYPE_DEAUTH);
++							ether_addr_copy(df.da, bconf->addr);
++							ether_addr_copy(df.sa,
++									lsta ? lsta->addr :
++									       ml_sta->sta.addr);
++							ether_addr_copy(df.bssid, bconf->addr);
++							df.u.deauth.reason_code =
++								cpu_to_le16(WLAN_REASON_PREV_AUTH_NOT_VALID);
++							cfg80211_rx_mgmt_ext(&rx->sdata->wdev, &dinfo);
++						}
++					}
++				}
++			}
++		}
++	}
++
+ 	if (cfg80211_rx_mgmt_ext(&rx->sdata->wdev, &info)) {
+ 		if (rx->sta)
+ 			rx->link_sta->rx_stats.packets++;
 --- a/net/mac80211/sta_info.c
 +++ b/net/mac80211/sta_info.c
 @@ -19,6 +19,7 @@
@@ -9733,7 +12914,68 @@
  
  	stats = &link_sta_info->rx_stats;
  
-@@ -3402,11 +3406,28 @@
+@@ -3245,6 +3249,60 @@
+ 		}
+ 	}
+ 
++	/* U60_MAC80211_MLO_SINFO_BEST_LINK */
++	if (sta->sta.valid_links) {
++		unsigned long vlinks = sta->sta.valid_links;
++		int best_lid = -1;
++		u32 best_freq = 0;
++		u8 lid;
++
++		rcu_read_lock();
++		for_each_set_bit(lid, &vlinks, IEEE80211_MLD_MAX_NUM_LINKS) {
++			struct ieee80211_bss_conf *lconf;
++			const struct ieee80211_channel *lchan;
++			u32 freq = 0;
++
++			if (!rcu_dereference(sta->link[lid]))
++				continue;
++			lconf = rcu_dereference(sdata->vif.link_conf[lid]);
++			lchan = lconf ? lconf->chanreq.oper.chan : NULL;
++			if (lchan)
++				freq = lchan->center_freq;
++			if (best_lid < 0 || freq > best_freq) {
++				best_lid = lid;
++				best_freq = freq;
++			}
++		}
++		if (best_lid >= 0) {
++			struct link_sta_info *lsta =
++				rcu_dereference(sta->link[best_lid]);
++
++			if (lsta &&
++			    !(sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) &&
++			    ieee80211_rate_valid(&lsta->tx_stats.last_rate)) {
++				sta_set_rate_info_tx(sta, &lsta->tx_stats.last_rate,
++						     &sinfo->txrate);
++				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
++			}
++			if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_RX_BITRATE))) {
++				if (sta_set_rate_info_rx(sta, &sinfo->rxrate,
++							 best_lid) == 0)
++					sinfo->filled |=
++						BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++			}
++			if (lsta && (!sinfo->signal || sinfo->signal >= 0)) {
++				struct ieee80211_sta_rx_stats *lrx =
++					sta_get_last_rx_stats(sta, best_lid);
++
++				if (lrx && (s8)lrx->last_signal < 0) {
++					sinfo->signal = (s8)lrx->last_signal;
++					sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++				}
++			}
++		}
++		rcu_read_unlock();
++	}
++
+ 	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) &&
+ 	    !sta->sta.valid_links &&
+ 	    ieee80211_rate_valid(&sta->deflink.tx_stats.last_rate)) {
+@@ -3402,11 +3460,28 @@
  		link_sta_info = wiphy_dereference(sta->local->hw.wiphy,
  						  sta->link[link_id]);
  
@@ -9766,6 +13008,68 @@
  }
  
  int ieee80211_sta_allocate_link(struct sta_info *sta, unsigned int link_id)
+--- a/net/mac80211/status.c
++++ b/net/mac80211/status.c
+@@ -663,6 +663,7 @@
+ 						      is_valid_ack_signal,
+ 						      GFP_ATOMIC);
+ 			else if (ieee80211_is_mgmt(hdr->frame_control))
++				/* U60_MAC80211_AP_MLD_ASSOC_RESP_REAL_ACK */
+ 				cfg80211_mgmt_tx_status_ext(&sdata->wdev,
+ 							    &status,
+ 							    GFP_ATOMIC);
+@@ -768,16 +769,49 @@
+ 	if (dropped)
+ 		acked = false;
+ 
++	/* U60_MAC80211_AQL_8023_FREE_TXSKB_FIX */
+ 	if (tx_time_est) {
+-		struct sta_info *sta;
++		struct sta_info *sta = NULL;
+ 
+ 		rcu_read_lock();
+ 
+-		sta = sta_info_get_by_addrs(local, hdr->addr1, hdr->addr2);
++		if (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
++			if (skb->len >= ETH_HLEN) {
++				struct ethhdr *ehdr = (void *)skb->data;
++				struct ieee80211_sub_if_data *sdata;
++
++				sdata = ieee80211_sdata_from_skb(local, skb);
++				if (sdata) {
++					if (sdata->vif.type == NL80211_IFTYPE_STATION) {
++						sta = sta_info_get_bss(sdata,
++								       sdata->vif.cfg.ap_addr);
++					} else {
++						sta = sta_info_get_bss(sdata,
++								       ehdr->h_dest);
++						if (!sta) {
++							struct link_sta_info *lsta;
++
++							lsta = link_sta_info_get_bss(sdata,
++										     ehdr->h_dest);
++							if (lsta)
++								sta = lsta->sta;
++						}
++					}
++				}
++				if (!sta)
++					sta = sta_info_get_by_addrs(local,
++								    ehdr->h_dest,
++								    ehdr->h_source);
++			}
++		} else {
++			sta = sta_info_get_by_addrs(local, hdr->addr1,
++						    hdr->addr2);
++		}
+ 		ieee80211_sta_update_pending_airtime(local, sta,
+ 						     skb_get_queue_mapping(skb),
+ 						     tx_time_est,
+ 						     true, info->tx_time_mc);
++		ieee80211_info_set_tx_time_est(info, 0);
+ 		rcu_read_unlock();
+ 	}
+ 
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
 @@ -747,8 +747,21 @@

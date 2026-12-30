@@ -8,7 +8,7 @@
 'require carbon.traffic as traffic';
 
 /*
- * Carbon Overview Dashboard — LuCI Overview Glue for U60 Pro (SDX75 · Wi-Fi 7)
+ * Carbon Overview Dashboard — LuCI Overview Glue for U60 Pro / MU5250 (SDX75 · Wi-Fi 7)
  * Mounts luci-theme-carbon's Overview Dashboard inside the right-hand #maincontent
  * pane while keeping the existing Argon / Bootstrap shell, sidebar and login intact.
  */
@@ -111,7 +111,7 @@ function getU60State() {
 let metricsCache = null, metricsCacheAt = 0, metricsInflight = null;
 function getDashMetrics() {
 	const now = Date.now();
-	if (metricsCache && now - metricsCacheAt < 1500) return Promise.resolve(metricsCache);
+	if (metricsCache && now - metricsCacheAt < 300) return Promise.resolve(metricsCache);
 	if (metricsInflight) return metricsInflight;
 	metricsInflight = fs.exec_direct('/usr/bin/u60-ctl', ['dash-metrics'], 'json').then((res) => {
 		if (res && res.ok) {
@@ -250,7 +250,7 @@ const provider = {
 	board: () => callBoard().then((r) => {
 		if (!r || !r.hostname) return null;
 		const model = (!r.model || /SDXPINN|Qualcomm/i.test(r.model))
-			? 'U60 Pro (SDX75 · Wi-Fi 7)'
+			? 'ZTE U60 Pro (SDX75 · Wi-Fi 7)'
 			: r.model;
 		const desc = r.release && r.release.version
 			? 'OpenWrt ' + r.release.version
@@ -270,7 +270,7 @@ const provider = {
 		return meminfo ? Object.assign({}, r, meminfo) : r;
 	}),
 
-	cpuStat: () => fs.read('/proc/stat').catch(() => getDashMetrics().then((m) => m && m.stat)),
+	cpuStat: () => getDashMetrics().then((m) => (m && m.stat) ? m.stat : fs.read('/proc/stat')),
 
 	interfaces: () => Promise.all([
 		callIfaces().catch(() => null),
@@ -288,33 +288,45 @@ const provider = {
 		return buildU60Interfaces(fallbackLan, st);
 	}),
 
-	devStats: (dev, alt) => callDevice(dev).then((r) => {
-		if (r && r.statistics && r.statistics.rx_bytes != null)
-			return r.statistics;
-		throw new Error('no_stats');
-	}).catch(() => getDashMetrics().then((m) => {
+	devStats: (dev, alt) => getDashMetrics().then((m) => {
 		const nd = m && m.netdevs;
 		if (nd && (nd[dev] || (alt && nd[alt])))
 			return nd[dev] || nd[alt];
-		return getU60State().then((st) => {
-			if (st && st.wan && (dev === st.wan.iface || dev === 'rmnet_data0') && st.wan.rx_bytes != null)
-				return { rx_bytes: st.wan.rx_bytes, tx_bytes: st.wan.tx_bytes };
-			return null;
-		});
+		throw new Error('no_dash_stats');
+	}).catch(() => Promise.all([
+		callDevice(dev).catch(() => null),
+		getU60State()
+	]).then(([r, st]) => {
+		if (st && st.wan && (dev === st.wan.iface || dev === 'rmnet_data0' || dev === 'rmnet_eth0') && st.wan.rx_bytes != null)
+			return { rx_bytes: st.wan.rx_bytes, tx_bytes: st.wan.tx_bytes };
+		if (r && r.statistics && r.statistics.rx_bytes != null)
+			return r.statistics;
+		return null;
 	})),
 
-	netDevices: () => callNetDevs().then((r) => {
-		if (r && typeof r === 'object' && Object.keys(r).length) return r;
-		throw new Error('empty');
-	}).catch(() => getDashMetrics().then((m) => {
+	netDevices: () => Promise.all([
+		callNetDevs().catch(() => null),
+		getDashMetrics().catch(() => null)
+	]).then(([r, m]) => {
+		const nd = (m && m.netdevs) || {};
+		if (r && typeof r === 'object' && Object.keys(r).length) {
+			const merged = {};
+			Object.keys(r).forEach((k) => {
+				const item = Object.assign({}, r[k]);
+				if (nd[k])
+					item.stats = Object.assign({}, item.stats || {}, nd[k]);
+				merged[k] = item;
+			});
+			return merged;
+		}
 		if (!m || !m.netdevs) return null;
 		const out = {};
-		Object.keys(m.netdevs).forEach((k) => {
+		Object.keys(nd).forEach((k) => {
 			if (/^(rmnet_data0|rmnet_eth0|br-lan|eth\d+|usb0|ecm0|rndis0|ncm0|wlan0|wlan2)$/.test(k))
-				out[k] = { name: k, up: true, stats: m.netdevs[k] };
+				out[k] = { name: k, up: true, stats: nd[k] };
 		});
 		return Object.keys(out).length ? out : null;
-	})),
+	}),
 
 	leases: () => Promise.all([
 		callLeases().catch(() => null),
@@ -418,7 +430,7 @@ const provider = {
 
 		return {
 			brand: 'mwrt',
-			modelLine: 'U60 Pro (MU5250) · ' + ((document.body && document.body.dataset.mwrtVersion) || '25.12.7'),
+			modelLine: 'ZTE U60 Pro (MU5250) · ' + ((document.body && document.body.dataset.mwrtVersion) || '25.12.6'),
 			ratLabel: '蜂窝 · ' + ratShort,
 			operator: m.operator_zh || m.operator || '5G 蜂窝网络',
 			bandDisplay: m.ca_bands || m.band || (m.registered ? ratShort : '未驻留'),
@@ -496,7 +508,7 @@ return baseclass.extend({
 
 		const dashLink = document.querySelector('link[data-carbon-dash]');
 		const dashQueryVer = dashLink && /[?&]v=([^&#]+)/.exec(dashLink.href || '');
-		const ver = (dashQueryVer ? dashQueryVer[1] : encodeURIComponent((window.L && L.env && L.env.resource_version) || 'u60')) + '-2';
+		const ver = (dashQueryVer ? dashQueryVer[1] : encodeURIComponent((window.L && L.env && L.env.resource_version) || 'u60')) + '-3';
 		ensureStylesheet('/luci-static/carbon/dashboard.css?v=' + ver);
 		/* Hide LuCI default #view / h2 immediately while Carbon scripts load to prevent FOUC */
 		document.body.classList.add('cb-has-dash');

@@ -282,8 +282,10 @@ fi
 
 # Launch Mwrt 60 FPS DRM bootsplash inside /newroot (~2.10s) so it shares the exact
 # /tmp, /dev, /proc, /sys mounts with Stage-1 and OpenWrt across switch_root — zero black-screen gap!
+_s0_pon_ev="$(tr -d ' \t\r\n' < /newroot/sys/class/power/zte_power/event_power_on_event 2>/dev/null || echo 1)"
 if ! grep -qiE '(^|[[:space:]])(androidboot\.mode|zte\.bootmode)=charger([[:space:]]|$)' /proc/cmdline 2>/dev/null && \
    [ ! -f /stage/data/openwrt-custom/state/poweroff_charger_once ] && \
+   [ "$_s0_pon_ev" != "2" ] && \
    [ -x /newroot/usr/sbin/u60-bootsplash ]; then
     echo "0|初始化系统环境" > /newroot/tmp/.u60-boot-stage 2>/dev/null || true
     /bin/chroot /newroot /usr/sbin/u60-bootsplash >/dev/null 2>&1 </dev/null &
@@ -466,10 +468,22 @@ else
     done
 fi
 
-# Rotate previous Mainline 7.3.9 persistent flight-recorder logs in $STATE_DIR (visible in both 7.3.9 & 5.15!)
-[ -s "$STATE_DIR/ml-kmsg.log" ] && cp -pf "$STATE_DIR/ml-kmsg.log" "$STATE_DIR/ml-kmsg.prev.log" 2>/dev/null || true
-[ -s "$STATE_DIR/ml-wifi-diag.log" ] && cp -pf "$STATE_DIR/ml-wifi-diag.log" "$STATE_DIR/ml-wifi-diag.prev.log" 2>/dev/null || true
-: > "$STATE_DIR/ml-kmsg.log" 2>/dev/null || true
+# Rotate previous Mainline 7.3.9 persistent flight-recorder logs in $STATE_DIR across 4 historical boots
+# (prev <- prev.1 <- prev.2 <- prev.3) so a 2-boot sequence (abnormal reboot -> forced cold reboot) never
+# overwrites the original crash boot's kmsg!
+rotate_boot_log() {
+    _base="$1"
+    [ -s "${_base}.prev.2.log" ] && cp -pf "${_base}.prev.2.log" "${_base}.prev.3.log" 2>/dev/null || true
+    [ -s "${_base}.prev.1.log" ] && cp -pf "${_base}.prev.1.log" "${_base}.prev.2.log" 2>/dev/null || true
+    [ -s "${_base}.prev.log" ]   && cp -pf "${_base}.prev.log"   "${_base}.prev.1.log" 2>/dev/null || true
+    [ -s "${_base}.log" ]        && cp -pf "${_base}.log"        "${_base}.prev.log"   2>/dev/null || true
+}
+rotate_boot_log "$STATE_DIR/ml-kmsg"
+rotate_boot_log "$STATE_DIR/ml-wifi-diag"
+_rtc_ep="$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null || echo 0)"
+_cmdline="$(cat /proc/cmdline 2>/dev/null || echo '')"
+printf '=== ML-KMSG BOOT START %s | rtc_epoch=%s | slot=%s | mode=%s ===\ncmdline: %s\n' \
+    "$(uname -a)" "$_rtc_ep" "$BOOT_SLOT" "$BOOT_MODE" "$_cmdline" > "$STATE_DIR/ml-kmsg.log" 2>/dev/null || true
 printf '=== ML-WIFI-DIAG START %s (mode=%s) ===\n' "$(uname -a)" "$BOOT_MODE" > "$STATE_DIR/ml-wifi-diag.log" 2>/dev/null || true
 dd if=/dev/kmsg bs=8192 >> "$STATE_DIR/ml-kmsg.log" 2>/dev/null </dev/null &
 KMSG_REC_PID=$!
@@ -477,9 +491,12 @@ KMSG_REC_PID=$!
 # Archive any preserved pstore/ramoops records from the previous boot before continuing
 if ls /sys/fs/pstore/* >/dev/null 2>&1; then
     [ -f /data/mainline-pstore-last.log ] && cp -pf /data/mainline-pstore-last.log /data/mainline-pstore-prev.log 2>/dev/null || true
-    [ -f "$STATE_DIR/ml-pstore-last.log" ] && cp -pf "$STATE_DIR/ml-pstore-last.log" "$STATE_DIR/ml-pstore-prev.log" 2>/dev/null || true
+    [ -s "$STATE_DIR/ml-pstore-prev.2.log" ] && cp -pf "$STATE_DIR/ml-pstore-prev.2.log" "$STATE_DIR/ml-pstore-prev.3.log" 2>/dev/null || true
+    [ -s "$STATE_DIR/ml-pstore-prev.1.log" ] && cp -pf "$STATE_DIR/ml-pstore-prev.1.log" "$STATE_DIR/ml-pstore-prev.2.log" 2>/dev/null || true
+    [ -s "$STATE_DIR/ml-pstore-prev.log" ]   && cp -pf "$STATE_DIR/ml-pstore-prev.log"   "$STATE_DIR/ml-pstore-prev.1.log" 2>/dev/null || true
+    [ -s "$STATE_DIR/ml-pstore-last.log" ]   && cp -pf "$STATE_DIR/ml-pstore-last.log"   "$STATE_DIR/ml-pstore-prev.log"   2>/dev/null || true
     {
-        echo "=== PSTORE ARCHIVE AT STAGE-1 START ($(uname -a)) ==="
+        echo "=== PSTORE ARCHIVE AT STAGE-1 START ($(uname -a)) | rtc_epoch=$_rtc_ep ==="
         for pf in /sys/fs/pstore/*; do
             [ -f "$pf" ] || continue
             echo "--- $pf ($(wc -c < "$pf" 2>/dev/null || echo 0) B) ---"
@@ -488,7 +505,7 @@ if ls /sys/fs/pstore/* >/dev/null 2>&1; then
         done
     } > /data/mainline-pstore-last.log 2>/dev/null || true
     cp -pf /data/mainline-pstore-last.log "$STATE_DIR/ml-pstore-last.log" 2>/dev/null || true
-    rm -f /sys/fs/pstore/dmesg-ramoops-* /sys/fs/pstore/console-ramoops-* 2>/dev/null || true
+    rm -f /sys/fs/pstore/dmesg-ramoops-* /sys/fs/pstore/console-ramoops-* /sys/fs/pstore/pmsg-ramoops-* 2>/dev/null || true
     sync
     klog "Archived /sys/fs/pstore/* to $STATE_DIR/ml-pstore-last.log"
 fi
@@ -593,12 +610,19 @@ if [ "$_is_offmode_charger" = "1" ]; then
     # Bring up ADSP pmic_glink (dual SMB1394 fast charging + fuel gauge) with cellular RF silenced
     start_mpss_subsys
     _rf_lpm_done=0
+    _wdt_tick=0
     while [ -f /tmp/.u60-offmode-charger ]; do
         [ -f /tmp/.u60-charger-poweron ] && break
         if [ -f /tmp/.u60-charger-poweroff ]; then
             sync
             poweroff -f 2>/dev/null || reboot -f
             exit 0
+        fi
+        # Refresh rolling Gunyah EL2 failsafe WDT lease every 15s so long off-mode
+        # charging never hits the 150s timeout and unexpectedly reboots into Mwrt.
+        _wdt_tick=$((_wdt_tick + 1))
+        if [ $((_wdt_tick % 15)) -eq 0 ] && [ -w /sys/kernel/u60_failsafe/confirm ]; then
+            echo 180 > /sys/kernel/u60_failsafe/confirm 2>/dev/null || true
         fi
         if [ "$_rf_lpm_done" = "0" ] && [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true)" = "running" ]; then
             run_host_qmicli -d qrtr://3 --dms-set-operating-mode=low-power
@@ -803,7 +827,7 @@ if [ "$BOOT_MODE" = "prod" ] && [ -d "$CUSTOM_BASE" ]; then
         _mig="/tmp/.u60-ov-mig"
         rm -rf "$_mig"
         mkdir -p "$_mig"
-        for _kp in etc/config etc/honk etc/tailscale etc/dropbear etc/crontabs etc/shadow etc/sysupgrade.conf; do
+        for _kp in etc/config etc/tailscale etc/dropbear etc/crontabs etc/shadow etc/sysupgrade.conf; do
             if [ -e "$OV_UPPER/$_kp" ]; then
                 mkdir -p "$_mig/$(dirname "$_kp")"
                 cp -af "$OV_UPPER/$_kp" "$_mig/$_kp" 2>/dev/null || true

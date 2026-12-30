@@ -11,7 +11,7 @@
 
 	const board = ubus.call('system', 'board') ?? {};
 	const hostname = striptags(board?.hostname ?? 'mwrt');
-	const raw_ver = striptags(board?.release?.version ?? '25.12.7');
+	const raw_ver = striptags(board?.release?.version ?? '25.12.6');
 	const raw_kernel = striptags(board?.kernel ?? '');
 	const short_kernel = match(raw_kernel, /^[0-9]+\.[0-9]+(\.[0-9]+)?/)?.[0] ?? 'MU5250';
 
@@ -34,7 +34,12 @@
 		: css_ver;
 	const menu_stat = stat('/www/luci-static/resources/menu-mwrt.js');
 	const kmod_stat = stat('/www/luci-static/resources/view/u60/kmods.js');
-	const js_ver = sprintf('%d-%d-%s-%s', menu_stat?.mtime ?? 0, kmod_stat?.mtime ?? 0, dash_ver, css_ver);
+	const ovw_stat  = stat('/www/luci-static/resources/argon-overview.js');
+	const wifi_stat = stat('/www/luci-static/resources/view/u60/wifi.js');
+	const js_ver = sprintf('%d-%d-%d-%d-%s-%s',
+		menu_stat?.mtime ?? 0, kmod_stat?.mtime ?? 0,
+		ovw_stat?.mtime ?? 0, wifi_stat?.mtime ?? 0,
+		dash_ver, css_ver);
 -%}
 <!DOCTYPE html>
 <html lang="{{ dispatcher.lang }}" data-mwrt-theme="dawn" data-darkmode="false" data-argon-mode="light">

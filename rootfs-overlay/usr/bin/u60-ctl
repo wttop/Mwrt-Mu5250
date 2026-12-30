@@ -3646,6 +3646,10 @@ if (cmd == 'signaling') {
 	print('{"ok":true}\n');
 } else if (cmd == 'dash-metrics') {
 	fs.writefile('/tmp/u60-web.active', '' + time());
+	let clk = (type(clock) == 'function') ? clock(true) : null;
+	let sample_ms = (type(clk) == 'array' && length(clk) >= 2)
+		? (clk[0] * 1000 + int(clk[1] / 1000000))
+		: int((+(split(fs.readfile('/proc/uptime') || '0', /\s+/)[0] || 0)) * 1000);
 	let stat_raw = fs.readfile('/proc/stat') || '';
 	let cpu_lines = [];
 	for (let ln in split(stat_raw, '\n')) {
@@ -3659,12 +3663,91 @@ if (cmd == 'signaling') {
 	let net_raw = fs.readfile('/proc/net/dev') || '';
 	let netdevs = {};
 	for (let ln in split(net_raw, '\n')) {
-		let m = match(ln, /^\s*([A-Za-z0-9._:@-]+):\s*(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)/);
-		if (m) netdevs[m[1]] = { rx_bytes: +m[2], tx_bytes: +m[3] };
+		let m = match(ln, /^\s*([A-Za-z0-9._:@-]+):\s*([0-9]+)\s+([0-9]+)\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+([0-9]+)\s+([0-9]+)/);
+		if (m) {
+			netdevs[m[1]] = {
+				rx_bytes: +m[2],
+				rx_packets: +m[3],
+				tx_bytes: +m[4],
+				tx_packets: +m[5],
+				sample_ms
+			};
+		}
+	}
+	// Augment WAN & LAN counters with IPAv6.0 + WDI3 / USB-GSI hardware zero-copy offload counters
+	let hw_dl_b = 0, hw_dl_p = 0, hw_ul_b = 0, hw_ul_p = 0, usb_dl_b = 0, usb_dl_p = 0;
+	let wraw = fs.readfile('/sys/kernel/debug/ipa_wdi3_stats') || '';
+	if (wraw != '') {
+		for (let wln in split(wraw, '\n')) {
+			let wm;
+			if ((wm = match(wln, /^hw_fnr_dl_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
+				hw_dl_p += +wm[1];
+				hw_dl_b += +wm[2];
+			} else if ((wm = match(wln, /^usb_gsi_hw_dl_v[46]:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
+				usb_dl_p += +wm[1];
+				usb_dl_b += +wm[2];
+			} else if ((wm = match(wln, /^hw_fnr_ul_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
+				let tm = match(wln, /total_pkts=([0-9]+)\s+total_bytes=([0-9]+)/);
+				hw_ul_p += +(tm ? tm[1] : wm[1]);
+				hw_ul_b += +(tm ? tm[2] : wm[2]);
+			}
+		}
+	} else {
+		let traw = fs.readfile('/sys/kernel/debug/ipa/hw_stats/tethering') || '';
+		if (traw != '') {
+			let dir = 0;
+			for (let tln in split(traw, '\n')) {
+				let pos = index(tln, '->');
+				if (pos > 0) {
+					let prod = substr(tln, 0, pos);
+					let cons = substr(tln, pos + 2);
+					let p_q6 = (substr(prod, 0, 14) == 'IPA_CLIENT_Q6_');
+					let c_q6 = (substr(cons, 0, 14) == 'IPA_CLIENT_Q6_');
+					dir = (p_q6 && !c_q6) ? 1 : ((!p_q6 && c_q6) ? 2 : 0);
+					continue;
+				}
+				if (dir == 0) continue;
+				let tm;
+				if ((tm = match(tln, /^num_ipv[46]_bytes=([0-9]+)/))) {
+					if (dir == 1) hw_dl_b += +tm[1];
+					else hw_ul_b += +tm[1];
+				} else if ((tm = match(tln, /^num_ipv[46]_pkts=([0-9]+)/))) {
+					if (dir == 1) hw_dl_p += +tm[1];
+					else hw_ul_p += +tm[1];
+				}
+			}
+		}
+	}
+	if (hw_dl_b > 0 || hw_ul_b > 0) {
+		let env5g = fs.readfile('/tmp/u60-5g.env') || '';
+		let wan_if = (index(env5g, 'IFACE=rmnet_eth0') >= 0 && netdevs['rmnet_eth0']) ? 'rmnet_eth0' : 'rmnet_data0';
+		if (netdevs[wan_if]) {
+			netdevs[wan_if].rx_bytes += hw_dl_b;
+			netdevs[wan_if].rx_packets += hw_dl_p;
+			netdevs[wan_if].tx_bytes += hw_ul_b;
+			netdevs[wan_if].tx_packets += hw_ul_p;
+		}
+		if (netdevs['br-lan']) {
+			netdevs['br-lan'].rx_bytes += hw_ul_b;
+			netdevs['br-lan'].rx_packets += hw_ul_p;
+			netdevs['br-lan'].tx_bytes += hw_dl_b;
+			netdevs['br-lan'].tx_packets += hw_dl_p;
+		}
+		if (netdevs['usb0'] && usb_dl_b > 0) {
+			netdevs['usb0'].tx_bytes += usb_dl_b;
+			netdevs['usb0'].tx_packets += usb_dl_p;
+		}
+		let wifi_dl_b = (hw_dl_b > usb_dl_b) ? (hw_dl_b - usb_dl_b) : 0;
+		let wifi_dl_p = (hw_dl_p > usb_dl_p) ? (hw_dl_p - usb_dl_p) : 0;
+		if (netdevs['wlan2'] && wifi_dl_b > 0) {
+			netdevs['wlan2'].tx_bytes += wifi_dl_b;
+			netdevs['wlan2'].tx_packets += wifi_dl_p;
+		}
 	}
 	let dj = safe_json(fs.readfile('/data/openwrt-custom/state/dashboard.json'), {});
 	print(sprintf('%J\n', {
 		ok: true,
+		sample_ms,
 		stat: join('\n', cpu_lines),
 		meminfo,
 		conntrack: [ ct_cnt !== '' ? int(ct_cnt, 10) : null, ct_max !== '' ? int(ct_max, 10) : null ],

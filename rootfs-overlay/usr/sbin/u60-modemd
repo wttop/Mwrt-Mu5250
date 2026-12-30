@@ -897,6 +897,9 @@ function poll_ambr_live() {
 }
 
 function now_monotonic_ms() {
+	let c = (type(clock) == 'function') ? clock(true) : null;
+	if (type(c) == 'array' && length(c) >= 2)
+		return c[0] * 1000 + int(c[1] / 1000000);
 	let up = read_first('/proc/uptime', '0');
 	let sec = +(split(up, /\s+/)[0] || 0);
 	return int(sec * 1000);
@@ -2275,6 +2278,7 @@ let g_usb_probe_pending = false;
 let g_usb_probe_sent_s = 0;
 let g_usb_idle_probe_fails = 0;
 let g_wifi_down_since = 0;
+let g_last_idle_wake_u = 0;
 
 function pulse_usb_udc_async(uif) {
 	system(`flock -n /dev/.u60-usb-bind.flock /bin/sh -c 'read -r _p _ </proc/self/stat 2>/dev/null || _p=$$; echo "$_p" > /dev/.u60-usb-bind.lock; echo "$_p" > /tmp/usb_bind_in_progress; trap "rm -f /dev/.u60-usb-bind.lock /tmp/usb_bind_in_progress" EXIT INT TERM; [ -f /sys/bus/platform/devices/a600000.dwc3/power/control ] && echo on > /sys/bus/platform/devices/a600000.dwc3/power/control 2>/dev/null; ip link set dev ${uif} down nomaster 2>/dev/null; sleep 1; echo "" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; echo super-speed-plus > /sys/kernel/config/usb_gadget/g1/max_speed 2>/dev/null; echo 0x0210 > /sys/kernel/config/usb_gadget/g1/bcdUSB 2>/dev/null; sleep 2; udc="$(ls -1 /sys/class/udc 2>/dev/null | head -n 1)"; [ -n "$udc" ] && echo "$udc" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; sleep 1; act="$(cat /sys/kernel/config/usb_gadget/g1/configs/c.1/f1/ifname 2>/dev/null)"; [ -n "$act" ] || act="${uif}"; ip link set dev "$act" master br-lan txqueuelen 2000 up 2>/dev/null' </dev/null >/dev/null 2>&1 &`);
@@ -3224,8 +3228,7 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 	let is_ml_ipa = !dev_st && fs.access('/sys/class/net/rmnet_ipa0');
 	let enabled = !fs.access('/data/openwrt-custom/state/ipa-accel.disabled');
 	if (is_ml_ipa) {
-		let iv = ui_active ? 1 : 15;
-		if (g_last_ipa_hw_s == 0 || (mono_s - g_last_ipa_hw_s) >= iv || mono_s < g_last_ipa_hw_s) {
+		if (ui_active || g_last_ipa_hw_s == 0 || (mono_s - g_last_ipa_hw_s) >= 15 || mono_s < g_last_ipa_hw_s) {
 			g_last_ipa_hw_s = mono_s;
 			let ipa_rx = +read_num('/sys/class/net/rmnet_ipa0/statistics/rx_bytes', 0);
 			let ipa_tx = +read_num('/sys/class/net/rmnet_ipa0/statistics/tx_bytes', 0);
@@ -3241,8 +3244,9 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 						wdi_rx_p += +wm[1];
 						wdi_rx += +wm[2];
 					} else if ((wm = match(wln, /^hw_fnr_ul_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
-						wdi_tx_p += +wm[1];
-						wdi_tx += +wm[2];
+						let tm = match(wln, /total_pkts=([0-9]+)\s+total_bytes=([0-9]+)/);
+						wdi_tx_p += +(tm ? tm[1] : wm[1]);
+						wdi_tx += +(tm ? tm[2] : wm[2]);
 					} else if ((wm = match(wln, /^active_(bi_v4_conns|ul_v4_flows):\s+([0-9]+)/))) {
 						hw_v4_f += +wm[2];
 					} else if ((wm = match(wln, /^active_(bi_v6_conns|ul_v6_flows):\s+([0-9]+)/))) {
@@ -3344,10 +3348,12 @@ function build_full_state(ui_active) {
 	let rx_b = ipa_st.kernel_native ? (sw_rx_b + (ipa_st.wdi3_rx_bytes || 0)) : (sw_rx_b + ipa_st.hw_rx_bytes);
 	let tx_b = ipa_st.kernel_native ? (sw_tx_b + (ipa_st.wdi3_tx_bytes || 0)) : (sw_tx_b + ipa_st.hw_tx_bytes);
 	let rx_bps = 0, tx_bps = 0;
-	if (prev_rx != null && t_ms > prev_net_ms && rx_b >= prev_rx && tx_b >= prev_tx) {
+	if (prev_rx != null && t_ms > prev_net_ms) {
 		let dt_s = (t_ms - prev_net_ms) / 1000.0;
-		rx_bps = int(((rx_b - prev_rx) * 8) / dt_s);
-		tx_bps = int(((tx_b - prev_tx) * 8) / dt_s);
+		if (dt_s > 0.05) {
+			if (rx_b >= prev_rx) rx_bps = int(((rx_b - prev_rx) * 8) / dt_s);
+			if (tx_b >= prev_tx) tx_bps = int(((tx_b - prev_tx) * 8) / dt_s);
+		}
 	}
 	prev_rx = rx_b; prev_tx = tx_b; prev_net_ms = t_ms;
 	g_live_wan_bps = rx_bps + tx_bps;
@@ -3404,20 +3410,26 @@ function build_full_state(ui_active) {
 	let bat_p_w = int(vi_prod / 10000.0 + 0.5) / 100.0;
 
 	let usb_v_mv = int(read_num('/sys/class/power_supply/usb/voltage_now', 0) / 1000);
-	let usb_on   = (read_num('/sys/class/power_supply/usb/online', 0) > 0) ||
-	               (usb_v_mv >= 4000) ||
-	               (read_num('/sys/class/power/zte_power/event_charger_connected', 0) > 0) ||
-	               (read_num('/sys/class/power/zte_power/charger_zte/present_mbb', 0) > 0);
 	let usb_i_ma = int(read_num('/sys/class/power_supply/usb/current_now', 0) / 1000);
 	if (usb_i_ma < 0) usb_i_ma = -usb_i_ma;
-	let usb_p_w  = usb_on ? (int((usb_v_mv * usb_i_ma) / 10000.0 + 0.5) / 100.0) : 0.0;
-
+	let usb_online_raw = read_num('/sys/class/power_supply/usb/online', 0) > 0;
+	let zte_chg_raw    = (read_num('/sys/class/power/zte_power/event_charger_connected', 0) > 0) ||
+	                     (read_num('/sys/class/power/zte_power/charger_zte/present_mbb', 0) > 0);
 	let rev_chg_mode = get_rev_chg_mode();
 	let has_p0_now = fs.access('/sys/class/typec/port0/port0-partner');
 	let usb_uev_now = read_first('/sys/class/power_supply/usb/uevent', '');
 	let cc_now     = (index(usb_uev_now, 'TYPEC_CC_ORIENTATION_MBB=1') >= 0) ||
 	                 (index(usb_uev_now, 'TYPEC_CC_ORIENTATION_MBB=2') >= 0) ||
 	                 (read_num('/sys/class/power/zte_power/type-c_zte/typec_cc_orientation_mbb', 0) > 0);
+	// On mainline 7.3.9 qcom_battmgr, usb/voltage_now can hold a stale >4000mV cached value
+	// after unplugging when usb/online has already dropped to 0, or usb/online can lag briefly
+	// while no Type-C partner is attached and the battery is actively discharging.
+	let usb_phys_detached = !has_p0_now && !cc_now && !zte_chg_raw && usb_i_ma < 25 && i_ma < -90;
+	let usb_on   = !usb_phys_detached && (
+	               usb_online_raw ||
+	               zte_chg_raw ||
+	               ((has_p0_now || cc_now) && usb_v_mv >= 4350 && i_ma >= -90));
+	let usb_p_w  = usb_on ? (int((usb_v_mv * usb_i_ma) / 10000.0 + 0.5) / 100.0) : 0.0;
 	let pb_evt_now = (read_num('/sys/class/power/zte_power/event_otg_power_bank_status', 0) > 0) ||
 	                 (read_num('/sys/class/power/zte_power/event_power_bank_status', 0) > 0);
 	let typec_role = read_first('/sys/class/typec/port0/power_role', '');
@@ -3496,17 +3508,18 @@ function build_full_state(ui_active) {
 	let chg_susp   = (chg_pol == 2) || hw_zero_bp || (zte_uipol == 5) || (qcom_lim > 0);
 
 	let ext_usb_in = usb_on && !typec_is_src && !otg_out && !g_usb_peer_no_sink_chg;
+	let bat_idle_band = (i_ma >= -95 && i_ma <= 45);
 	let zte_hold_bypass = false;
 	if (ext_usb_in) {
 		if (chg_pol == 2 || hw_zero_bp) {
-			if (i_ma <= 45)
+			if (bat_idle_band || ((has_p0_now || cc_now || zte_chg_raw) && usb_online_raw))
 				zte_hold_bypass = true;
 		} else if (chg_pol == 1 || zte_cust == 2) {
-			if (bat_pct >= chg_lim && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
+			if (bat_pct >= chg_lim && (st_mbb == 3 || ev_chg == 4 || bat_idle_band))
 				zte_hold_bypass = true;
-		} else if (bat_pct >= 100 && (bat_st == 'Full' || bat_st == 'Not charging' || st_mbb == 3 || i_ma <= 45)) {
+		} else if (bat_pct >= 100 && (bat_st == 'Full' || bat_st == 'Not charging' || st_mbb == 3 || bat_idle_band)) {
 			zte_hold_bypass = true;
-		} else if ((zte_uipol == 5 || qcom_lim > 0) && i_ma <= 45) {
+		} else if ((zte_uipol == 5 || qcom_lim > 0) && bat_idle_band) {
 			zte_hold_bypass = true;
 		}
 	}
@@ -3667,11 +3680,14 @@ function build_full_state(ui_active) {
 		if (wifi_idle_sleeping) {
 			g_wifi_down_since = 0;
 			fs.unlink('/tmp/u60-wifi-idle-since');
-			if ((scr_is_on || has_usb_any) && !fs.access('/tmp/u60-wifi-applying')) {
+			if ((scr_is_on || has_usb_any) && !fs.access('/tmp/u60-wifi-applying') &&
+			    (g_last_idle_wake_u <= 0 || uptime < g_last_idle_wake_u || (uptime - g_last_idle_wake_u) >= 5)) {
+				g_last_idle_wake_u = uptime;
 				system('/usr/sbin/u60-wifi-mgr idle-wake --bg >/dev/null 2>&1 &');
 				force_wifi_refresh = true;
 			}
 		} else {
+			g_last_idle_wake_u = 0;
 			if (want_ap_en && !any_hapd_init && (!ap_up || !any_ap_carrier) && !fs.access('/tmp/u60-wifi-applying')) {
 				if (g_wifi_down_since <= 0 || g_wifi_down_since > uptime) {
 					g_wifi_down_since = uptime;
@@ -3866,17 +3882,29 @@ function build_full_state(ui_active) {
 				}
 				let trans_busy = fs.access('/tmp/u60-wifi-applying');
 				if (wifi_ready_sleep && !trans_busy) {
+					let scr_deep_ok = true;
 					if (!fs.access('/tmp/u60-screen.deep') && length(sh('pidof u60-screen-ui')) > 0) {
 						system('killall -USR2 u60-screen-ui >/dev/null 2>&1');
-						sleep(200);
+						scr_deep_ok = false;
+						for (let sw = 0; sw < 15; sw++) {
+							sleep(100);
+							if (fs.access('/tmp/u60-screen.deep') || length(sh('pidof u60-screen-ui')) == 0) {
+								scr_deep_ok = true;
+								break;
+							}
+						}
 					}
-					if (g_autosleep_mode != 's2idle') {
-						g_autosleep_mode = 's2idle';
-						if (fs.access('/sys/power/mem_sleep')) fs.writefile('/sys/power/mem_sleep', 's2idle\n');
-						if (fs.access('/sys/power/autosleep')) fs.writefile('/sys/power/autosleep', 'off\n');
-						if (fs.access('/sys/power/wake_unlock')) fs.writefile('/sys/power/wake_unlock', 'u60_keep_awake\n');
+					if (scr_deep_ok) {
+						if (g_autosleep_mode != 's2idle') {
+							g_autosleep_mode = 's2idle';
+							if (fs.access('/sys/power/mem_sleep')) fs.writefile('/sys/power/mem_sleep', 's2idle\n');
+							if (fs.access('/sys/power/autosleep')) fs.writefile('/sys/power/autosleep', 'off\n');
+							if (fs.access('/sys/power/wake_unlock')) fs.writefile('/sys/power/wake_unlock', 'u60_keep_awake\n');
+						}
+						g_want_s2idle_now = true;
+					} else {
+						g_want_s2idle_now = false;
 					}
-					g_want_s2idle_now = true;
 				} else {
 					g_want_s2idle_now = false;
 				}
@@ -4387,6 +4415,8 @@ while (true) {
 				// clear any stale RTC wakealarm so we never self-wake every 30 minutes.
 				if (fs.access('/sys/class/rtc/rtc0/wakealarm'))
 					fs.writefile('/sys/class/rtc/rtc0/wakealarm', '0\n');
+				if (!fs.access('/tmp/u60-screen.deep') && length(sh('pidof u60-screen-ui')) > 0)
+					break;
 				let pre_up_s = int(split(read_first('/proc/uptime', '0'), /\s+/)[0] || 0);
 				let pre_rtc_s = read_rtc_s();
 				let sf = fs.open('/sys/power/state', 'w');

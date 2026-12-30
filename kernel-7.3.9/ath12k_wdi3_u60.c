@@ -64,6 +64,8 @@ struct ath12k_u60_wdi3 {
 	bool gsi_db_mapped;
 	bool pipes_activated;
 	bool hif_suspended;
+	bool dbs_hw_mode_set;
+	struct completion hw_mode_done;
 
 	u32 active_ap_vdev_mask;
 	u32 offload_sent_vdev_mask;
@@ -119,10 +121,37 @@ void ath12k_u60_wdi3_reserve_tcl_bank(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 	u32 bank_config = 0;
+	u32 ctrl_reg_val, addr;
 	u8 bank_id;
+	int i;
 
 	if (!ath12k_u60_is_wcn7850_pci(ab) || dp->num_bank_profiles < 2)
 		return;
+
+	/* Program DSCP_TID_MAP table 1 to map all 64 DSCP values to TID 0 (AC_BE).
+	 * WDI3 TCL5 runs with TID_OVERWRITE=0; normalizing carrier downlink DSCP
+	 * markings (e.g. AF21/EF/CS6 on 5G cellular) to TID 0 keeps hardware-offloaded
+	 * flows inside the primary EHT A-MPDU BA window and prevents WCN7850 from
+	 * dropping non-zero TIDs when steering to a non-assoc MLO partner link.
+	 */
+	ctrl_reg_val = ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+					 HAL_TCL1_RING_CMN_CTRL_REG);
+	ctrl_reg_val |= HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN;
+	ath12k_hif_write32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+			   HAL_TCL1_RING_CMN_CTRL_REG, ctrl_reg_val);
+
+	addr = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_DSCP_TID_MAP +
+	       (4 * 1 * (HAL_DSCP_TID_TBL_SIZE / 4));
+	for (i = 0; i < HAL_DSCP_TID_TBL_SIZE; i += 4) {
+		ath12k_hif_write32(ab, addr, 0);
+		addr += 4;
+	}
+
+	ctrl_reg_val = ath12k_hif_read32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+					 HAL_TCL1_RING_CMN_CTRL_REG);
+	ctrl_reg_val &= ~HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN;
+	ath12k_hif_write32(ab, HAL_SEQ_WCSS_UMAC_TCL_REG +
+			   HAL_TCL1_RING_CMN_CTRL_REG, ctrl_reg_val);
 
 	bank_id = dp->num_bank_profiles - 1;
 	dp->bank_profiles[bank_id].is_configured = true;
@@ -131,7 +160,8 @@ void ath12k_u60_wdi3_reserve_tcl_bank(struct ath12k_base *ab)
 	bank_config = u32_encode_bits(HAL_TCL_ENCAP_TYPE_ETHERNET,
 				      HAL_TX_BANK_CONFIG_ENCAP_TYPE) |
 		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRX_EN) |
-		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRY_EN);
+		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRY_EN) |
+		      u32_encode_bits(1, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);
 	dp->bank_profiles[bank_id].bank_config = bank_config;
 
 	ath12k_hal_tx_configure_bank_register(ab, bank_config, bank_id);
@@ -240,6 +270,7 @@ int ath12k_u60_wdi3_srng_setup(struct ath12k_base *ab)
 
 	wdi3->ab = ab;
 	wdi3->ipa_bank_id = dp->num_bank_profiles - 1;
+	init_completion(&wdi3->hw_mode_done);
 	dp->u60_wdi3 = wdi3;
 
 	/* 1. Allocate dedicated WDI3 SRNG rings: TCL5, WBM2SW6, SW2RXDMA_BUF2 */
@@ -501,10 +532,10 @@ static int ath12k_u60_wdi3_on_pipes_activated(void *priv,
 	iowrite32(wbm_srng->u.dst_ring.cached_hp, tx_gsi_db_iomem);
 
 	/* 2. Refresh dedicated Ethernet TCL bank & remap REO IX0/IX2/IX3 to REO2SW4 (SW4) */
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	ath12k_u60_wdi3_reserve_tcl_bank(ab);
 	ath12k_u60_wdi3_set_reo_remap(ab, true);
-	wdi3->pipes_activated = true;
+	WRITE_ONCE(wdi3->pipes_activated, true);
 
 	/* 3. Notify FW for any AP vdevs that started before IPA became ready */
 	for (vid = 0; vid < 16; vid++) {
@@ -552,7 +583,7 @@ static void ath12k_u60_wdi3_on_pipes_resumed(void *priv)
 	if (!wdi3)
 		return;
 
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	if (!wdi3->pipes_activated)
 		return;
 
@@ -578,13 +609,13 @@ static void ath12k_u60_wdi3_on_pipes_deactivated(void *priv)
 	if (!wdi3 || !wdi3->pipes_activated)
 		return;
 
-	wdi3->pipes_activated = false;
+	WRITE_ONCE(wdi3->pipes_activated, false);
 	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
 	    !wdi3->hif_suspended && wdi3->active_ap_vdev_mask != 0)
 		ath12k_u60_wdi3_set_reo_remap(ab, false);
 }
 
-static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
+static u32 ath12k_u60_srng_src_sample(struct hal_srng *srng, bool *valid)
 {
 	u32 hp, tp, rsz, esz;
 
@@ -602,20 +633,40 @@ static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
 	if (unlikely(hp >= rsz || tp >= rsz))
 		return 0;
 
+	if (valid)
+		*valid = !(hp % esz || tp % esz);
 	if (hp >= tp)
 		return (hp - tp) / esz;
 	return (rsz - tp + hp) / esz;
 }
 
-u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
+static u32 ath12k_u60_srng_src_queued(struct hal_srng *srng)
+{
+	return ath12k_u60_srng_src_sample(srng, NULL);
+}
+
+u32 ath12k_u60_wdi3_rx_buf2_sample(struct ath12k_dp *dp, bool *active_valid)
 {
 	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
+	struct hal_srng *srng;
 
+	if (active_valid)
+		*active_valid = false;
 	if (!wdi3 || !wdi3->rx_refill_ring.vaddr_unaligned)
 		return 0;
 
-	return ath12k_u60_srng_src_queued(
-		&wdi3->ab->hal.srng_list[wdi3->rx_refill_ring.ring_id]);
+	srng = &wdi3->ab->hal.srng_list[wdi3->rx_refill_ring.ring_id];
+	/* Activation survives a pause. IPA clears pipes_active on pause. */
+	if (active_valid && (!READ_ONCE(wdi3->pipes_activated) ||
+			     READ_ONCE(wdi3->hif_suspended) ||
+			     !ipa_u60_wdi3_pipes_active()))
+		active_valid = NULL;
+	return ath12k_u60_srng_src_sample(srng, active_valid);
+}
+
+u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
+{
+	return ath12k_u60_wdi3_rx_buf2_sample(dp, NULL);
 }
 EXPORT_SYMBOL(ath12k_u60_wdi3_rx_buf2_queued);
 
@@ -756,7 +807,7 @@ void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab)
 	 * BAR0 were guaranteed awake). Do NOT touch IPA/GSI MMIO here because
 	 * 1e00000.ipa suspends before 0000:01:00.0 in dpm_list.
 	 */
-	wdi3->hif_suspended = true;
+	WRITE_ONCE(wdi3->hif_suspended, true);
 }
 
 int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
@@ -771,7 +822,7 @@ int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
 	if (!wdi3)
 		return 0;
 
-	wdi3->hif_suspended = false;
+	WRITE_ONCE(wdi3->hif_suspended, false);
 	wdi3->offload_sent_vdev_mask = 0;
 	ath12k_u60_wdi3_map_reo3(ab);
 
@@ -1098,15 +1149,14 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 					   link_id == ahsta->assoc_link_id;
 				rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
 								       is_assoc);
-				if (!ether_addr_equal(laddr, sta->addr) &&
-				    rank > mld_best_rank) {
+				if (rank > mld_best_rank) {
 					mld_arvif = arvif;
 					mld_laddr = laddr;
 					mld_plink = plink;
 					mld_best_rank = rank;
 				}
 			}
-			if (mld_arvif && mld_laddr)
+			if (is_mld && mld_arvif && mld_laddr)
 				ath12k_u60_wdi3_lookup_and_sync_peer_addr(
 					mld_arvif, mld_laddr, sta->addr,
 					mld_mac, mld_plink, true, true);
@@ -1140,6 +1190,7 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 		struct ath12k_link_vif *mld_arvif = NULL;
 		const u8 *mld_laddr = NULL;
 		int mld_best_rank = 0;
+		bool mld_is_link_addr = false;
 
 		if (old_state == IEEE80211_STA_AUTHORIZED) {
 			bool any_auth = false;
@@ -1151,7 +1202,8 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 
 				arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 				arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
-				if (!arvif || !arvif->ar || !arsta)
+				if (!arvif || !arvif->ar || !arsta ||
+				    arsta->u60_mlo_dormant_fw_skip)
 					continue;
 				dp = ath12k_ab_to_dp(arvif->ar->ab);
 				spin_lock_bh(&dp->dp_lock);
@@ -1174,23 +1226,29 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 
 			arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 			arsta = wiphy_dereference(hw->wiphy, ahsta->link[link_id]);
-			if (!arvif)
+			if (!arvif || (arsta && arsta->u60_mlo_dormant_fw_skip))
 				continue;
 			laddr = arsta ? arsta->addr : sta->addr;
+			if (arsta && ether_addr_equal(laddr, sta->addr))
+				mld_is_link_addr = true;
 			ath12k_u60_wdi3_lookup_and_sync_peer(arvif, laddr, NULL, -1,
 							     true, false);
 			is_assoc = (arsta && arsta->is_assoc_link) ||
 				   link_id == ahsta->assoc_link_id;
 			rank = ath12k_u60_wdi3_arvif_band_rank(hw, vif, arvif,
 							       is_assoc);
-			if (arsta && !ether_addr_equal(arsta->addr, sta->addr) &&
-			    rank > mld_best_rank) {
+			if (arsta && rank > mld_best_rank) {
 				mld_arvif = arvif;
 				mld_laddr = arsta->addr;
 				mld_best_rank = rank;
 			}
 		}
-		if (mld_arvif && mld_laddr)
+		/* AP peers are keyed by MAC, not (MAC, vdev). If a station
+		 * shares its MLD address with a link, the link sync above
+		 * already owns that key. An alias would move it to a different
+		 * vdev and queue a spurious peer purge on every resync.
+		 */
+		if (sta->mlo && !mld_is_link_addr && mld_arvif && mld_laddr)
 			ath12k_u60_wdi3_lookup_and_sync_peer_addr(
 				mld_arvif, mld_laddr, sta->addr,
 				sta->addr, -1, true, false);
@@ -1206,7 +1264,7 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 				evicted = true;
 				continue;
 			}
-			if (arsta)
+			if (arsta && !arsta->u60_mlo_dormant_fw_skip)
 				ath12k_u60_wdi3_lookup_and_sync_peer(arvif,
 								     arsta->addr,
 								     NULL, -1,
@@ -1215,5 +1273,255 @@ void ath12k_u60_wdi3_on_sta_state(struct ieee80211_hw *hw,
 		}
 		if (!evicted)
 			ipa_u60_wdi3_sync_peer(0, 0, 0, sta->addr, false);
+	}
+}
+
+#define U60_WMI_WD_WINDOW_JIFFIES	(60 * HZ)
+#define U60_WMI_WD_COOLDOWN_JIFFIES	(60 * HZ)
+#define U60_WMI_WD_THRESHOLD		3U
+
+struct u60_wmi_wd_slot {
+	struct ath12k_base *ab;
+	unsigned long win_start;
+	unsigned long cooldown_until;
+	u32 count;
+};
+
+static DEFINE_SPINLOCK(u60_wmi_wd_lock);
+static struct u60_wmi_wd_slot u60_wmi_wd_slots[4];
+
+void ath12k_u60_wmi_timeout_watchdog(struct ath12k_base *ab, u32 cmd_id)
+{
+	struct u60_wmi_wd_slot *slot = NULL;
+	bool trigger = false;
+	u32 hits = 0;
+	int i;
+
+	if (!ab || !ab->workqueue_aux)
+		return;
+	if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ||
+	    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))
+		return;
+
+	spin_lock_bh(&u60_wmi_wd_lock);
+	for (i = 0; i < ARRAY_SIZE(u60_wmi_wd_slots); i++) {
+		if (u60_wmi_wd_slots[i].ab == ab) {
+			slot = &u60_wmi_wd_slots[i];
+			break;
+		}
+		if (!slot && !u60_wmi_wd_slots[i].ab)
+			slot = &u60_wmi_wd_slots[i];
+	}
+	if (!slot) {
+		slot = &u60_wmi_wd_slots[0];
+		memset(slot, 0, sizeof(*slot));
+	}
+	slot->ab = ab;
+
+	if (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+		slot->count = 0;
+		spin_unlock_bh(&u60_wmi_wd_lock);
+		return;
+	}
+
+	if (slot->cooldown_until && time_before(jiffies, slot->cooldown_until)) {
+		spin_unlock_bh(&u60_wmi_wd_lock);
+		return;
+	}
+
+	if (!slot->count ||
+	    time_after(jiffies, slot->win_start + U60_WMI_WD_WINDOW_JIFFIES)) {
+		slot->win_start = jiffies;
+		slot->count = 1;
+	} else {
+		slot->count++;
+	}
+
+	if (slot->count >= U60_WMI_WD_THRESHOLD) {
+		hits = slot->count;
+		slot->count = 0;
+		slot->cooldown_until = (jiffies + U60_WMI_WD_COOLDOWN_JIFFIES) ?: 1UL;
+		trigger = true;
+	}
+	spin_unlock_bh(&u60_wmi_wd_lock);
+
+	if (trigger && !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+		ath12k_warn(ab,
+			    "u60_fw_wd: %u WMI timeouts within 60s (last cmd 0x%x), firmware wedged - scheduling recovery\n",
+			    hits, cmd_id);
+		set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+		queue_work(ab->workqueue_aux, &ab->reset_work);
+	}
+}
+
+void ath12k_u60_wmi_on_hw_mode_event(struct ath12k_base *ab, u32 event_id,
+				     struct sk_buff *skb)
+{
+	struct ath12k_dp *dp = ab ? ath12k_ab_to_dp(ab) : NULL;
+	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
+
+	if (event_id == WMI_PDEV_SET_HW_MODE_RESP_EVENTID) {
+		u32 status = (skb && skb->len >= 8) ?
+			     le32_to_cpup((const __le32 *)(skb->data + 4)) : 0;
+
+		ath12k_dbg(ab, ATH12K_DBG_WMI,
+			   "u60_wmi: pdev_set_hw_mode_resp status=%u\n", status);
+		if (wdi3)
+			complete(&wdi3->hw_mode_done);
+	}
+}
+
+static int ath12k_u60_wmi_set_hw_mode(struct ath12k_base *ab, u32 hw_mode_index)
+{
+	struct ath12k_dp *dp = ab ? ath12k_ab_to_dp(ab) : NULL;
+	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
+	struct ath12k_wmi_pdev_set_hw_mode_cmd *cmd;
+	struct sk_buff *skb;
+	int ret;
+
+	if (!ath12k_u60_is_wcn7850_pci(ab) || !wdi3 ||
+	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
+		return -EINVAL;
+
+	reinit_completion(&wdi3->hw_mode_done);
+	skb = ath12k_wmi_alloc_skb(&ab->wmi_ab, sizeof(*cmd));
+	if (!skb)
+		return -ENOMEM;
+
+	cmd = (struct ath12k_wmi_pdev_set_hw_mode_cmd *)skb->data;
+	cmd->tlv_header = ath12k_wmi_tlv_hdr(WMI_TAG_PDEV_SET_HW_MODE_CMD,
+					     sizeof(*cmd) - TLV_HDR_SIZE);
+	cmd->pdev_id = cpu_to_le32(0); /* WMI_PDEV_ID_SOC */
+	cmd->hw_mode_index = cpu_to_le32(hw_mode_index);
+	cmd->num_band_to_mac = cpu_to_le32(0);
+
+	ret = ath12k_wmi_cmd_send(&ab->wmi_ab.wmi[0], skb,
+				  WMI_PDEV_SET_HW_MODE_CMDID);
+	if (ret) {
+		ath12k_warn(ab, "u60_wmi: failed to send WMI_PDEV_SET_HW_MODE(%u): %d\n",
+			    hw_mode_index, ret);
+		dev_kfree_skb(skb);
+		return ret;
+	}
+
+	if (!wait_for_completion_timeout(&wdi3->hw_mode_done,
+					 msecs_to_jiffies(300)))
+		ath12k_warn(ab, "u60_wmi: timed out waiting for WMI_PDEV_SET_HW_MODE(%u) resp\n",
+			    hw_mode_index);
+
+	return 0;
+}
+
+void ath12k_u60_ensure_dbs_for_cross_band_scan(struct ath12k *ar,
+					       int n_channels,
+					       struct ieee80211_channel **chan_list)
+{
+	struct ath12k_base *ab;
+	struct ath12k_u60_wdi3 *wdi3;
+	struct ath12k_link_vif *iter;
+	bool want_high = false;
+	bool has_2g_started = false;
+	bool has_high_started = false;
+	int i;
+
+	if (!ar || !ar->ab || !ath12k_u60_is_wcn7850_pci(ar->ab) ||
+	    n_channels <= 0 || !chan_list)
+		return;
+
+	ab = ar->ab;
+	wdi3 = ath12k_ab_to_dp(ab)->u60_wdi3;
+	if (!wdi3 || wdi3->dbs_hw_mode_set)
+		return;
+
+	for (i = 0; i < n_channels; i++) {
+		if (chan_list[i] && chan_list[i]->center_freq >= 5150) {
+			want_high = true;
+			break;
+		}
+	}
+	if (!want_high)
+		return;
+
+	rcu_read_lock();
+	spin_lock_bh(&ar->data_lock);
+	list_for_each_entry(iter, &ar->arvifs, list) {
+		struct ieee80211_vif *vif;
+		struct ieee80211_bss_conf *bss_conf = NULL;
+		const struct ieee80211_channel *chan = NULL;
+
+		if (!iter->is_created || !iter->is_started || !iter->ahvif)
+			continue;
+		vif = ath12k_ahvif_to_vif(iter->ahvif);
+		if (iter->link_id < ARRAY_SIZE(vif->link_conf))
+			bss_conf = rcu_dereference(vif->link_conf[iter->link_id]);
+		if (!bss_conf)
+			bss_conf = &vif->bss_conf;
+		if (bss_conf)
+			chan = bss_conf->chanreq.oper.chan;
+		if (!chan)
+			continue;
+		if (chan->band == NL80211_BAND_2GHZ)
+			has_2g_started = true;
+		else if (chan->band == NL80211_BAND_5GHZ ||
+			 chan->band == NL80211_BAND_6GHZ)
+			has_high_started = true;
+	}
+	spin_unlock_bh(&ar->data_lock);
+	rcu_read_unlock();
+
+	if (has_2g_started && !has_high_started) {
+		u32 mode = ab->wmi_ab.preferred_hw_mode;
+
+		if (mode == WMI_HOST_HW_MODE_SINGLE ||
+		    mode >= WMI_HOST_HW_MODE_MAX)
+			mode = WMI_HOST_HW_MODE_DBS;
+
+		if (!ath12k_u60_wmi_set_hw_mode(ab, mode)) {
+			wdi3->dbs_hw_mode_set = true;
+			ath12k_info(ab,
+				    "u60_wmi: enabled DBS HW mode (%u) for 5G/6G scan while 2.4G vdev active\n",
+				    mode);
+		}
+	}
+}
+
+void ath12k_u60_prepare_single_mac_320mhz(struct ath12k_link_vif *arvif,
+					  const struct cfg80211_chan_def *chandef)
+{
+	struct ath12k *ar;
+	struct ath12k_base *ab;
+	struct ath12k_u60_wdi3 *wdi3;
+	struct ath12k_link_vif *iter;
+	bool other_started = false;
+
+	if (!arvif || !arvif->ar || !chandef ||
+	    chandef->width != NL80211_CHAN_WIDTH_320)
+		return;
+
+	ar = arvif->ar;
+	ab = ar->ab;
+	if (!ath12k_u60_is_wcn7850_pci(ab))
+		return;
+
+	wdi3 = ath12k_ab_to_dp(ab)->u60_wdi3;
+	if (!wdi3 || !wdi3->dbs_hw_mode_set)
+		return;
+
+	spin_lock_bh(&ar->data_lock);
+	list_for_each_entry(iter, &ar->arvifs, list) {
+		if (iter != arvif && iter->is_created && iter->is_started) {
+			other_started = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&ar->data_lock);
+
+	if (!other_started &&
+	    !ath12k_u60_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_SINGLE)) {
+		wdi3->dbs_hw_mode_set = false;
+		ath12k_info(ab, "u60_wmi: restored SINGLE HW mode for 6G 320MHz\n");
 	}
 }

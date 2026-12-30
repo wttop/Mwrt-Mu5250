@@ -52,7 +52,9 @@
 #define VM_DIR_PATH       "/data/openwrt-custom/state/voicemail"
 #define VM_INDEX_PATH     "/data/openwrt-custom/state/voicemail/index.json"
 #define VM_GREET_PATH     "/data/openwrt-custom/state/voicemail/greeting.wav"
+#ifndef VOICE_STATE_PATH
 #define VOICE_STATE_PATH  "/tmp/u60-voice-state.json"
+#endif
 #define VOICE_SOCK_PATH   "/tmp/u60-voiced.sock"
 #define TLS_CERT_PATH     "/data/openwrt-custom/state/u60-tls.crt"
 #define TLS_KEY_PATH      "/data/openwrt-custom/state/u60-tls.key"
@@ -3594,6 +3596,18 @@ static bool sip_same_via(const char *a, const char *b) {
            sip_same_param(a, b, ";branch=");
 }
 
+/* Expire the published registration when idle as well as during calls.
+ * A refresh processed before this tick has already advanced the deadline.
+ */
+static void sip_expire_registration_locked(time_t now) {
+    if (!g_sip_reg_alen || g_sip_reg_exp > now)
+        return;
+    g_sip_reg_exp = 0;
+    g_sip_reg_alen = 0;
+    g_sip_reg_peer[0] = '\0';
+    publish_state_locked(true);
+}
+
 static void sip_close_sockets_locked(void) {
     if (g_sip_fd >= 0) { close(g_sip_fd); g_sip_fd = -1; }
     if (g_rtp_fd >= 0) { close(g_rtp_fd); g_rtp_fd = -1; }
@@ -5469,6 +5483,7 @@ int main(int argc, char **argv) {
                     (g_vm_phase != VM_PHASE_NONE) || g_dial_voip_pending;
         if (now_ms - last_1s_ms >= 1000) {
             last_1s_ms = now_ms;
+            sip_expire_registration_locked(time(NULL));
             if (g_cfg.enabled) {
                 if (!g_qcci.voice_clnt || g_qmi_imsa_fd < 0)
                     qmi_open_all();

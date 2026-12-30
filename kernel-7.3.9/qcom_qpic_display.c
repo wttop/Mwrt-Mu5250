@@ -35,6 +35,7 @@
 
 bool qpic_display_is_panel_on(void);
 void qpic_display_lcd_pwr_cycle(void);
+int qpic_display_ensure_tp_power(void);
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
@@ -540,6 +541,18 @@ void qpic_display_lcd_pwr_cycle(void)
 	mutex_unlock(&g_qpic_drm->lock);
 }
 EXPORT_SYMBOL_GPL(qpic_display_lcd_pwr_cycle);
+
+int qpic_display_ensure_tp_power(void)
+{
+	if (!g_qpic_drm)
+		return -EPROBE_DEFER;
+
+	if (g_qpic_drm->tp_pwr_gpiod)
+		gpiod_set_value_cansleep(g_qpic_drm->tp_pwr_gpiod, 1);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qpic_display_ensure_tp_power);
 
 static void qpic_flush_fb_rect(struct qcom_qpic_drm *qd,
 			       struct drm_framebuffer *fb,

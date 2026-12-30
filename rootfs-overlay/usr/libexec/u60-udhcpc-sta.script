@@ -5,6 +5,8 @@ set -u
 IFACE="${interface:-wlan0}"
 STATE_JSON="/tmp/run/u60-repeater.json"
 RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+# Local protocol tag shared by the 5G daemon and STA hook for old SLAAC routes.
+U60_DEPRECATED_PROTO=242
 RESOLV_5G_BAK="/tmp/resolv.conf.d/resolv.conf.5g"
 METRIC="$(uci -q get u60_wifi.repeater.metric 2>/dev/null || echo 5)"
 CUSTOM_DNS="$(uci -q get u60_wifi.repeater.custom_dns 2>/dev/null || echo '')"
@@ -74,8 +76,7 @@ suppress_cellular_ipv6_for_repeater() {
 			   if [ -n "${_ex% *}" ]; then
 				   ip -6 route del "${_ex% *}" dev br-lan metric 128 2>/dev/null || :
 				   ip -6 route del "${_ex% *}" dev br-lan metric 256 2>/dev/null || :
-				   ip -6 route del "${_ex% *}" dev br-lan metric 1024 2>/dev/null || :
-				   ip -6 route del "${_ex% *}" dev br-lan 2>/dev/null || :
+				   ip -6 route del "${_ex% *}" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null || :
 			   fi ;;
 		esac
 	done
@@ -131,7 +132,7 @@ restore_cellular_ipv6_after_repeater() {
 					fi
 					ip -6 addr replace "$_lan_addr" dev br-lan valid_lft 3600 preferred_lft 1800 2>/dev/null || :
 					ip -6 route replace "$_pfx64" dev br-lan metric 128 2>/dev/null || :
-					ip -6 route del "$_pfx64" dev br-lan metric 1024 2>/dev/null || :
+					ip -6 route del "$_pfx64" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null || :
 					printf 'PFX64=%s\nWAN6=%s\nLAN6_ADDR=%s\n' "$_pfx64" "$IPV6_ADDR" "$_lan_addr" > /tmp/run/u60-active-pfx64
 					[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :
 				fi

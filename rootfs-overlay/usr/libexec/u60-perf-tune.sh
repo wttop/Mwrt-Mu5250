@@ -182,6 +182,197 @@ tune_ini_all() {
 	done
 }
 
+tune_homebox_pool() {
+	# Never use nftables dstnat redirect on br-lan: TC eBPF proxies on br-lan
+	# track pre-DNAT vs post-DNAT ports separately and drop SYN-ACKs into SYN_RECV.
+	if command -v nft >/dev/null 2>&1 && nft list chain inet fw4 dstnat 2>/dev/null | grep -q "3301-3306"; then
+		for _dh in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/3301-3306/ {for(i=1;i<=NF;i++) if($i=="handle") print $(i+1)}'); do
+			nft delete rule inet fw4 dstnat handle "$_dh" 2>/dev/null || :
+		done
+	fi
+	[ -x /usr/bin/homebox ] && command -v ucode >/dev/null 2>&1 || return 0
+	_hb_restart=0
+	if [ -f /etc/init.d/homebox ] && ! grep -q 'term_timeout 1' /etc/init.d/homebox 2>/dev/null; then
+		cat > /etc/init.d/homebox << 'EOF_HB_INIT'
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/homebox
+
+start_port_instance() {
+	local host="$1"
+	local port="$2"
+	local workers="$3"
+
+	procd_open_instance "hb_${port}"
+	if [ -x /usr/bin/taskset ]; then
+		procd_set_param command /usr/bin/taskset 0xe "$PROG" serve --host "$host" --port "$port" --workers "$workers" --keep-alive-secs 30
+	else
+		procd_set_param command "$PROG" serve --host "$host" --port "$port" --workers "$workers" --keep-alive-secs 30
+	fi
+	procd_set_param term_timeout 1
+	procd_set_param respawn 3600 1 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+start_service() {
+	config_load homebox
+	local enabled host port
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get host main host "::"
+	config_get port main port "3300"
+
+	if [ "$port" = "3300" ]; then
+		for _p in 3300 3301 3302 3303 3304 3305; do
+			start_port_instance "$host" "$_p" "1"
+		done
+	else
+		start_port_instance "$host" "$port" "2"
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "homebox"
+}
+EOF_HB_INIT
+		chmod 755 /etc/init.d/homebox
+		_hb_restart=1
+	fi
+	if ! grep -qaF "/static/main.js?v4" /usr/bin/homebox 2>/dev/null || \
+	   ! grep -qaF "speedtest-worker.speedtest-worker.js?v4" /usr/bin/homebox 2>/dev/null || \
+	   ! grep -qaF ":3302/api" /usr/bin/homebox 2>/dev/null; then
+		rm -f /tmp/.homebox.u60 2>/dev/null || :
+		ucode -e '
+import * as fs from "fs";
+function breplace(b, old_s, new_s) {
+	let pos = index(b, old_s);
+	if (pos < 0) return b;
+	return substr(b, 0, pos) + new_s + substr(b, pos + length(old_s));
+}
+let bin = fs.readfile("/usr/bin/homebox");
+if (!bin) exit(0);
+let orig_len = length(bin);
+let changed = false;
+
+let s = index(bin, "!function(){var e,t,n,r,o,a={89002:");
+let wlen = 11885;
+if (s < 0) exit(0);
+let wjs = substr(bin, s, wlen);
+if (substr(wjs, wlen - 9, 9) != "s.x()}();") exit(0);
+if (index(wjs, ":3302/api") < 0 || index(wjs, "t<0?s=!1:") < 0) {
+	let nw = wjs;
+	let new_dl = "let L=self.location,i=(0,r.createFiber)((e=16)=>new a.Observable(t=>{let n=new AbortController;fetch(`${L.port==3300?L.protocol+\"//\"+L.hostname+\":3302/api\":o.API_BASE_URL}/download?count=${e}`";
+	for (let cand_dl in [
+		"let i=(0,r.createFiber)((e=16)=>new a.Observable(t=>{let n=new AbortController;fetch(`${o.API_BASE_URL}/download?count=${e}`",
+		"let P=0,L=self.location,i=(0,r.createFiber)((e=16)=>new a.Observable(t=>{let n=new AbortController;fetch(`${L.port==3300?L.protocol+\"//\"+L.hostname+\":\"+(3300+2*(P++%3))+\"/api\":o.API_BASE_URL}/download?count=${e}`",
+		"let P=0,L=self.location,i=(0,r.createFiber)((e=16)=>new a.Observable(t=>{let n=new AbortController;fetch(`${L.port==3300?L.protocol+\"//\"+L.hostname+\":\"+(3300+2*(P++%2))+\"/api\":o.API_BASE_URL}/download?count=${e}`"
+	]) {
+		if (index(nw, cand_dl) >= 0) { nw = breplace(nw, cand_dl, new_dl); break; }
+	}
+	let new_ul = "let a=r,s=0,u=!1,L=self.location;n.open(\"POST\",`${L.port==3300?L.protocol+\"//\"+L.hostname+\":3301/api\":i.API_BASE_URL}/upload`)";
+	for (let cand_ul in [
+		"let a=r,s=0,u=!1;n.open(\"POST\",`${i.API_BASE_URL}/upload`)",
+		"let a=r,s=0,u=!1,L=self.location;n.open(\"POST\",`${L.port==3300?L.protocol+\"//\"+L.hostname+\":\"+(3301+2*(Math.random()*3|0))+\"/api\":i.API_BASE_URL}/upload`)",
+		"let a=r,s=0,u=!1,L=self.location;n.open(\"POST\",`${L.port==3300?L.protocol+\"//\"+L.hostname+\":\"+(3301+2*(Math.random()*2|0))+\"/api\":i.API_BASE_URL}/upload`)"
+	]) {
+		if (index(nw, cand_ul) >= 0) { nw = breplace(nw, cand_ul, new_ul); break; }
+	}
+	let old_cf = "next(t){let n=performance.now();s?s=!1:e.next({size:t,duration:n-i}),i=n}";
+	let new_cf = "next(t){let n=performance.now();t<0?s=!1:s?s=!1:e.next({size:t,duration:n-i}),i=n}";
+	if (index(nw, old_cf) >= 0)
+		nw = breplace(nw, old_cf, new_cf);
+	if (index(nw, "setupDelay:i=50") >= 0)
+		nw = breplace(nw, "setupDelay:i=50", "setupDelay:i=4");
+	if (index(nw, ":3302/api") < 0 || index(nw, ":3301/api") < 0 || index(nw, "t<0?s=!1:") < 0)
+		exit(0);
+	let delta = length(nw) - wlen;
+	if (delta != 0) {
+		let fk = "\"footer.notice\":\"";
+		let fp = index(nw, fk);
+		if (fp < 0) exit(0);
+		let vs = fp + length(fk);
+		let ve = index(substr(nw, vs), "\"");
+		if (ve < 0) exit(0);
+		let cur_v = substr(nw, vs, ve);
+		let new_v;
+		if (delta > 0) {
+			if (delta >= length(cur_v)) exit(0);
+			new_v = substr(cur_v, 0, length(cur_v) - delta);
+		} else {
+			let sp = "";
+			for (let k = 0; k < -delta; k++) sp += " ";
+			new_v = cur_v + sp;
+		}
+		nw = substr(nw, 0, vs) + new_v + substr(nw, vs + ve);
+	}
+	if (length(nw) != wlen) exit(0);
+	bin = substr(bin, 0, s) + nw + substr(bin, s + wlen);
+	changed = true;
+}
+
+let main_delta = 0;
+let old_tc = "let{threadCount:x}=n,A=(0,c.useCallback)";
+let new_tc = "let x=n.threadCount>2?2:n.threadCount,A=(0,c.useCallback)";
+if (index(bin, old_tc) >= 0) {
+	bin = breplace(bin, old_tc, new_tc);
+	main_delta += length(new_tc) - length(old_tc);
+	changed = true;
+}
+let new_wref = "\"speedtest-worker\":\"speedtest-worker.speedtest-worker.js?v4\"";
+for (let cand_wref in [
+	"\"speedtest-worker\":\"speedtest-worker.speedtest-worker.js\"",
+	"\"speedtest-worker\":\"speedtest-worker.speedtest-worker.js?v2\"",
+	"\"speedtest-worker\":\"speedtest-worker.speedtest-worker.js?v3\""
+]) {
+	if (index(bin, cand_wref) >= 0) {
+		bin = breplace(bin, cand_wref, new_wref);
+		main_delta += length(new_wref) - length(cand_wref);
+		changed = true;
+		break;
+	}
+}
+if (main_delta != 0) {
+	let mfk = "They have no theoretical reference value";
+	let mp = index(bin, mfk);
+	if (mp < 0 || mp >= s) exit(0);
+	let me = index(substr(bin, mp), "\"");
+	if (me < 0 || main_delta >= me) exit(0);
+	let mv = substr(bin, mp, me);
+	let nmv = (main_delta > 0) ? substr(mv, 0, length(mv) - main_delta) : (mv + substr("                                ", 0, -main_delta));
+	bin = substr(bin, 0, mp) + nmv + substr(bin, mp + me);
+}
+
+let new_scr = "<script src=\"/static/main.js?v4\" defer>";
+if (index(bin, "<script src=\"/static/main.js?v3\" defer>") >= 0) {
+	bin = breplace(bin, "<script src=\"/static/main.js?v3\" defer>", new_scr);
+	changed = true;
+} else if (index(bin, "<script src=\"/static/main.js?v2\" defer>") >= 0) {
+	bin = breplace(bin, "<script src=\"/static/main.js?v2\" defer>", new_scr);
+	changed = true;
+} else if (index(bin, "<script src=\"/static/main.js\" defer>") >= 0 && index(bin, "    <meta charset=\"UTF-8\" />") >= 0) {
+	bin = breplace(breplace(bin, "    <meta charset=\"UTF-8\" />", " <meta charset=\"UTF-8\" />"), "<script src=\"/static/main.js\" defer>", new_scr);
+	changed = true;
+}
+if (!changed || length(bin) != orig_len) exit(0);
+fs.writefile("/tmp/.homebox.u60", bin);
+' 2>/dev/null || :
+		if [ -s /tmp/.homebox.u60 ]; then
+			chmod 755 /tmp/.homebox.u60 && mv -f /tmp/.homebox.u60 /usr/bin/homebox
+			_hb_restart=1
+		fi
+	fi
+	if [ "$_hb_restart" = "1" ] || { pidof homebox >/dev/null 2>&1 && ! netstat -tlpn 2>/dev/null | grep -q ':3305 '; }; then
+		[ -x /etc/init.d/homebox ] && /etc/init.d/homebox restart >/dev/null 2>&1 || :
+	fi
+}
+
 tune_zram() {
 	if [ -b /dev/zram0 ] && ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
 		if [ "$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)" = "0" ]; then
@@ -239,6 +430,7 @@ tune_runtime() {
 
 	# 0b. Enable 256MB zstd ZRAM & ensure buggy out-of-tree shortcut-fe stays unloaded (matches Stock B31)
 	tune_zram
+	tune_homebox_pool
 	[ "$IS_MAINLINE" = "0" ] && disable_buggy_sfe
 
 	# 1. Request PCIe Gen3 (8.0 GT/s) max speed on WCN7851 ONLY in pure software forwarding mode (gIPAConfig=0)
@@ -463,7 +655,7 @@ tune_runtime() {
 	sysctl -qw net.core.netdev_max_backlog=16384 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget=600 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget_usecs=8000 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 16777216" 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 2097152" 2>/dev/null || :
 	sysctl -qw "net.ipv4.tcp_wmem=4096 65536 4194304" 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_limit_output_bytes=262144 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_notsent_lowat=65536 2>/dev/null || :

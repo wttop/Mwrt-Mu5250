@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ -x /proc/1/root/usr/sbin/hostapd_cli ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
+	exec /proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli "$@"
+fi
+echo "hostapd_cli: outer binary not found" >&2
+exit 127

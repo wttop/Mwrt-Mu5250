@@ -5,6 +5,8 @@ set -u
 
 STATE_FILE="/tmp/run/u60-5g.env"
 RESOLV_AUTO="/tmp/resolv.conf.d/resolv.conf.auto"
+# Local protocol tag shared by the 5G daemon and STA hook for old SLAAC routes.
+U60_DEPRECATED_PROTO=242
 PFX_HIST_FILE="${PFX_HIST_FILE:-/data/openwrt-custom/state/lan-pfx64.history}"
 DEPRECATED_PFX_LFT="${DEPRECATED_PFX_LFT:-1800}"
 DIAG_LOADER="/proc/1/root/lib/ld-musl-aarch64.so.1"
@@ -84,10 +86,12 @@ deprecate_one_lan_prefix() {
 	ip -6 route del "$old_pfx" dev br-lan metric 128 2>/dev/null || :
 	ip -6 route del "$old_pfx" dev br-lan metric 256 2>/dev/null || :
 	if [ "$keep_rt" = "1" ]; then
-		ip -6 route replace "$old_pfx" dev br-lan metric 1024 2>/dev/null || :
+		# Do not replace an existing route owned by another service. A
+		# repeated redial must not reset the lifetime of a deprecated route.
+		ip -6 route add "$old_pfx" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" \
+			expires "$DEPRECATED_PFX_LFT" 2>/dev/null || :
 	else
-		ip -6 route del "$old_pfx" dev br-lan metric 1024 2>/dev/null || :
-		ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
+		ip -6 route del "$old_pfx" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null || :
 	fi
 }
 
@@ -151,13 +155,15 @@ prune_expired_deprecated_lan_routes() {
 		ex="$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}" 2>/dev/null || :)"
 		[ -n "${ex% *}" ] && live_pfxs="${live_pfxs}${ex% *} "
 	done
-	for rt_pfx in $(ip -6 route show dev br-lan metric 1024 2>/dev/null | awk '{print $1}'); do
+	for rt_pfx in $(ip -6 route show dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null | awk '{print $1}'); do
 		case "$rt_pfx" in
 			''|fd*|fc*|fe80*|default) continue ;;
+			*:*/64) ;;
+			*) continue ;;
 		esac
 		case "$live_pfxs" in
 			*" $rt_pfx "*) ;;
-			*) ip -6 route del "$rt_pfx" dev br-lan metric 1024 2>/dev/null || : ;;
+			*) ip -6 route del "$rt_pfx" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null || : ;;
 		esac
 	done
 }
@@ -852,7 +858,7 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 		[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
 		ip -6 addr replace "$lan_addr" dev br-lan valid_lft 3600 preferred_lft 1800 2>/dev/null || :
 		ip -6 route replace "$pfx64" dev br-lan metric 128 2>/dev/null || :
-		ip -6 route del "$pfx64" dev br-lan metric 1024 2>/dev/null || :
+		ip -6 route del "$pfx64" dev br-lan metric 1024 proto "$U60_DEPRECATED_PROTO" 2>/dev/null || :
 		printf 'PFX64=%s\nWAN6=%s\nLAN6_ADDR=%s\n' "$pfx64" "$IPV6_ADDR" "$lan_addr" > /tmp/run/u60-active-pfx64
 		record_lan_pfx64_history "$pfx64" "$lan_addr"
 		[ -x /usr/sbin/u60-ipa-accel ] && /usr/sbin/u60-ipa-accel sync >/dev/null 2>&1 || :

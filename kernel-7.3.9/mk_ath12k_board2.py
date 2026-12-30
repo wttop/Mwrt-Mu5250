@@ -146,10 +146,74 @@ def verify_board2_like_kernel(blob: bytes, target_name: str, target_ie: int) -> 
     raise RuntimeError(f"Failed to match ie={target_ie} name={target_name!r}")
 
 
+def patch_regdb_wcn7850_mlo_sap(raw_bytes: bytes) -> bytes:
+    """
+    Clear 5 GHz DFS radar/passive bits in the embedded WCN7850 regulatory
+    database (`regdb.bin` v4, 24278 B) and recompute the 16-bit XOR checksum.
+
+    Why this is required on WCN7850 (`WLAN.HMT.1.1.c5-00302`):
+      WCN7850 mobile client-first firmware gates multi-link MLO SAP Association
+      Response TX (`mgmt tx compl status=1` after ~750 ms, while allowing
+      Beacons, Probe Responses, and non-MLO Association Responses) whenever an
+      AP link vdev overlaps a 5 GHz rule marked DFS in firmware's `regdb.bin`
+      (such as CH36 EHT160 overlapping 5250..5330 MHz under US/CN/ETSI/JP),
+      causing Wi-Fi 7 clients to downgrade to single-link 5 GHz.
+    """
+    validate_regdb(raw_bytes)
+    csum, ver = struct.unpack_from("<HH", raw_bytes, 0)
+    if ver != 4 or len(raw_bytes) != 24278:
+        raise ValueError(
+            f"Unexpected WCN7850 regdb.bin layout (ver={ver}, size={len(raw_bytes)})"
+        )
+
+    buf = bytearray(raw_bytes)
+
+    # 1. regRules5G: 160 records x 12 bytes at offset 8602..10522
+    #    Byte +6 holds REGULATORY_CHAN_NO_IR (0x02) | REGULATORY_CHAN_RADAR (0x08).
+    rules5g_base = 8602
+    rules5g_cnt = 160
+    for i in range(rules5g_cnt):
+        off = rules5g_base + i * 12
+        s_freq, e_freq, max_bw = struct.unpack_from("<HHH", buf, off)
+        if not (4900 <= s_freq < e_freq <= 7200 and max_bw in (10, 20, 40, 80, 160, 320)):
+            raise ValueError(
+                f"Unexpected 5G regRule[{i}] @{off}: ({s_freq}, {e_freq}, {max_bw})"
+            )
+        buf[off + 6] &= ~0x0A
+
+    # 2. regDomains5G: 71 records x 16 bytes at offset 15818..16954
+    #    Byte +1 is dfs_region (0 = DFS_UNSET), byte +3 is per-rule dfs_mask.
+    dom5g_base = 15818
+    dom5g_cnt = 71
+    for i in range(dom5g_cnt):
+        off = dom5g_base + i * 16
+        if buf[off + 2] not in (2, 5, 10, 20):
+            raise ValueError(
+                f"Unexpected 5G regDomain[{i}] @{off}: hdr={buf[off:off+6].hex(' ')}"
+            )
+        buf[off + 1] = 0
+        buf[off + 3] = 0
+
+    # 3. Recompute 16-bit little-endian XOR checksum at bytes [0:2] so total xor16 == 0xFFFF.
+    buf[0] = 0
+    buf[1] = 0
+    padded = bytes(buf) + (b"\x00" if (len(buf) % 2) else b"")
+    xor_rest = 0
+    for (word,) in struct.iter_unpack("<H", padded):
+        xor_rest ^= word
+    new_csum = xor_rest ^ 0xFFFF
+    struct.pack_into("<H", buf, 0, new_csum)
+
+    patched = bytes(buf)
+    validate_regdb(patched)
+    return patched
+
+
 def main() -> None:
     OUT_HW_DIR.mkdir(parents=True, exist_ok=True)
     bdf = (RAW_DIR / "bdwlan.elf").read_bytes()
-    regdb = (RAW_DIR / "regdb.bin").read_bytes()
+    regdb_raw = (RAW_DIR / "regdb.bin").read_bytes()
+    regdb = patch_regdb_wcn7850_mlo_sap(regdb_raw)
 
     board2 = build_board2(bdf, regdb)
 
