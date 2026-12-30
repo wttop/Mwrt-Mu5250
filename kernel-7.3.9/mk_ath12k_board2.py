@@ -174,6 +174,8 @@ def patch_regdb_wcn7850_mlo_sap(raw_bytes: bytes) -> bytes:
     rules5g_cnt = 160
     for i in range(rules5g_cnt):
         off = rules5g_base + i * 12
+        if buf[off : off + 12] == b"\x00" * 12:
+            continue
         s_freq, e_freq, max_bw = struct.unpack_from("<HHH", buf, off)
         if not (4900 <= s_freq < e_freq <= 7200 and max_bw in (10, 20, 40, 80, 160, 320)):
             raise ValueError(
@@ -187,6 +189,8 @@ def patch_regdb_wcn7850_mlo_sap(raw_bytes: bytes) -> bytes:
     dom5g_cnt = 71
     for i in range(dom5g_cnt):
         off = dom5g_base + i * 16
+        if buf[off : off + 16] == b"\x00" * 16:
+            continue
         if buf[off + 2] not in (2, 5, 10, 20):
             raise ValueError(
                 f"Unexpected 5G regDomain[{i}] @{off}: hdr={buf[off:off+6].hex(' ')}"
