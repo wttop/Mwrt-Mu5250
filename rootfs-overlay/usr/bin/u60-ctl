@@ -3098,6 +3098,7 @@ if (cmd == 'signaling') {
 			cycle_id: cid,
 			yday: int(lj.yday ?? yday, 10),
 			month_bytes: new_m,
+			manual_calibrated: (!p.reset_used && p.used_gb != null),
 			today_bytes: p.reset_used ? 0 : +(lj.today_bytes || 0),
 			week_bytes: p.reset_used ? [0,0,0,0,0,0,0] :
 				((type(lj.week_bytes) == 'array' && length(lj.week_bytes) == 7) ? lj.week_bytes : [0,0,0,0,0,0,0]),

@@ -57,11 +57,12 @@ class Wifi7PerfAndMloTest(unittest.TestCase):
             "U60_ATH12K_ML_STA_REMOVE_DISARM_UPFRONT",
             "U60_ATH12K_NOTE_TX_ENQ_ACTIVE_RX_AND_SINGLE_ARM",
             "u60_tx_wd_armed",
+            "u60_wk_disarmed",
             "u60_last_rx_act_ns",
         ):
             self.assertIn(marker, PATCH)
         fn_pos = PATCH.index("U60_ATH12K_FREE_UNASSIGN_RCU_SAFE_CANCEL")
-        fn_slice = PATCH[fn_pos : fn_pos + 1600]
+        fn_slice = PATCH[fn_pos : fn_pos + 1800]
         unpub_pos = fn_slice.index("rcu_assign_pointer(ahsta->link[link_id], NULL);")
         rcu_pos = fn_slice.index("synchronize_rcu();")
         cancel_pos = fn_slice.index(
@@ -69,14 +70,21 @@ class Wifi7PerfAndMloTest(unittest.TestCase):
         )
         self.assertLess(unpub_pos, rcu_pos)
         self.assertLess(rcu_pos, cancel_pos)
+        self.assertNotIn("WRITE_ONCE(arsta->u60_roam_evicted, true);", fn_slice)
+
+        rm_pos = PATCH.index("U60_ATH12K_ML_STA_REMOVE_DISARM_UPFRONT")
+        rm_slice = PATCH[rm_pos : rm_pos + 700]
+        self.assertIn("WRITE_ONCE(arsta->u60_wk_disarmed, true);", rm_slice)
+        self.assertNotIn("WRITE_ONCE(arsta->u60_roam_evicted, true);", rm_slice)
 
         rcfg_pos = PATCH.index("U60_ATH12K_RECONFIG_STA_RCU_SAFE_FREE")
-        rcfg_slice = PATCH[rcfg_pos : rcfg_pos + 2000]
+        rcfg_slice = PATCH[rcfg_pos : rcfg_pos + 2200]
         rcfg_rcu = rcfg_slice.index("synchronize_rcu();")
         rcfg_cancel = rcfg_slice.index("&old_arsta->u60_mlo_tx_wd_wk")
         rcfg_kfree = rcfg_slice.index("kfree(old_arsta);")
         self.assertLess(rcfg_rcu, rcfg_cancel)
         self.assertLess(rcfg_cancel, rcfg_kfree)
+        self.assertNotIn("WRITE_ONCE(old_arsta->u60_roam_evicted, true);", rcfg_slice)
 
     def test_pcie_msi_cpu3_isolation_and_lockless_dp_tx_complete(self):
         self.assertIn("irq_set_affinity(pp->msi_irq[0], cpumask_of(3))", PATCH)

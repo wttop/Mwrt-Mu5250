@@ -1811,6 +1811,32 @@ function compute_cycle_id(tm, reset_day) {
 	return sprintf('%04d%02d_r%02d', y, m, reset_day);
 }
 
+function days_in_month(y, m) {
+	if (m == 2) return ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) ? 29 : 28;
+	return (m == 4 || m == 6 || m == 9 || m == 11) ? 30 : 31;
+}
+
+function compute_cycle_start_key(tm, reset_day) {
+	let y = tm.year, m = tm.mon, d = tm.mday;
+	if (d < reset_day) {
+		m -= 1;
+		if (m < 1) { m = 12; y -= 1; }
+	}
+	let dim = days_in_month(y, m);
+	let sd = (reset_day > dim) ? dim : reset_day;
+	return sprintf('%04d-%02d-%02d', y, m, sd);
+}
+
+function sum_cycle_daily_bytes(dm, start_key, end_key) {
+	let tot = 0;
+	if (type(dm) != 'object') return 0;
+	for (let dk in keys(dm)) {
+		if (dk >= start_key && dk <= end_key)
+			tot += +(dm[dk] || 0);
+	}
+	return tot;
+}
+
 function date_key_for(ep) {
 	let t = localtime(ep);
 	return sprintf('%04d-%02d-%02d', t.year, t.mon, t.mday);
@@ -1821,10 +1847,60 @@ function md_label_for(ep) {
 	return sprintf('%02d/%02d', t.mon, t.mday);
 }
 
+function rebuild_week_bytes_from_daily(dm, now_s, wday, today_b) {
+	let wb = [0, 0, 0, 0, 0, 0, 0];
+	for (let i = 0; i <= wday; i++) {
+		if (i == wday) {
+			wb[i] = today_b;
+		} else {
+			let dk = date_key_for(now_s - (wday - i) * 86400);
+			wb[i] = +(dm[dk] || 0);
+		}
+	}
+	return wb;
+}
+
+let LAST_UTC_FILE = '/data/openwrt-custom/state/last_utc_epoch';
+let g_rtc_checked = false;
+
+function maybe_fix_stock_rtc_offset() {
+	if (g_rtc_checked) return;
+	g_rtc_checked = true;
+	if (getenv('U60_SKIP_RTC_FIX') == '1') return;
+	let up_s = now_monotonic_s();
+	if (up_s >= 180) return;
+	let seed_s = int(trim(read_first(LAST_UTC_FILE, '0')) || 0);
+	if (seed_s <= 1767225600) return;
+	let cur_s = time();
+	let exp_s = seed_s + up_s;
+	let diff = cur_s - exp_s;
+	// Stock OS writes localtime (e.g. UTC+8 = +28800s) into hardware rtc0; step back to UTC
+	// immediately on early Mwrt boot before billing-cycle rollover checks run.
+	if ((diff >= 21600 && diff <= 50400) || cur_s < 1767225600)
+		system(sprintf('date -u -s "@%d" >/dev/null 2>&1', exp_s));
+}
+
+function is_traf_clock_trusted(now_s) {
+	if (now_s <= 1700000000) return false;
+	let env_ov = getenv('U60_TRAF_CLOCK_SYNCED');
+	if (env_ov == '1') return true;
+	if (env_ov == '0') return false;
+	let up_s = now_monotonic_s();
+	if (up_s >= 90) return true;
+	let seed_s = int(trim(read_first(LAST_UTC_FILE, '0')) || 0);
+	if (seed_s > 1767225600) {
+		let d = now_s - (seed_s + up_s);
+		if (d >= -600 && d <= 7200) return true;
+	}
+	return false;
+}
+
 function update_traffic_state(rx_b, tx_b) {
+	maybe_fix_stock_rtc_offset();
 	let cfg = load_traffic_cfg();
 	let now_s = time();
 	let valid_clock = (now_s > 1700000000);
+	let clock_trusted = is_traf_clock_trusted(now_s);
 	let lt = localtime(now_s);
 	let wday = (lt.wday == 0) ? 6 : (lt.wday - 1); // 0=Mon..6=Sun
 	let yday = lt.year * 1000 + lt.yday;
@@ -1853,12 +1929,16 @@ function update_traffic_state(rx_b, tx_b) {
 			}
 			g_traf_mem = {
 				cycle_id: lj.cycle_id || cid,
+				prev_cycle_id: lj.prev_cycle_id || null,
+				prev_month_bytes: +(lj.prev_month_bytes || 0),
+				manual_calibrated: !!lj.manual_calibrated,
 				yday: int(lj.yday ?? yday),
 				month_bytes: +(lj.month_bytes || 0),
 				today_bytes: +(lj.today_bytes || 0),
 				week_bytes: wb,
 				daily_bytes: dm,
-				last_kern: kern_tot
+				last_kern: kern_tot,
+				last_wall_s: now_s
 			};
 		} else {
 			// Migrate legacy /data/openwrt-custom/state/traffic.dat if present
@@ -1876,44 +1956,103 @@ function update_traffic_state(rx_b, tx_b) {
 			if (valid_clock) dm[date_key_for(now_s)] = td_b;
 			g_traf_mem = {
 				cycle_id: cid,
+				prev_cycle_id: null,
+				prev_month_bytes: 0,
+				manual_calibrated: false,
 				yday,
 				month_bytes: m_b,
 				today_bytes: td_b,
 				week_bytes: wb,
 				daily_bytes: dm,
-				last_kern: kern_tot
+				last_kern: kern_tot,
+				last_wall_s: now_s
 			};
 		}
 		g_last_traf_save = 0;
 	}
 
-	if (g_traf_mem.cycle_id != cid) {
-		g_traf_mem.cycle_id = cid;
-		g_traf_mem.month_bytes = 0;
-		g_last_traf_save = 0;
-	}
-	if (g_traf_mem.yday != yday) {
+	let clock_stepped_back = valid_clock && g_traf_mem.last_wall_s > 0 && (now_s + 600) < g_traf_mem.last_wall_s;
+	g_traf_mem.last_wall_s = now_s;
+
+	// Defer forward billing-cycle rollover during early boot until RTC/NTP clock is trusted,
+	// preventing Stock UTC+8 RTC (+28800s) on month-end evenings from wiping month_bytes.
+	let allow_cycle_change = (g_traf_mem.cycle_id != cid) && (clock_trusted || clock_stepped_back || cid < g_traf_mem.cycle_id);
+	let allow_day_change = (g_traf_mem.yday != yday) && (clock_trusted || clock_stepped_back || yday < g_traf_mem.yday);
+
+	if (allow_day_change) {
 		g_traf_mem.yday = yday;
-		if (wday == 0) g_traf_mem.week_bytes = [0, 0, 0, 0, 0, 0, 0];
+		if (wday == 0 && !clock_stepped_back)
+			g_traf_mem.week_bytes = [0, 0, 0, 0, 0, 0, 0];
 		let restored_today = valid_clock ? +(g_traf_mem.daily_bytes[date_key_for(now_s)] || 0) : 0;
 		g_traf_mem.today_bytes = restored_today;
 		g_traf_mem.week_bytes[wday] = restored_today;
 		g_last_traf_save = 0;
 	}
+
+	// Heal any +1..+2 day pre-NTP localtime-RTC entries once the wall clock is synced or stepped back
+	if (valid_clock && (clock_trusted || clock_stepped_back)) {
+		let tkey = date_key_for(now_s);
+		let max_fold = date_key_for(now_s + 2 * 86400);
+		let folded = 0;
+		for (let dk in keys(g_traf_mem.daily_bytes)) {
+			if (dk > tkey && dk <= max_fold) {
+				folded += +(g_traf_mem.daily_bytes[dk] || 0);
+				delete g_traf_mem.daily_bytes[dk];
+			}
+		}
+		if (folded > 0 || clock_stepped_back) {
+			if (folded > 0) {
+				g_traf_mem.today_bytes += folded;
+				g_traf_mem.daily_bytes[tkey] = g_traf_mem.today_bytes;
+			}
+			g_traf_mem.week_bytes = rebuild_week_bytes_from_daily(
+				g_traf_mem.daily_bytes, now_s, wday, g_traf_mem.today_bytes);
+			g_last_traf_save = 0;
+		}
+	}
+
+	if (allow_cycle_change) {
+		let old_cid = g_traf_mem.cycle_id;
+		let old_mb = +(g_traf_mem.month_bytes || 0);
+		let cstart = compute_cycle_start_key(lt, cfg.reset_day);
+		let csum = valid_clock ? sum_cycle_daily_bytes(g_traf_mem.daily_bytes, cstart, date_key_for(now_s)) : 0;
+		if (cid == g_traf_mem.prev_cycle_id) {
+			let restored_mb = +(g_traf_mem.prev_month_bytes || 0) + old_mb;
+			if (restored_mb < csum) restored_mb = csum;
+			g_traf_mem.month_bytes = restored_mb;
+		} else {
+			g_traf_mem.prev_cycle_id = old_cid;
+			g_traf_mem.prev_month_bytes = old_mb;
+			g_traf_mem.manual_calibrated = false;
+			g_traf_mem.month_bytes = csum;
+		}
+		g_traf_mem.cycle_id = cid;
+		g_last_traf_save = 0;
+	}
+
 	if (kern_tot >= g_traf_mem.last_kern) {
 		let d = kern_tot - g_traf_mem.last_kern;
 		g_traf_mem.today_bytes += d;
 		g_traf_mem.month_bytes += d;
-		g_traf_mem.week_bytes[wday] = g_traf_mem.today_bytes;
+		if (g_traf_mem.yday == yday)
+			g_traf_mem.week_bytes[wday] = g_traf_mem.today_bytes;
 	}
 	g_traf_mem.last_kern = kern_tot;
 
-	if (valid_clock) {
+	if (valid_clock && (clock_trusted || g_traf_mem.yday == yday)) {
 		let tkey = date_key_for(now_s);
 		g_traf_mem.daily_bytes[tkey] = g_traf_mem.today_bytes;
-		let min_keep = date_key_for(now_s - 15 * 86400);
+		let min_keep = date_key_for(now_s - 35 * 86400);
 		for (let dk in keys(g_traf_mem.daily_bytes)) {
 			if (dk < min_keep) delete g_traf_mem.daily_bytes[dk];
+		}
+		if (clock_trusted && g_traf_mem.cycle_id == cid && !g_traf_mem.manual_calibrated) {
+			let cstart = compute_cycle_start_key(lt, cfg.reset_day);
+			let csum = sum_cycle_daily_bytes(g_traf_mem.daily_bytes, cstart, tkey);
+			if (g_traf_mem.month_bytes < csum) {
+				g_traf_mem.month_bytes = csum;
+				g_last_traf_save = 0;
+			}
 		}
 	}
 
@@ -1922,8 +2061,13 @@ function update_traffic_state(rx_b, tx_b) {
 	if (g_last_traf_save <= 0 || (mono_s - g_last_traf_save) >= save_iv || mono_s < g_last_traf_save) {
 		g_last_traf_save = mono_s;
 		fs.mkdir('/data/openwrt-custom/state');
+		if (clock_trusted && now_s > 1767225600)
+			fs.writefile(LAST_UTC_FILE, sprintf('%d\n', now_s));
 		fs.writefile(TRAF_LEDGER + '.tmp', sprintf('%J\n', {
 			cycle_id: g_traf_mem.cycle_id,
+			prev_cycle_id: g_traf_mem.prev_cycle_id,
+			prev_month_bytes: g_traf_mem.prev_month_bytes,
+			manual_calibrated: g_traf_mem.manual_calibrated,
 			yday: g_traf_mem.yday,
 			month_bytes: g_traf_mem.month_bytes,
 			today_bytes: g_traf_mem.today_bytes,
