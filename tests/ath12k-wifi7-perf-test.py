@@ -50,14 +50,45 @@ class Wifi7PerfAndMloTest(unittest.TestCase):
         self.assertIn("mlo_neg_ttlm_stats:", PATCH)
         self.assertIn("exc_rx_wmm_ac:", WDI3_C)
 
+    def test_mlo_link_sta_rcu_safe_delayed_work_teardown(self):
+        for marker in (
+            "U60_ATH12K_FREE_UNASSIGN_RCU_SAFE_CANCEL",
+            "U60_ATH12K_RECONFIG_STA_RCU_SAFE_FREE",
+            "U60_ATH12K_ML_STA_REMOVE_DISARM_UPFRONT",
+            "U60_ATH12K_NOTE_TX_ENQ_ACTIVE_RX_AND_SINGLE_ARM",
+            "u60_tx_wd_armed",
+            "u60_last_rx_act_ns",
+        ):
+            self.assertIn(marker, PATCH)
+        fn_pos = PATCH.index("U60_ATH12K_FREE_UNASSIGN_RCU_SAFE_CANCEL")
+        fn_slice = PATCH[fn_pos : fn_pos + 1600]
+        unpub_pos = fn_slice.index("rcu_assign_pointer(ahsta->link[link_id], NULL);")
+        rcu_pos = fn_slice.index("synchronize_rcu();")
+        cancel_pos = fn_slice.index(
+            "wiphy_delayed_work_cancel(ah->hw->wiphy, &arsta->u60_mlo_tx_wd_wk);"
+        )
+        self.assertLess(unpub_pos, rcu_pos)
+        self.assertLess(rcu_pos, cancel_pos)
+
+        rcfg_pos = PATCH.index("U60_ATH12K_RECONFIG_STA_RCU_SAFE_FREE")
+        rcfg_slice = PATCH[rcfg_pos : rcfg_pos + 2000]
+        rcfg_rcu = rcfg_slice.index("synchronize_rcu();")
+        rcfg_cancel = rcfg_slice.index("&old_arsta->u60_mlo_tx_wd_wk")
+        rcfg_kfree = rcfg_slice.index("kfree(old_arsta);")
+        self.assertLess(rcfg_rcu, rcfg_cancel)
+        self.assertLess(rcfg_cancel, rcfg_kfree)
+
     def test_pcie_msi_cpu3_isolation_and_lockless_dp_tx_complete(self):
         self.assertIn("irq_set_affinity(pp->msi_irq[0], cpumask_of(3))", PATCH)
         self.assertIn("U60_ATH12K_WIFI7_DP_TX_COMPL_DELOCKED", PATCH)
         self.assertIn('[ "$IS_MAINLINE" = "1" ] && wifi_msi_mask="8"', PERF_TUNE)
         self.assertIn('[ ! -d /sys/module/wlan ] && hb_mask="0x3"', PERF_TUNE)
         self.assertIn('start_port_instance "$host" "$_p" "2"', PERF_TUNE)
-        self.assertIn('net.ipv4.tcp_congestion_control=cubic', PERF_TUNE)
-        self.assertIn('net.ipv4.tcp_rmem=4096 131072 524288', PERF_TUNE)
+        self.assertIn('net.ipv4.tcp_congestion_control=bbr', PERF_TUNE)
+        self.assertIn('net.ipv4.tcp_rmem=4096 131072 6291456', PERF_TUNE)
+        self.assertIn("U60_TCP_LAN_ONLINK_SPLIT", PATCH)
+        self.assertIn('#define U60_LAN_ONLINK_RMEM_CAP\t\t524288', PATCH)
+        self.assertIn('tcp_set_congestion_control(sk, "cubic", false, true);', PATCH)
 
     def test_ap_wmm_dl_edca_fairness(self):
         self.assertIn("tx_queue_data2_aifs=2", WIFI_MGR)

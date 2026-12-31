@@ -658,10 +658,10 @@ tune_runtime() {
 	done
 
 	# 5. Multi-Gigabit 5G-A + Wi-Fi 7 TCP Socket Buffer & NAPI Backlog Tunables
-	#    Keep router TCP receive ceiling at 16 MB (matching 99-u60-perf.conf) so multi-Gbps 5G-A local
-	#    speedtests / downloads reach full 1000+ Mbps line rate at 20-35ms cellular RTT, while bounding
-	#    upload socket buffers (4 MB max + tcp_limit_output_bytes=262144 + tcp_notsent_lowat=65536) so
-	#    TPROXY upload flows never overfill RAM ahead of a 5G uplink.
+	#    WAN / routed local TCP sockets (e.g. EasyTier tcp6, outbound tunnels/proxies) use BBR + FQ
+	#    with a 6 MiB tcp_rmem ceiling (3 MiB RWIN -> 700+ Mbps single-stream BDP at 35ms cellular RTT),
+	#    while direct on-link bridge LAN sockets (br-lan, <1ms RTT) are automatically clamped in kernel
+	#    (U60_TCP_LAN_ONLINK_SPLIT) to CUBIC + 512 KiB sk_rcvbuf (256 KiB RWIN) for MLO DL/UL fairness.
 	sysctl -qw net.core.rmem_max=16777216 2>/dev/null || :
 	sysctl -qw net.core.wmem_max=16777216 2>/dev/null || :
 	sysctl -qw net.core.rmem_default=262144 2>/dev/null || :
@@ -670,7 +670,7 @@ tune_runtime() {
 	sysctl -qw net.core.netdev_max_backlog=16384 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget=600 2>/dev/null || :
 	sysctl -qw net.core.netdev_budget_usecs=8000 2>/dev/null || :
-	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 524288" 2>/dev/null || :
+	sysctl -qw "net.ipv4.tcp_rmem=4096 131072 6291456" 2>/dev/null || :
 	sysctl -qw "net.ipv4.tcp_wmem=4096 65536 4194304" 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_limit_output_bytes=1048576 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_notsent_lowat=262144 2>/dev/null || :
@@ -682,17 +682,22 @@ tune_runtime() {
 	sysctl -qw net.ipv4.tcp_keepalive_intvl=15 2>/dev/null || :
 	sysctl -qw net.ipv4.tcp_keepalive_probes=4 2>/dev/null || :
 	sysctl -qw net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || :
+	sync_tcp_cc_qdisc
+}
+
+sync_tcp_cc_qdisc() {
+	if [ -f /data/openwrt-custom/state/bbr.disabled ]; then
+		sysctl -qw net.core.default_qdisc=fq_codel net.ipv4.tcp_congestion_control=cubic 2>/dev/null || :
+	elif grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+		sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || :
+	else
+		sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
+	fi
 }
 
 case "$MODE" in
 	ini)
-		if { [ ! -d /sys/module/wlan ] && [ ! -f /data/openwrt-custom/state/bbr.enabled ]; } || [ -f /data/openwrt-custom/state/bbr.disabled ]; then
-			sysctl -qw net.core.default_qdisc=fq_codel net.ipv4.tcp_congestion_control=cubic 2>/dev/null || :
-		elif grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-			sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || :
-		else
-			sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
-		fi
+		sync_tcp_cc_qdisc
 		tune_ini_all
 		;;
 	runtime) tune_runtime ;;

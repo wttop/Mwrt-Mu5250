@@ -283,6 +283,12 @@ exit 0
         self.assertIn('.kind\t\t= "rmnet_eth"', patch_txt)
         self.assertIn('MODULE_ALIAS_RTNL_LINK("rmnet_eth");', patch_txt)
         self.assertIn("IPA_ENDPOINT_AP_MODEM_ETH_TX", patch_txt)
+        self.assertIn("U60_IPA6_MODEM_EMB_PIPE13_FLT_RESET_GUARD", patch_txt)
+        self.assertIn("U60_IPA6_MODEM_EMB_PIPE13_FLT_CFG_GUARD", patch_txt)
+        self.assertIn("(endpoint_id == 2 || endpoint_id == 13)", patch_txt)
+        self.assertIn("U60_IPA_GSI_SUBQUEUE_BQL_FIX", patch_txt)
+        self.assertIn("netdev_tx_sent_queue(", patch_txt)
+        self.assertIn("netdev_tx_completed_queue(", patch_txt)
 
 
 if __name__ == "__main__":

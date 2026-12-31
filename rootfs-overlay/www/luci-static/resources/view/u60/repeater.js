@@ -259,8 +259,9 @@ return view.extend({
 			ui.addNotification(null, E('p', '请先扫描选择或输入要中继的上级 Wi-Fi 名称 (SSID)！'), 'warning');
 			return;
 		}
-		if (enc !== 'none' && key.length > 0 && key.length < 8) {
-			ui.addNotification(null, E('p', 'Wi-Fi 密码长度至少为 8 位字符！'), 'warning');
+		var keyBytes = new Blob([key]).size;
+		if (enc !== 'none' && key && (keyBytes < 8 || keyBytes > 63)) {
+			ui.addNotification(null, E('p', 'Wi-Fi 密码长度需为 8–63 UTF-8 字节！'), 'warning');
 			return;
 		}
 

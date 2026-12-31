@@ -3404,7 +3404,7 @@ if (cmd == 'status') {
 	let want_en = (p.enabled != null) ? !!p.enabled : was_en;
 	if (next_enc != 'none' && (want_en || (final_key != null && length(final_key) > 0))) {
 		if (length(eff_key) < 8 || length(eff_key) > 63) {
-			print('{"ok":false,"error":"WPA/SAE key must be 8..63 characters"}\n');
+			print('{"ok":false,"error":"WPA/SAE key must be 8..63 UTF-8 bytes"}\n');
 			exit(1);
 		}
 	}
@@ -3691,7 +3691,7 @@ if (cmd == 'status') {
 	if (payload.mlo_key != null) {
 		let mck = replace('' + payload.mlo_key, /[\r\n]+/g, '');
 		if (length(mck) < 8 || length(mck) > 63) {
-			print('{"ok":false,"error":"WPA/SAE key must be 8..63 characters"}\n');
+			print('{"ok":false,"error":"WPA/SAE key must be 8..63 UTF-8 bytes"}\n');
 			exit(1);
 		}
 	}
@@ -3713,7 +3713,7 @@ if (cmd == 'status') {
 			if (r.key != null && eff_enc != 'none') {
 				let ck = replace('' + r.key, /[\r\n]+/g, '');
 				if (length(ck) > 0 && (length(ck) < 8 || length(ck) > 63)) {
-					print('{"ok":false,"error":"WPA/SAE key must be 8..63 characters"}\n');
+					print('{"ok":false,"error":"WPA/SAE key must be 8..63 UTF-8 bytes"}\n');
 					exit(1);
 				}
 			}

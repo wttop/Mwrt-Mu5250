@@ -89,12 +89,21 @@ enum mu5250_usb_prop {
 	USB_TEMP			= 10,
 	USB_REAL_TYPE			= 11,
 	USB_TYPEC_COMPLIANT		= 12,
-	/* MU5250 MPSS Dual SMB1394 Master/Slave Charge Pump status IDs */
+	/* MU5250 MPSS Dual SMB1394 Master/Slave Charge Pump & ZTE APSD status IDs */
 	USB_SMB1394_MASTER_PRESENT	= 14,
 	USB_SMB1394_MASTER_WORK_OK	= 15,
 	USB_SMB1394_SLAVE_PRESENT	= 16,
 	USB_SMB1394_SLAVE_WORK_OK	= 17,
+	USB_ADSP_CHG_STATE		= 18,
+	USB_APSD_RESULT			= 21,
+	USB_RERUN_APSD			= 22,
 };
+
+/* Qualcomm extended PMIC GLINK USB_REAL_TYPE / USB_ADAP_TYPE IDs */
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP		0x80U
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3	0x81U
+#define QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5	0x82U
+#define QTI_POWER_SUPPLY_USB_TYPE_FLOAT		0x83U
 
 #define BC_MAX_STR_LEN			128
 #define BC_CMD_TIMEOUT_MS		1000
@@ -146,12 +155,25 @@ struct mu5250_bc_dev {
 	struct work_struct init_work;
 	struct work_struct vbus_work;
 	struct delayed_work fg_settle_work;
+	struct delayed_work chg_check_work;
+	struct mutex usb_gate_lock;
 	unsigned long subsys_up_jiffies;
 	bool service_up;
 	bool fg_ready;
 	u8 fg_settle_tries;
 	bool vbus_ready;
 	bool last_vbus_sink;
+	bool last_charger_hiz;
+	bool sink_attached;
+	bool sink_charger_hiz;
+	bool charger_hiz_latched;
+	bool apsd_rerun_pending;
+	bool apsd_post_poll_pending;
+	bool apsd_second_poll_pending;
+	bool apsd_rerun_done;
+	bool early_pullup_active;
+	u8 apsd_wait_tries;
+	unsigned long data_try_jiffies;
 	int last_err;
 
 	struct power_supply *bat_psy;
@@ -212,7 +234,7 @@ struct mu5250_bc_dev {
 
 	unsigned long last_smb_poll_jiffies;
 	unsigned long bat_prop_ts[24];
-	unsigned long usb_prop_ts[18];
+	unsigned long usb_prop_ts[24];
 };
 
 enum sy6998_sm_state {
@@ -306,11 +328,54 @@ static struct mu5250_bc_dev *g_bc;
 static struct mu5250_sy6998_dev *g_sy6998;
 
 void dwc3_qcom_u60_notify_vbus(bool vbus_sink);
+bool dwc3_qcom_u60_usb_host_active(void);
+void dwc3_qcom_u60_clear_bus_reset(void);
 bool mu5250_usb_sink_vbus_present(void);
+bool mu5250_usb_sink_charger_hiz(void);
 bool mu5250_usb_powerbank_active(void);
+void mu5250_usb_notify_ucsi(void);
 
 void __weak dwc3_qcom_u60_notify_vbus(bool vbus_sink)
 {
+}
+
+bool __weak dwc3_qcom_u60_usb_host_active(void)
+{
+	return false;
+}
+
+void __weak dwc3_qcom_u60_clear_bus_reset(void)
+{
+}
+
+static bool mu5250_bc_is_hvdcp_type(u32 rt)
+{
+	return rt == QTI_POWER_SUPPLY_USB_TYPE_HVDCP ||
+	       rt == QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3 ||
+	       rt == QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5;
+}
+
+static bool mu5250_bc_is_pd_type(u32 rt)
+{
+	return rt == POWER_SUPPLY_USB_TYPE_PD ||
+	       rt == POWER_SUPPLY_USB_TYPE_PD_DRP ||
+	       rt == POWER_SUPPLY_USB_TYPE_PD_PPS;
+}
+
+static bool mu5250_bc_is_dedicated_charger_type(u32 rt)
+{
+	switch (rt) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+	case POWER_SUPPLY_USB_TYPE_ACA:
+	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
+	case QTI_POWER_SUPPLY_USB_TYPE_FLOAT:
+		return true;
+	default:
+		return false;
+	}
 }
 
 bool mu5250_usb_powerbank_active(void)
@@ -339,14 +404,43 @@ bool mu5250_usb_sink_vbus_present(void)
 }
 EXPORT_SYMBOL_GPL(mu5250_usb_sink_vbus_present);
 
+bool mu5250_usb_sink_charger_hiz(void)
+{
+	struct mu5250_bc_dev *bc = READ_ONCE(g_bc);
+	struct mu5250_sy6998_dev *sy = READ_ONCE(g_sy6998);
+
+	if (sy && READ_ONCE(sy->otg_powerbank_on))
+		return true;
+
+	/* Keep eUSB2 active before PMIC GLINK initial sync so early Mac/PC USB enumerates */
+	if (!bc || !READ_ONCE(bc->vbus_ready))
+		return false;
+
+	return READ_ONCE(bc->sink_charger_hiz);
+}
+EXPORT_SYMBOL_GPL(mu5250_usb_sink_charger_hiz);
+
+void mu5250_usb_notify_ucsi(void)
+{
+	struct mu5250_bc_dev *bc = READ_ONCE(g_bc);
+
+	if (bc && READ_ONCE(bc->service_up))
+		schedule_work(&bc->vbus_work);
+}
+EXPORT_SYMBOL_GPL(mu5250_usb_notify_ucsi);
+
 static void mu5250_notify_dwc3_vbus(struct mu5250_bc_dev *bc, bool force)
 {
 	bool sink = mu5250_usb_sink_vbus_present();
+	bool hiz = mu5250_usb_sink_charger_hiz();
 
 	if (bc) {
-		if (!force && READ_ONCE(bc->vbus_ready) && bc->last_vbus_sink == sink)
+		if (!force && READ_ONCE(bc->vbus_ready) &&
+		    bc->last_vbus_sink == sink &&
+		    bc->last_charger_hiz == hiz)
 			return;
 		bc->last_vbus_sink = sink;
+		bc->last_charger_hiz = hiz;
 	}
 	dwc3_qcom_u60_notify_vbus(sink);
 }
@@ -762,6 +856,296 @@ static void mu5250_bc_fg_settle_worker(struct work_struct *work)
 	}
 }
 
+static const char *mu5250_usb_real_type_name(u32 t);
+
+static void mu5250_bc_refresh_usb_fast(struct mu5250_bc_dev *bc)
+{
+	if (!bc || !bc->service_up)
+		return;
+
+	WRITE_ONCE(bc->usb_prop_ts[USB_ONLINE], 0);
+	WRITE_ONCE(bc->usb_prop_ts[USB_VOLT_NOW], 0);
+	WRITE_ONCE(bc->usb_prop_ts[USB_ADAP_TYPE], 0);
+	WRITE_ONCE(bc->usb_prop_ts[USB_REAL_TYPE], 0);
+	WRITE_ONCE(bc->usb_prop_ts[USB_INPUT_CURR_LIMIT], 0);
+	WRITE_ONCE(bc->usb_prop_ts[USB_CURR_MAX], 0);
+
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ONLINE);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_VOLT_NOW);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ADAP_TYPE);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_REAL_TYPE);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_INPUT_CURR_LIMIT);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_CURR_MAX);
+}
+
+/*
+ * U60 Pro QC 2.0 / QC 3.0 (HVDCP / HVDCP_3) & USB Data D+/D- Hi-Z Gate:
+ *
+ * When DWC3 operates in PRTCAP_DEVICE with pm7550ba_eusb2_repeater powered on,
+ * the repeater asserts its 3.3V 1.5kOhm D+ pull-up continuously. On non-data
+ * wall chargers (especially QC 2.0 / QC 3.0), asserting 3.3V onto D+ corrupts
+ * PM7550B BC1.2 APSD (causing BrickID / 5V 1500mA clamp) and blocks PM7550B's
+ * 0.6V/3.3V HVDCP_3 handshake pulses.
+ *
+ * Keep eUSB2 repeater in Hi-Z + powered down while unplugged and on dedicated
+ * wall chargers, re-run PM7550B APSD (BC_USB_STATUS_SET prop 22 = 1) once in
+ * Hi-Z when early boot pull-up or BrickID/FLOAT poisoned initial detection,
+ * and enable eUSB2 + D+ pull-up immediately on SDP/CDP/Type-C/PD data hosts.
+ */
+static void mu5250_bc_update_usb_data_gate(struct mu5250_bc_dev *bc, bool force_notify)
+{
+	bool vbus, pb, host_active, force_sync = force_notify;
+	unsigned long next_delay = 0;
+	bool cancel_chk = false;
+	u32 rt, at;
+
+	if (!bc)
+		return;
+
+	mutex_lock(&bc->usb_gate_lock);
+
+	vbus = mu5250_usb_sink_vbus_present();
+	pb = mu5250_usb_powerbank_active();
+	rt = READ_ONCE(bc->usb_real_type);
+	at = READ_ONCE(bc->usb_type);
+	if (rt == POWER_SUPPLY_USB_TYPE_UNKNOWN && at != POWER_SUPPLY_USB_TYPE_UNKNOWN)
+		rt = at;
+
+	/* 1. Unplugged or SY6998 18W Powerbank Mode: release D+/D- to Hi-Z */
+	if (!vbus || pb) {
+		bc->sink_attached = false;
+		bc->charger_hiz_latched = false;
+		bc->apsd_rerun_pending = false;
+		bc->apsd_post_poll_pending = false;
+		bc->apsd_second_poll_pending = false;
+		bc->apsd_rerun_done = false;
+		bc->early_pullup_active = false;
+		bc->apsd_wait_tries = 0;
+		bc->data_try_jiffies = 0;
+		WRITE_ONCE(bc->sink_charger_hiz, true);
+		dwc3_qcom_u60_clear_bus_reset();
+		cancel_chk = true;
+		goto out_unlock;
+	}
+
+	if (!bc->sink_attached) {
+		bc->sink_attached = true;
+		bc->charger_hiz_latched = false;
+		bc->apsd_rerun_pending = false;
+		bc->apsd_post_poll_pending = false;
+		bc->apsd_second_poll_pending = false;
+		bc->apsd_rerun_done = false;
+		bc->apsd_wait_tries = 0;
+		bc->data_try_jiffies = 0;
+	}
+
+	/* Re-poll if USB_ONLINE dropped to 0 while VBUS cap is still decaying >= 4.0V */
+	if (READ_ONCE(bc->usb_online) == 0 && READ_ONCE(bc->usb_volt_now) >= 4000000)
+		next_delay = msecs_to_jiffies(300);
+
+	host_active = dwc3_qcom_u60_usb_host_active();
+
+	/* 2. Active USB Host confirmed by DWC3 Bus Reset / Configured state */
+	if (host_active) {
+		bc->charger_hiz_latched = false;
+		bc->apsd_rerun_pending = false;
+		bc->early_pullup_active = false;
+		bc->data_try_jiffies = 0;
+		WRITE_ONCE(bc->sink_charger_hiz, false);
+		goto out_unlock;
+	}
+
+	/* 3. Dedicated Wall Charger (DCP / BrickID / HVDCP / HVDCP_3 / HVDCP_3P5 / FLOAT / ACA) */
+	if (mu5250_bc_is_dedicated_charger_type(rt)) {
+		bc->charger_hiz_latched = true;
+		bc->data_try_jiffies = 0;
+		if (!READ_ONCE(bc->sink_charger_hiz))
+			force_sync = true;
+		WRITE_ONCE(bc->sink_charger_hiz, true);
+
+		if (!bc->apsd_rerun_done && !bc->apsd_rerun_pending &&
+		    (rt == POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID ||
+		     rt == QTI_POWER_SUPPLY_USB_TYPE_FLOAT ||
+		     (bc->early_pullup_active && rt == POWER_SUPPLY_USB_TYPE_DCP))) {
+			bc->apsd_rerun_pending = true;
+			force_sync = true;
+			next_delay = msecs_to_jiffies(250);
+		} else if (!bc->apsd_rerun_pending && !bc->apsd_post_poll_pending &&
+			   rt == POWER_SUPPLY_USB_TYPE_DCP) {
+			/* Native hot-plug DCP -> HVDCP_3 handshake in progress (~1.5-2s) */
+			bc->apsd_post_poll_pending = true;
+			next_delay = msecs_to_jiffies(2000);
+		}
+		goto out_unlock;
+	}
+
+	/* 4. Already latched in charger Hi-Z during this cable session */
+	if (bc->charger_hiz_latched) {
+		WRITE_ONCE(bc->sink_charger_hiz, true);
+		goto out_unlock;
+	}
+
+	/* 5. BC1.2 APSD still running (Unknown): keep D+/D- in Hi-Z per BC1.2 T_SVLD_CON_PWD */
+	if (rt == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+		if (bc->early_pullup_active && !bc->apsd_rerun_done && !bc->apsd_rerun_pending) {
+			WRITE_ONCE(bc->sink_charger_hiz, true);
+			bc->apsd_rerun_pending = true;
+			force_sync = true;
+			next_delay = msecs_to_jiffies(250);
+			goto out_unlock;
+		}
+		if (bc->apsd_wait_tries < 5) {
+			WRITE_ONCE(bc->sink_charger_hiz, true);
+			bc->apsd_wait_tries++;
+			next_delay = msecs_to_jiffies(150);
+			goto out_unlock;
+		}
+	}
+
+	/* 6. BC1.2 SDP / CDP USB Data Host (15kOhm host pull-downs confirmed on D+/D-) */
+	if (rt == POWER_SUPPLY_USB_TYPE_SDP || rt == POWER_SUPPLY_USB_TYPE_CDP) {
+		if (bc->early_pullup_active && !bc->apsd_rerun_done) {
+			if (!bc->data_try_jiffies) {
+				bc->data_try_jiffies = jiffies ? jiffies : 1UL;
+				WRITE_ONCE(bc->sink_charger_hiz, false);
+				next_delay = msecs_to_jiffies(2500);
+			} else if (time_after_eq(jiffies,
+						 bc->data_try_jiffies + msecs_to_jiffies(2400))) {
+				bc->data_try_jiffies = 0;
+				WRITE_ONCE(bc->sink_charger_hiz, true);
+				bc->apsd_rerun_pending = true;
+				force_sync = true;
+				next_delay = msecs_to_jiffies(250);
+			} else {
+				unsigned long end = bc->data_try_jiffies + msecs_to_jiffies(2500);
+
+				WRITE_ONCE(bc->sink_charger_hiz, false);
+				next_delay = time_after(end, jiffies) ? (end - jiffies) : 1UL;
+			}
+		} else {
+			bc->data_try_jiffies = 0;
+			WRITE_ONCE(bc->sink_charger_hiz, false);
+		}
+		goto out_unlock;
+	}
+
+	/* 7. Type-C (Rp 1.5A/3.0A) / USB-PD: enable data immediately, release to Hi-Z if no host in 2.5s */
+	if (!bc->data_try_jiffies) {
+		bc->data_try_jiffies = jiffies ? jiffies : 1UL;
+		WRITE_ONCE(bc->sink_charger_hiz, false);
+		next_delay = msecs_to_jiffies(2500);
+	} else if (time_after_eq(jiffies, bc->data_try_jiffies + msecs_to_jiffies(2400))) {
+		bc->charger_hiz_latched = true;
+		bc->data_try_jiffies = 0;
+		WRITE_ONCE(bc->sink_charger_hiz, true);
+		force_sync = true;
+		if (!bc->apsd_rerun_done && !bc->apsd_rerun_pending &&
+		    !mu5250_bc_is_pd_type(rt)) {
+			bc->apsd_rerun_pending = true;
+			next_delay = msecs_to_jiffies(250);
+		}
+	} else {
+		unsigned long end = bc->data_try_jiffies + msecs_to_jiffies(2500);
+
+		WRITE_ONCE(bc->sink_charger_hiz, false);
+		next_delay = time_after(end, jiffies) ? (end - jiffies) : 1UL;
+	}
+
+out_unlock:
+	if (cancel_chk)
+		cancel_delayed_work(&bc->chg_check_work);
+	else if (next_delay)
+		mod_delayed_work(system_wq, &bc->chg_check_work, next_delay);
+	mutex_unlock(&bc->usb_gate_lock);
+
+	mu5250_notify_dwc3_vbus(bc, force_sync);
+}
+
+static void mu5250_bc_chg_check_worker(struct work_struct *work)
+{
+	struct mu5250_bc_dev *bc = container_of(to_delayed_work(work),
+						struct mu5250_bc_dev, chg_check_work);
+	bool do_rerun = false, do_post_poll = false, do_second_poll = false;
+	u32 prev_rt = 0;
+	int ret;
+
+	if (!bc->service_up)
+		return;
+
+	mu5250_bc_refresh_usb_fast(bc);
+
+	mutex_lock(&bc->usb_gate_lock);
+	if (bc->apsd_rerun_pending) {
+		bc->apsd_rerun_pending = false;
+		if (mu5250_usb_sink_vbus_present() &&
+		    !mu5250_usb_powerbank_active() &&
+		    !dwc3_qcom_u60_usb_host_active()) {
+			prev_rt = READ_ONCE(bc->usb_real_type);
+			bc->apsd_rerun_done = true;
+			bc->early_pullup_active = false;
+			if (mu5250_bc_is_hvdcp_type(prev_rt)) {
+				do_post_poll = true;
+			} else {
+				do_rerun = true;
+				bc->apsd_post_poll_pending = true;
+			}
+		}
+	} else if (bc->apsd_post_poll_pending) {
+		bc->apsd_post_poll_pending = false;
+		do_post_poll = true;
+	} else if (bc->apsd_second_poll_pending) {
+		bc->apsd_second_poll_pending = false;
+		do_second_poll = true;
+	}
+	mutex_unlock(&bc->usb_gate_lock);
+
+	if (do_rerun) {
+		/* Guarantee eUSB2 repeater is in Hi-Z before PM7550B re-runs APSD */
+		mu5250_notify_dwc3_vbus(bc, true);
+		ret = mu5250_bc_set_prop(bc, BC_USB_STATUS_SET, USB_RERUN_APSD, 1);
+		dev_info(bc->dev,
+			 "PM7550B rerun APSD (prop 22) triggered with eUSB2 in Hi-Z (prev=%s/0x%x, ret=%d)\n",
+			 mu5250_usb_real_type_name(prev_rt), prev_rt, ret);
+		mod_delayed_work(system_wq, &bc->chg_check_work, msecs_to_jiffies(2200));
+		return;
+	}
+
+	if (do_post_poll || do_second_poll) {
+		memset(bc->usb_prop_ts, 0, sizeof(bc->usb_prop_ts));
+		memset(bc->bat_prop_ts, 0, sizeof(bc->bat_prop_ts));
+		mu5250_bc_refresh_summary(bc);
+		(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ADAP_TYPE);
+		(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_CURR_NOW);
+		mu5250_bc_poll_dual_smb1394(bc, true);
+		mu5250_bc_update_usb_data_gate(bc, false);
+		dev_info(bc->dev,
+			 "PM7550B charger settled: real_type=%s(0x%x) adap=%u vbus=%uuV icl=%uuA iusb=%duA ibat=%duA smb1394=[%u/%u,%u/%u] hiz=%d\n",
+			 mu5250_usb_real_type_name(bc->usb_real_type), bc->usb_real_type,
+			 bc->usb_type, bc->usb_volt_now, bc->usb_icl,
+			 bc->usb_curr_now, bc->bat_curr_now,
+			 bc->smb1394_master_present, bc->smb1394_master_work,
+			 bc->smb1394_slave_present, bc->smb1394_slave_work,
+			 READ_ONCE(bc->sink_charger_hiz) ? 1 : 0);
+		if (bc->usb_psy)
+			power_supply_changed(bc->usb_psy);
+		if (bc->bat_psy)
+			power_supply_changed(bc->bat_psy);
+		if (do_post_poll && bc->usb_real_type == POWER_SUPPLY_USB_TYPE_DCP &&
+		    mu5250_usb_sink_vbus_present()) {
+			mutex_lock(&bc->usb_gate_lock);
+			if (bc->sink_attached && !bc->apsd_rerun_pending) {
+				bc->apsd_second_poll_pending = true;
+				mod_delayed_work(system_wq, &bc->chg_check_work,
+						 msecs_to_jiffies(2000));
+			}
+			mutex_unlock(&bc->usb_gate_lock);
+		}
+		return;
+	}
+
+	mu5250_bc_update_usb_data_gate(bc, false);
+}
+
 static void mu5250_bc_init_worker(struct work_struct *work)
 {
 	struct mu5250_bc_dev *bc = container_of(work, struct mu5250_bc_dev, init_work);
@@ -793,16 +1177,18 @@ static void mu5250_bc_init_worker(struct work_struct *work)
 	(void)mu5250_bc_apply_fcc(bc);
 	(void)mu5250_bc_get_prop(bc, BC_BATTERY_STATUS_GET, BATT_CHG_CTRL_LIM);
 	(void)mu5250_bc_get_prop(bc, BC_BATTERY_STATUS_GET, BATT_MODEL_NAME);
+	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ADAP_TYPE);
 	mu5250_bc_refresh_summary(bc);
 	mu5250_bc_poll_dual_smb1394(bc, true);
 	WRITE_ONCE(bc->vbus_ready, true);
-	mu5250_notify_dwc3_vbus(bc, true);
+	mu5250_bc_update_usb_data_gate(bc, true);
 
 	dev_info(bc->dev,
-		 "PM7550B + Dual SMB1394 online: soc=%u%%(ready=%d) fcc=%u/%uuA vbat=%uuV vbus=%uuV smb1394=[master:%u/%u, slave:%u/%u]\n",
+		 "PM7550B + Dual SMB1394 online: soc=%u%%(ready=%d) fcc=%u/%uuA vbat=%uuV vbus=%uuV real_type=%s(0x%x) smb1394=[master:%u/%u, slave:%u/%u]\n",
 		 bc->bat_capacity, bc->fg_ready ? 1 : 0,
 		 bc->applied_fcc_ua, bc->fcc_max_ua,
 		 bc->bat_volt_now, bc->usb_volt_now,
+		 mu5250_usb_real_type_name(bc->usb_real_type), bc->usb_real_type,
 		 bc->smb1394_master_present, bc->smb1394_master_work,
 		 bc->smb1394_slave_present, bc->smb1394_slave_work);
 
@@ -823,10 +1209,9 @@ static void mu5250_bc_vbus_worker(struct work_struct *work)
 	if (!bc->service_up)
 		return;
 
-	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ONLINE);
-	(void)mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_VOLT_NOW);
+	mu5250_bc_refresh_usb_fast(bc);
 	WRITE_ONCE(bc->vbus_ready, true);
-	mu5250_notify_dwc3_vbus(bc, false);
+	mu5250_bc_update_usb_data_gate(bc, false);
 }
 
 static void mu5250_bc_pdr_notify(void *priv, int state)
@@ -1067,8 +1452,18 @@ static int mu5250_usb_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_ADAP_TYPE);
-		val->intval = (bc->usb_type <= POWER_SUPPLY_USB_TYPE_PD_PPS) ?
-			      bc->usb_type : POWER_SUPPLY_USB_TYPE_PD;
+		mu5250_bc_get_prop(bc, BC_USB_STATUS_GET, USB_REAL_TYPE);
+		if (mu5250_bc_is_hvdcp_type(bc->usb_real_type) ||
+		    bc->usb_real_type == QTI_POWER_SUPPLY_USB_TYPE_FLOAT ||
+		    mu5250_bc_is_hvdcp_type(bc->usb_type) ||
+		    bc->usb_type == QTI_POWER_SUPPLY_USB_TYPE_FLOAT)
+			val->intval = POWER_SUPPLY_USB_TYPE_DCP;
+		else if (bc->usb_type <= POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID)
+			val->intval = bc->usb_type;
+		else if (bc->usb_real_type <= POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID)
+			val->intval = bc->usb_real_type;
+		else
+			val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		break;
 	default:
 		return -EINVAL;
@@ -1124,6 +1519,24 @@ static const struct power_supply_desc mu5250_usb_psy_desc = {
 static const char * const qc_usb_type_names[] = {
 	"Unknown", "SDP", "DCP", "CDP", "ACA", "C", "PD", "PD_DRP", "PD_PPS", "BrickID"
 };
+
+static const char *mu5250_usb_real_type_name(u32 t)
+{
+	if (t < ARRAY_SIZE(qc_usb_type_names))
+		return qc_usb_type_names[t];
+	switch (t) {
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
+		return "HVDCP";
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
+		return "HVDCP_3";
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
+		return "HVDCP_3P5";
+	case QTI_POWER_SUPPLY_USB_TYPE_FLOAT:
+		return "FLOAT";
+	default:
+		return "Unknown";
+	}
+}
 
 static ssize_t soh_show(const struct class *c, const struct class_attribute *attr, char *buf)
 {
@@ -1238,9 +1651,7 @@ static ssize_t usb_real_type_show(const struct class *c, const struct class_attr
 		mu5250_bc_get_prop(g_bc, BC_USB_STATUS_GET, USB_REAL_TYPE);
 		t = g_bc->usb_real_type;
 	}
-	if (t < ARRAY_SIZE(qc_usb_type_names))
-		return sysfs_emit(buf, "%s\n", qc_usb_type_names[t]);
-	return sysfs_emit(buf, "PD\n");
+	return sysfs_emit(buf, "%s\n", mu5250_usb_real_type_name(t));
 }
 static CLASS_ATTR_RO(usb_real_type);
 
@@ -2446,7 +2857,10 @@ static int sy6998_set_powerbank_otg(struct mu5250_sy6998_dev *sy, bool enable)
 			 "SY6998 OTG powerbank DISABLED (PM7550B + Dual SMB1394 active)\n");
 	}
 	mutex_unlock(&sy->lock);
-	mu5250_notify_dwc3_vbus(READ_ONCE(g_bc), true);
+	if (READ_ONCE(g_bc))
+		mu5250_bc_update_usb_data_gate(READ_ONCE(g_bc), true);
+	else
+		mu5250_notify_dwc3_vbus(NULL, true);
 	return 0;
 }
 
@@ -2494,9 +2908,15 @@ static struct device_attribute zte_root_attr_ev_conn =
 
 static ssize_t zte_root_ev_chg_type_show(struct device *d, struct device_attribute *a, char *buf)
 {
-	if (g_bc)
+	u32 t = 0;
+
+	if (g_bc) {
 		mu5250_bc_get_prop(g_bc, BC_USB_STATUS_GET, USB_REAL_TYPE);
-	return sysfs_emit(buf, "%u\n", g_bc ? g_bc->usb_real_type : 0);
+		t = g_bc->usb_real_type;
+		if (mu5250_bc_is_hvdcp_type(t))
+			t = 9;
+	}
+	return sysfs_emit(buf, "%u\n", t);
 }
 static struct device_attribute zte_root_attr_ev_type =
 	__ATTR(event_charger_type, 0444, zte_root_ev_chg_type_show, NULL);
@@ -3105,10 +3525,14 @@ static int mu5250_bc_probe(struct auxiliary_device *adev,
 	bc->curr_thermal_level = 0;
 
 	mutex_init(&bc->lock);
+	mutex_init(&bc->usb_gate_lock);
 	init_completion(&bc->ack);
+	bc->early_pullup_active = true;
+	bc->sink_charger_hiz = false;
 	INIT_WORK(&bc->init_work, mu5250_bc_init_worker);
 	INIT_WORK(&bc->vbus_work, mu5250_bc_vbus_worker);
 	INIT_DELAYED_WORK(&bc->fg_settle_work, mu5250_bc_fg_settle_worker);
+	INIT_DELAYED_WORK(&bc->chg_check_work, mu5250_bc_chg_check_worker);
 	dev_set_drvdata(dev, bc);
 	devm_device_init_wakeup(dev);
 
@@ -3152,6 +3576,7 @@ static void mu5250_bc_remove(struct auxiliary_device *adev)
 		cancel_work_sync(&bc->init_work);
 		cancel_work_sync(&bc->vbus_work);
 		cancel_delayed_work_sync(&bc->fg_settle_work);
+		cancel_delayed_work_sync(&bc->chg_check_work);
 	}
 	if (g_bc == bc)
 		g_bc = NULL;

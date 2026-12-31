@@ -3394,7 +3394,7 @@
         </div>
         <div class="grid-2" style="margin-bottom:8px;">
           <input id="wf-ssid-${k}" class="ios-input" value="${esc(r.ssid || '')}" placeholder="SSID 名称">
-          <input id="wf-key-${k}" class="ios-input" value="${r.encryption === 'none' ? '' : esc(r.key || '')}" placeholder="密码 (8~63位)">
+          <input id="wf-key-${k}" class="ios-input" value="${r.encryption === 'none' ? '' : esc(r.key || '')}" placeholder="密码 (8–63 UTF-8 字节)">
         </div>
         ${wifiEncryptionSelect('wf-enc-' + k, r.encryption, false, k === '6g')}
         <div class="grid-3">
@@ -3442,8 +3442,8 @@
             <input id="wf-mlo-ssid" class="ios-input" value="${esc(primR.ssid || '')}" placeholder="SSID 名称">
           </div>
           <div>
-            <label class="mini-lbl" style="display:block;margin-bottom:5px;">MLO 统一密码 (8~63 位)</label>
-            <input id="wf-mlo-key" class="ios-input" value="${esc(primR.key || '')}" placeholder="密码 (8~63位)">
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">MLO 统一密码 (8–63 UTF-8 字节)</label>
+            <input id="wf-mlo-key" class="ios-input" value="${esc(primR.key || '')}" placeholder="密码 (8–63 UTF-8 字节)">
           </div>
         </div>
         ${wifiEncryptionSelect('wf-mlo-enc', primR.encryption, true, mloPair.includes('6g'))}
@@ -3647,8 +3647,9 @@
         if (ssidBytes < 1 || ssidBytes > 32) {
           return toast('MLO 无线名称 (SSID) 长度须为 1~32 UTF-8 字节', true);
         }
-        if (mloKey.length < 8 || mloKey.length > 63) {
-          return toast('MLO 无线密码长度须为 8~63 位字符', true);
+        const mloKeyBytes = new Blob([mloKey]).size;
+        if (mloKeyBytes < 8 || mloKeyBytes > 63) {
+          return toast('MLO 无线密码长度须为 8–63 UTF-8 字节', true);
         }
         if (mloTxRaw === '' || !Number.isFinite(mloTx) || mloTx < 8 || mloTx > 30) {
           return toast('MLO 统一发射功率须在 8~30 dBm 之间', true);
@@ -3727,8 +3728,9 @@
             if (ssidBytes < 1 || ssidBytes > 32) {
               return toast(`${bandNames[k]} SSID 长度须为 1~32 UTF-8 字节`, true);
             }
-            if (encryption !== 'none' && (key.length < 8 || key.length > 63)) {
-              return toast(`${bandNames[k]} 密码长度须为 8~63 位字符`, true);
+            const keyBytes = new Blob([key]).size;
+            if (encryption !== 'none' && (keyBytes < 8 || keyBytes > 63)) {
+              return toast(`${bandNames[k]} 密码长度须为 8–63 UTF-8 字节`, true);
             }
             if (txRaw === '' || !Number.isFinite(txpower) || txpower < 8 || txpower > 30) {
               return toast(`${bandNames[k]} 发射功率须在 8~30 dBm 之间`, true);

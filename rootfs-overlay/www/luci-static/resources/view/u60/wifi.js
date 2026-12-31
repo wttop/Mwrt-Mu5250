@@ -598,7 +598,7 @@ return view.extend({
 					E('input', { 'id': 'u60-wf-ssid-' + bandKey, 'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%;', 'value': r.ssid || '' })
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '无线密码 (至少 8 位)' ]),
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:600;' }, [ '无线密码 (8–63 UTF-8 字节)' ]),
 					E('input', { 'id': 'u60-wf-key-' + bandKey, 'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%;font-family:monospace;', 'value': r.key || '' })
 				]),
 				E('div', {}, [
@@ -798,7 +798,7 @@ return view.extend({
 					})
 				]),
 				E('div', {}, [
-					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:700;' }, [ '无线密码 (8–63 位字符)' ]),
+					E('label', { 'style': 'display:block;font-size:12px;margin-bottom:4px;font-weight:700;' }, [ '无线密码 (8–63 UTF-8 字节)' ]),
 					E('input', {
 						'id': 'u60-wf-mlo-key',
 						'type': 'text',
@@ -1037,8 +1037,9 @@ return view.extend({
 							ui.addNotification(null, E('p', 'MLO 无线名称 (SSID) 长度需为 1–32 UTF-8 字节'), 'warning');
 							return;
 						}
-						if (mKey.length < 8 || mKey.length > 63) {
-							ui.addNotification(null, E('p', 'MLO 无线密码长度需为 8–63 位字符'), 'warning');
+						var mKeyBytes = new Blob([mKey]).size;
+						if (mKeyBytes < 8 || mKeyBytes > 63) {
+							ui.addNotification(null, E('p', 'MLO 无线密码长度需为 8–63 UTF-8 字节'), 'warning');
 							return;
 						}
 						if (!Number.isFinite(mTxp) || mTxp < 8 || mTxp > 30) {
@@ -1110,8 +1111,9 @@ return view.extend({
 								ui.addNotification(null, E('p', bandShortName(b) + ' 频段 SSID 长度需为 1–32 UTF-8 字节'), 'warning');
 								return;
 							}
-							if (enc !== 'none' && (key.length < 8 || key.length > 63)) {
-								ui.addNotification(null, E('p', bandShortName(b) + ' 频段无线密码长度需为 8–63 位字符'), 'warning');
+							var keyBytes = new Blob([key]).size;
+							if (enc !== 'none' && (keyBytes < 8 || keyBytes > 63)) {
+								ui.addNotification(null, E('p', bandShortName(b) + ' 频段无线密码长度需为 8–63 UTF-8 字节'), 'warning');
 								return;
 							}
 							var txpVal = Number(document.getElementById('u60-wf-txp-' + b).value);
