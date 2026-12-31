@@ -3261,6 +3261,18 @@
     if (cliCard) cliCard.innerHTML = buildWifiClientsInnerHtml(wf);
   }
 
+  function wifiEncryptionSelect(id, current, mlo, has6g) {
+    const options = [['sae', '仅 WPA3-SAE']];
+    if (!has6g) {
+      options.unshift(['sae-mixed', 'WPA2 / WPA3 混合']);
+      if (!mlo) options.push(['psk2', '仅 WPA2-PSK'], ['none', '不加密（开放网络）']);
+    }
+    return `<label class="mini-lbl" for="${id}">${mlo ? 'MLO 统一加密方式' : '加密方式'}${has6g ? '（6 GHz 仅支持 WPA3）' : ''}</label>
+      <select id="${id}" class="ios-select" style="width:100%;margin:5px 0 10px;" ${has6g ? 'disabled' : ''}>
+        ${options.map(([v, label]) => `<option value="${v}" ${v === current ? 'selected' : ''}>${label}</option>`).join('')}
+      </select>`;
+  }
+
   function renderWifi() {
     const wf = (state && state.wifi) || {};
     const r2 = (wf.radios && wf.radios['2g']) || { enabled: true, ssid: 'Mwrt_U60Pro', key: '', channel: 11, htmode: 'EHT40', txpower: 30 };
@@ -3382,8 +3394,9 @@
         </div>
         <div class="grid-2" style="margin-bottom:8px;">
           <input id="wf-ssid-${k}" class="ios-input" value="${esc(r.ssid || '')}" placeholder="SSID 名称">
-          <input id="wf-key-${k}" class="ios-input" value="${esc(r.key || '')}" placeholder="密码 (8~63位)">
+          <input id="wf-key-${k}" class="ios-input" value="${r.encryption === 'none' ? '' : esc(r.key || '')}" placeholder="密码 (8~63位)">
         </div>
+        ${wifiEncryptionSelect('wf-enc-' + k, r.encryption, false, k === '6g')}
         <div class="grid-3">
           <select id="wf-ch-${k}" class="ios-select">
             ${chList.map(c => `<option value="${c}" ${selCh === c ? 'selected' : ''}>CH ${c}</option>`).join('')}
@@ -3414,7 +3427,7 @@
               <span id="wf-mlo-badge" class="badge ${mloB.cls}">${esc(mloB.text)}</span>
             </div>
             <div class="muted" style="font-size:12px;">${mloOn
-              ? ('已统一管理公共无线参数，' + esc(pairLabel) + ' 双频联动常开（兼容 WPA2/WPA3 终端）')
+              ? ('已统一管理公共无线参数，' + esc(pairLabel) + ' 共用名称、密码和加密方式')
               : '开启后自动合并双频名称、密码与发射功率，聚合双频射频链路'}</div>
           </div>
           <label class="ios-switch">
@@ -3429,10 +3442,11 @@
             <input id="wf-mlo-ssid" class="ios-input" value="${esc(primR.ssid || '')}" placeholder="SSID 名称">
           </div>
           <div>
-            <label class="mini-lbl" style="display:block;margin-bottom:5px;">无线密码 (8~63 位)</label>
+            <label class="mini-lbl" style="display:block;margin-bottom:5px;">MLO 统一密码 (8~63 位)</label>
             <input id="wf-mlo-key" class="ios-input" value="${esc(primR.key || '')}" placeholder="密码 (8~63位)">
           </div>
         </div>
+        ${wifiEncryptionSelect('wf-mlo-enc', primR.encryption, true, mloPair.includes('6g'))}
         <div class="grid-2">
           <div>
             <label class="mini-lbl" style="display:block;margin-bottom:5px;">国家与地区代码</label>
@@ -3463,6 +3477,18 @@
         ${buildWifiClientsInnerHtml(wf)}
       </section>
     `;
+
+    if (!mloOn) {
+      for (const k of ['2g', '5g']) {
+        const enc = document.getElementById('wf-enc-' + k);
+        const key = document.getElementById('wf-key-' + k);
+        enc.onchange = () => {
+          key.disabled = enc.value === 'none';
+          key.style.display = key.disabled ? 'none' : '';
+        };
+        enc.onchange();
+      }
+    }
 
     document.querySelectorAll('.wf-mlo-lock-pill').forEach(pill => {
       pill.onclick = () => {
@@ -3605,6 +3631,7 @@
 
     document.getElementById('wf-apply-btn').onclick = async (ev) => {
       const btn = ev.currentTarget;
+      if (mloChk && mloChk.disabled) return;
       const ccSel = document.getElementById('wf-country');
       const bandNames = { '2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz' };
       let payload;
@@ -3627,7 +3654,7 @@
           return toast('MLO 统一发射功率须在 8~30 dBm 之间', true);
         }
         if (mloPair.includes('6g') && ccSel && ccSel.value === 'CN') ccSel.value = 'US';
-        const baseEnc = (primR.encryption === 'sae') ? 'sae' : 'sae-mixed';
+        const baseEnc = document.getElementById('wf-mlo-enc').value;
         payload = {
           country_code: ccSel ? ccSel.value : 'US',
           prefer_pair: (mloPair.includes('5g') && mloPair.includes('6g')) ? '5g_6g'
@@ -3678,18 +3705,17 @@
           const orig = origRadios[k] || {};
           const enabled = document.getElementById('wf-en-' + k).checked;
           const ssid = document.getElementById('wf-ssid-' + k).value.trim();
-          const key = document.getElementById('wf-key-' + k).value;
+          const encryption = document.getElementById('wf-enc-' + k).value;
+          const key = encryption === 'none' ? '' : document.getElementById('wf-key-' + k).value;
           const channel = Number(document.getElementById('wf-ch-' + k).value);
           const htmode = document.getElementById('wf-bw-' + k).value;
           const txRaw = document.getElementById('wf-tx-' + k).value.trim();
           const txpower = Number(txRaw);
-          let encryption = k === '6g' ? 'sae' : (orig.encryption || 'sae-mixed');
-          if (encryption === 'none' && key.length > 0) encryption = 'sae-mixed';
 
           const origCh = (Number.isFinite(Number(orig.channel)) && Number(orig.channel) > 0) ? Number(orig.channel) : (k === '2g' ? 11 : (k === '5g' ? 36 : 37));
           const origBw = String(orig.htmode || '').trim();
           const isEdited = ssid !== String(orig.ssid || '').trim() ||
-            key !== String(orig.key || '') ||
+            encryption !== orig.encryption || (encryption !== 'none' && key !== String(orig.key || '')) ||
             channel !== origCh ||
             (origBw && htmode !== origBw) ||
             txpower !== Number(orig.txpower || 30);

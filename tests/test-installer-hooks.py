@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("pack", ROOT / "scripts/package-mwrt-installer.py")
 pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
-HOOKS = ("bin/u60-bootctl", "boot/decide-boot.sh", "boot/rc.common.wrapper")
+HOOKS = ("bin/u60-bootctl", "bin/u60-uninstall", "boot/decide-boot.sh", "boot/rc.common.wrapper")
 
 
 class HookTest(unittest.TestCase):

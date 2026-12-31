@@ -737,6 +737,9 @@ static struct {
 	atomic64_t exc_rx_pkts;
 	atomic64_t exc_rx_bytes;
 	atomic64_t exc_rx_drops;
+	atomic64_t vdev_rx_pkts[U60_WDI3_MAX_VDEVS];
+	atomic64_t vdev_rx_bytes[U60_WDI3_MAX_VDEVS];
+	atomic64_t rx_wmm_ac_pkts[4];
 	atomic_t first_ethertype;
 	atomic_t last_ethertype;
 	atomic_t last_pkt_len;
@@ -5003,6 +5006,7 @@ EXPORT_SYMBOL_GPL(ipa_u60_wdi3_sync_sta_peer);
 static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 						      u16 proto,
 						      u8 *out_vdev_id,
+						      u16 *out_peer_id,
 						      bool *out_src_peer_auth,
 						      int *out_link_id,
 						      u8 *out_mld_sa,
@@ -5014,6 +5018,7 @@ static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 	int i, j, pass;
 
 	*out_vdev_id = 0;
+	*out_peer_id = U16_MAX;
 	*out_src_peer_auth = false;
 	*out_link_id = -1;
 	*out_has_mld_sa = false;
@@ -5044,6 +5049,7 @@ static struct net_device *u60_wdi3_resolve_netdev_rcu(const struct ethhdr *eth,
 					WRITE_ONCE(g_wdi3.peers[i].last_active_jiffies,
 						   jiffies);
 					*out_vdev_id = vid;
+					*out_peer_id = READ_ONCE(g_wdi3.peers[i].peer_id);
 					*out_src_peer_auth = !want_sta;
 					*out_link_id = g_wdi3.peers[i].link_id;
 					if (want_sta && g_wdi3.peers[i].has_mld_mac) {
@@ -5202,6 +5208,7 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	struct net_device *ndev;
 	struct sk_buff *skb;
 	int rx_link_id = -1;
+	u16 rx_peer_id = U16_MAX;
 	u8 vdev_id = 0;
 	u16 proto;
 
@@ -5249,12 +5256,21 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	atomic_set(&g_wdi3.last_pkt_len, (int)(l3_stripped ? (length + ETH_HLEN) : length));
 
 	rcu_read_lock();
-	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &src_peer_auth,
-					   &rx_link_id, mld_sa, &has_mld_sa);
+	ndev = u60_wdi3_resolve_netdev_rcu(eth, proto, &vdev_id, &rx_peer_id,
+					   &src_peer_auth, &rx_link_id,
+					   mld_sa, &has_mld_sa);
 	if (unlikely(!ndev)) {
 		rcu_read_unlock();
 		atomic64_inc(&g_wdi3.exc_rx_drops);
 		return true;
+	}
+
+	if (src_peer_auth) {
+		void (*rx_cb)(void *priv, u8 vid, u16 pid) =
+			READ_ONCE(g_wdi3.wlan.on_rx_peer_pkt);
+
+		if (rx_cb)
+			rx_cb(READ_ONCE(g_wdi3.wlan.priv), vdev_id, rx_peer_id);
 	}
 
 	skb = netdev_alloc_skb_ip_align(ndev, length + (l3_stripped ? ETH_HLEN : 0));
@@ -5270,6 +5286,26 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 	dev_sw_netstats_rx_add(ndev, skb->len);
 	atomic64_inc(&g_wdi3.exc_rx_pkts);
 	atomic64_add(skb->len, &g_wdi3.exc_rx_bytes);
+	if (likely(vdev_id < U60_WDI3_MAX_VDEVS)) {
+		atomic64_inc(&g_wdi3.vdev_rx_pkts[vdev_id]);
+		atomic64_add(skb->len, &g_wdi3.vdev_rx_bytes[vdev_id]);
+	}
+	if (skb->len >= ETH_HLEN + 20) {
+		const u8 *l3 = skb->data + ETH_HLEN;
+		u8 up = 0, ac = 0;
+
+		if (proto == ETH_P_IP)
+			up = l3[1] >> 5;
+		else if (proto == ETH_P_IPV6 && skb->len >= ETH_HLEN + 40)
+			up = (((l3[0] & 0x0f) << 4) | (l3[1] >> 4)) >> 5;
+		if (up == 1 || up == 2)
+			ac = 1; /* BK */
+		else if (up == 4 || up == 5)
+			ac = 2; /* VI */
+		else if (up == 6 || up == 7)
+			ac = 3; /* VO */
+		atomic64_inc(&g_wdi3.rx_wmm_ac_pkts[ac]);
+	}
 
 	/*
 	 * 802.1X EAPOL / Pre-Auth control-port delivery:
@@ -5419,6 +5455,19 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		   (long long)atomic64_read(&g_wdi3.exc_rx_bytes));
 	seq_printf(m, "exc_rx_drops: %lld\n",
 		   (long long)atomic64_read(&g_wdi3.exc_rx_drops));
+	seq_printf(m, "exc_rx_wmm_ac: BE=%lld BK=%lld VI=%lld VO=%lld\n",
+		   (long long)atomic64_read(&g_wdi3.rx_wmm_ac_pkts[0]),
+		   (long long)atomic64_read(&g_wdi3.rx_wmm_ac_pkts[1]),
+		   (long long)atomic64_read(&g_wdi3.rx_wmm_ac_pkts[2]),
+		   (long long)atomic64_read(&g_wdi3.rx_wmm_ac_pkts[3]));
+	for (i = 0; i < U60_WDI3_MAX_VDEVS; i++) {
+		long long vp = atomic64_read(&g_wdi3.vdev_rx_pkts[i]);
+		long long vb = atomic64_read(&g_wdi3.vdev_rx_bytes[i]);
+
+		if (vp > 0 || READ_ONCE(g_wdi3.vdevs[i].valid))
+			seq_printf(m, "exc_rx_vdev[%d]: pkts=%lld bytes=%lld\n",
+				   i, vp, vb);
+	}
 	seq_printf(m, "first_ethertype: 0x%04x\n",
 		   (unsigned int)atomic_read(&g_wdi3.first_ethertype));
 	seq_printf(m, "last_ethertype: 0x%04x\n",

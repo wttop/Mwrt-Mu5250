@@ -25,7 +25,7 @@ EXECUTABLES = """
 /usr/sbin/u60-kmod-ctl /usr/bin/u60-ctl /usr/sbin/u60-ipa-accel /usr/sbin/u60-euicc /usr/libexec/u60-lpac /sbin/udevtrigger /usr/sbin/u60-wifi-mgr /usr/libexec/u60-wifi-hapd.sh
 /usr/libexec/u60-wifi-sta.sh /usr/libexec/u60-wifi-dhcp.sh /usr/libexec/u60-5g-daemon.sh
 /usr/sbin/u60-qmi-wwan /usr/sbin/u60-ipa-ctl /usr/sbin/u60-nas-ctl /usr/sbin/u60-sim
-/usr/sbin/u60-modemd /usr/sbin/u60-bootsplash /usr/sbin/u60-screen-ui
+/usr/sbin/u60-modemd /usr/sbin/u60-bootsplash /usr/sbin/u60-screen-ui /usr/sbin/u60-uninstall
 /usr/libexec/u60-voiced /usr/libexec/u60-ram-keepalive.sh /lib/ld-musl-aarch64.so.1
 """.split()
 # Only these exact links point at files created after mounting procfs/tmpfs.
@@ -188,7 +188,7 @@ def check(package, dest):
         path = resolve(root, name)
         if not path.is_file() or not path.stat().st_mode & 0o100 or not path.stat().st_size:
             errors.append(f'missing or non-executable: {name}')
-    for name in ('bin/unshare', 'bin/u60-bootctl', 'bin/u60-bootsplash', 'boot/decide-boot.sh'):
+    for name in ('bin/unshare', 'bin/u60-bootctl', 'bin/u60-uninstall', 'bin/u60-bootsplash', 'boot/decide-boot.sh'):
         if not (dest / name).is_file() or not os.access(dest / name, os.X_OK):
             errors.append(f'missing or non-executable: {name}')
     print(f'{len(links)} links, {len(elfs)} ELF files, {len(errors)} errors')

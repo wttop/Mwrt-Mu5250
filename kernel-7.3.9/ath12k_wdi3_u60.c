@@ -784,6 +784,16 @@ static void ath12k_u60_wdi3_dump_wlan_rings(void *priv, struct seq_file *m)
 			   (unsigned long long)wdi3->tx_pages[0].paddr,
 			   d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
 	}
+	ath12k_mac_u60_dump_mlo_diag(ab, m);
+}
+
+static void ath12k_u60_wdi3_on_rx_peer_pkt(void *priv, u8 vdev_id, u16 peer_id)
+{
+	struct ath12k_base *ab = priv;
+
+	if (unlikely(!ab))
+		return;
+	ath12k_mac_u60_notify_wdi3_rx_peer(ab, vdev_id, peer_id);
 }
 
 void ath12k_u60_wdi3_pre_suspend(struct ath12k_base *ab)
@@ -890,6 +900,7 @@ int ath12k_u60_wdi3_htt_setup(struct ath12k_base *ab)
 	params.on_pipes_resumed = ath12k_u60_wdi3_on_pipes_resumed;
 	params.on_pipes_deactivated = ath12k_u60_wdi3_on_pipes_deactivated;
 	params.dump_wlan_rings = ath12k_u60_wdi3_dump_wlan_rings;
+	params.on_rx_peer_pkt = ath12k_u60_wdi3_on_rx_peer_pkt;
 
 	ret = ipa_u60_wdi3_register_wlan(&params);
 	if (ret)

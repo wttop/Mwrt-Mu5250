@@ -363,6 +363,8 @@ function normalizeApnEntry(obj) {
 	let pdp_type = (raw_pdp == 'IPV4' || raw_pdp == 'IP') ? 'IP'
 		: ((raw_pdp == 'IPV6') ? 'IPV6'
 		: ((raw_pdp == 'ETHERNET' || raw_pdp == 'ETH') ? 'Ethernet' : 'IPV4V6'));
+	let raw_eth_mode = lc(trim('' + (raw.eth_mode || 'router')));
+	let eth_mode = (pdp_type == 'Ethernet' && (raw_eth_mode == 'bridge' || raw_eth_mode == 'l2')) ? 'bridge' : 'router';
 	let apn_cand = trim('' + (raw.apn || ''));
 	let mode = (lc(trim('' + (raw.mode || 'auto'))) == 'manual' && match(apn_cand, /^[A-Za-z0-9._-]{1,62}$/)) ? 'manual' : 'auto';
 	let apn = (mode == 'manual') ? apn_cand : '';
@@ -370,11 +372,12 @@ function normalizeApnEntry(obj) {
 	if (auth != 'PAP' && auth != 'CHAP' && auth != 'BOTH') auth = 'NONE';
 	let username = (auth == 'NONE') ? '' : replace(trim('' + (raw.username || '')), /[,'"\r\n]/g, '');
 	let password = (auth == 'NONE') ? '' : replace(trim('' + (raw.password || '')), /[,'"\r\n]/g, '');
-	return { mode, apn, pdp_type, auth, username, password };
+	return { mode, apn, pdp_type, eth_mode, auth, username, password };
 }
 
 function isDefaultApnEntry(e) {
 	return e.mode == 'auto' && e.apn == '' && e.pdp_type == 'IPV4V6' &&
+	       (e.eth_mode || 'router') == 'router' &&
 	       e.auth == 'NONE' && e.username == '' && e.password == '';
 }
 
@@ -1834,12 +1837,15 @@ if (cmd == 'signaling') {
 	let eff = resolveApnForIccid(cfg, sim.iccid, last_sim.iccid || '').entry;
 	let st_iccid = '' + (st.modem?.iccid || '');
 	let live_apn = (!sim.iccid || !st_iccid || st_iccid == sim.iccid) ? (st.modem?.data_apn || st.modem?.dnn || '') : '';
+	let eth_bridge_active = !!fs.stat('/tmp/run/u60-eth-bridge.active');
 	print(sprintf('%J\n', {
 		ok: true,
 		iccid: sim.iccid,
 		mode: eff.mode,
 		apn: eff.apn,
 		pdp_type: eff.pdp_type,
+		eth_mode: eff.eth_mode || 'router',
+		eth_bridge_active,
 		auth: eff.auth,
 		username: eff.username,
 		has_password: length('' + (eff.password || '')) > 0,
@@ -1906,6 +1912,10 @@ if (cmd == 'signaling') {
 		pending_reattach_iccid: consume_reattach ? '' : (pending_reattach ? sim.iccid : ''),
 		updated: time()
 	});
+	if (!(next_cfg.pdp_type == 'Ethernet' && (next_cfg.eth_mode || 'router') == 'bridge') &&
+	    (fs.stat('/data/openwrt-custom/state/eth-bridge-backup.env') || fs.stat('/tmp/run/u60-eth-bridge.active'))) {
+		system('/usr/libexec/u60-eth-bridge.sh leave >/dev/null 2>&1');
+	}
 	lock.close();
 	print(sprintf('%J\n', {
 		ok: true,
@@ -1918,7 +1928,8 @@ if (cmd == 'signaling') {
 		reattach_needed,
 		mode: next_cfg.mode,
 		apn: next_cfg.apn,
-		pdp_type: next_cfg.pdp_type
+		pdp_type: next_cfg.pdp_type,
+		eth_mode: next_cfg.eth_mode || 'router'
 	}));
 } else if (cmd == 'apn-set') {
 	let raw = ARGV[1] || '';
@@ -1942,7 +1953,8 @@ if (cmd == 'signaling') {
 			pdp_type: ARGV[2] || null,
 			auth: ARGV[3] || null,
 			username: ARGV[4] || null,
-			password: ARGV[5] || null
+			password: ARGV[5] || null,
+			eth_mode: ARGV[6] || null
 		};
 	}
 
@@ -1981,6 +1993,15 @@ if (cmd == 'signaling') {
 		exit(1);
 	}
 
+	let raw_eth_mode = lc(trim('' + (p.eth_mode ?? base.eth_mode ?? 'router')));
+	if (raw_eth_mode == 'l2') raw_eth_mode = 'bridge';
+	if (raw_eth_mode != 'router' && raw_eth_mode != 'bridge') {
+		lock.close();
+		print('{"ok":false,"error":"invalid_eth_mode"}\n');
+		exit(1);
+	}
+	let eth_mode = (pdp == 'Ethernet') ? raw_eth_mode : 'router';
+
 	let auth = uc(trim('' + (p.auth ?? base.auth ?? 'NONE')));
 	if (auth != 'PAP' && auth != 'CHAP' && auth != 'BOTH') auth = 'NONE';
 
@@ -1988,10 +2009,11 @@ if (cmd == 'signaling') {
 	let raw_pw = (p.keep_password && (p.password == null || p.password === '')) ? (base.password ?? '') : (p.password ?? base.password ?? '');
 	let password = (auth == 'NONE') ? '' : replace(trim('' + raw_pw), /[,'"\r\n]/g, '');
 
-	let next_entry = { mode, apn, pdp_type: pdp, auth, username, password };
+	let next_entry = { mode, apn, pdp_type: pdp, eth_mode, auth, username, password };
 	let unchanged = !res.dirty;
 	for (let key in keys(next_entry)) {
-		if (next_entry[key] !== (base[key] ?? '')) unchanged = false;
+		let base_v = (key == 'eth_mode') ? (base.eth_mode ?? 'router') : (base[key] ?? '');
+		if (next_entry[key] !== base_v) unchanged = false;
 	}
 	let profiles = res.profiles;
 	if (sim.iccid) {
@@ -2058,6 +2080,11 @@ if (cmd == 'signaling') {
 			});
 		}
 		at_lock.close();
+		/* Leaving Ethernet L2 bridge mode must restore LAN DHCP/RA, br-lan & IPA state immediately even if mobile data is off. */
+		if (!(pdp == 'Ethernet' && eth_mode == 'bridge') &&
+		    (fs.stat('/data/openwrt-custom/state/eth-bridge-backup.env') || fs.stat('/tmp/run/u60-eth-bridge.active'))) {
+			system('/usr/libexec/u60-eth-bridge.sh leave >/dev/null 2>&1');
+		}
 		/* The WDS session still carries the explicit APN and authentication. */
 		let mobile_enabled = !fs.stat('/data/openwrt-custom/state/mobile-data.disabled') &&
 		                     !fs.stat('/data/openwrt-custom/state/airplane-mode.enabled');
@@ -2089,7 +2116,7 @@ if (cmd == 'signaling') {
 		at_lock.close();
 	}
 	lock.close();
-	print(sprintf('%J\n', { ok: true, iccid: sim.iccid, mode, apn, pdp_type: pdp, auth, username, has_password: length(password) > 0, apply, profile_sync: plan.status }));
+	print(sprintf('%J\n', { ok: true, iccid: sim.iccid, mode, apn, pdp_type: pdp, eth_mode, auth, username, has_password: length(password) > 0, apply, profile_sync: plan.status }));
 } else if (cmd == 'modem-bands') {
 	let st = safe_json(fs.readfile(STATE_JSON) || sh('/usr/sbin/u60-modemd --once') || '', {});
 	let m = st.modem || {};

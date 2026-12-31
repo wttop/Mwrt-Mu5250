@@ -95,7 +95,7 @@ return view.extend({
 				ui.showModal(_('Rebooting…'), [
 					E('p', { 'class': 'spinning' }, _('The system is rebooting now. If the restored configuration changed the current LAN IP address, you might need to reconnect manually.'))
 				]);
-				ui.awaitReconnect('192.168.0.1', 'u60.lan');
+				ui.awaitReconnect('192.168.0.1', 'mwrt.me');
 			})
 			.catch(function(e) { ui.addNotification(null, E('p', e.message)); })
 			.finally(function() { btn.firstChild.data = _('Continue'); });
@@ -133,6 +133,7 @@ return view.extend({
 	render(data) {
 		const bootMode = (data[5] || 'persistent').trim();
 		const kernRel = (data[6] || '5.15-perf').trim();
+		const isMainline = /^7\./.test(kernRel);
 		let m, s, o, ss;
 
 		m = new form.JSONMap(mapdata, _('配置备份与分区保护'));
@@ -158,13 +159,17 @@ return view.extend({
 		o.onclick = L.bind(this.handleRestore, this);
 
 		o = s.option(form.SectionValue, 'actions', form.NamedSection, 'actions', 'actions',
-			_('固件写入保护'),
-			_('本设备采用原厂签名内核 (' + kernRel + ') 与 /data/openwrt-custom 独立根文件系统架构运行（当前启动模式：' + bootMode + '）。为保护高通 SDX75 基带与签名引导分区，Web 端通用 sysupgrade 固件刷写已禁用。如需更新系统归档或切换至原厂系统，请通过终端执行 u60-bootctl status / stock。'));
+			_(isMainline ? '双槽位分区保护与原厂切换 / 还原' : '固件写入保护'),
+			_(isMainline
+				? ('本设备采用 A/B 双槽位无损共存架构：A 槽 (_a) 完整保留纯净原厂系统，B 槽 (_b) 独立运行 Mwrt 主线内核 (' + kernRel + ') 与 /data/openwrt-custom 根文件系统。为保护高通 SDX75 基带与签名引导分区，Web 端通用 sysupgrade 固件刷写已禁用。日常切换原厂系统可长按机身电源键点击「原厂系统」（或终端执行 u60-bootctl stock && reboot）；如需彻底卸载并还原纯出厂单系统，请在 SSH 终端执行 u60-uninstall --purge。')
+				: ('本设备采用原厂签名内核 (' + kernRel + ') 与 /data/openwrt-custom 独立根文件系统架构运行（当前启动模式：' + bootMode + '）。为保护高通 SDX75 基带与签名引导分区，Web 端通用 sysupgrade 固件刷写已禁用。如需切换至原厂系统或无损卸载还原，请通过终端执行 u60-bootctl stock 或 u60-uninstall --purge。')));
 		ss = o.subsection;
 		o = ss.option(form.DummyValue, '_guard_note', _('分区状态'));
 		o.rawhtml = true;
 		o.cfgvalue = function() {
-			return '<span style="color:#10b981;font-weight:600;">原厂内核与基带分区只读保护已启用 · 90 秒启动看门狗回退机制已就绪</span>';
+			return isMainline
+				? '<span style="color:#10b981;font-weight:600;">A/B 双槽位隔离保护已启用 · 物理 Reset (GPIO 93) 直入 Fastboot 与 60 秒硬件看门狗已就绪</span>'
+				: '<span style="color:#10b981;font-weight:600;">原厂内核与基带分区只读保护已启用 · 90 秒启动看门狗回退机制已就绪</span>';
 		};
 
 		s = m.section(form.NamedSection, 'config', 'config', _('备份清单配置'),

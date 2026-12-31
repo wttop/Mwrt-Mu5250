@@ -197,6 +197,9 @@ static int cmd_query(int fd, const char *ifname)
         printf("ip_producer_pipe=30\n");
         printf("dpm_open_port_args=ctrl-ep-type=embedded,ctrl-ep-iface-number=1,ctrl-port-name=DATA5_CNTL,"
                "hw-data-ep-type=embedded,hw-data-ep-iface-number=1,hw-data-rx-id=2,hw-data-tx-id=30\n");
+        printf("eth_epid=6\n");
+        printf("eth_consumer_pipe=13\n");
+        printf("eth_producer_pipe=30\n");
         return 0;
     }
 
@@ -719,6 +722,22 @@ out_sleep:
 
 static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vchan)
 {
+    static const char *const eth_en[] = { "rx-gro", NULL };
+    static const char *const eth_dis[] = { "rx-udp-gro-forwarding", "rx-gro-list", NULL };
+
+    if (is_mainline_ipa()) {
+        int mrc = ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", true);
+        if (mrc < 0 && mrc != -EEXIST && mrc != -EBUSY) {
+            fprintf(stderr, "ensure_rmnet_vnd_rtnl_kind(%s -> %s rmnet_eth): %s\n",
+                    ifname, vchan, strerror(-mrc));
+            return 1;
+        }
+        if (if_nametoindex(vchan) != 0)
+            (void)set_netdev_features(fd, vchan, eth_en, eth_dis);
+        printf("ipa_eth_ok ifname=%s mux_id=%u vchan=%s\n", ifname, mux_id, vchan);
+        return 0;
+    }
+
     int nrc = ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", false);
     if (nrc < 0 && nrc != -EEXIST && nrc != -EBUSY) {
         fprintf(stderr, "ensure_rmnet_vnd_rtnl_kind(%s -> %s rmnet_eth): %s\n",
@@ -735,8 +754,6 @@ static int cmd_eth(int fd, const char *ifname, uint32_t mux_id, const char *vcha
         perror("RMNET_IOCTL_ADD_MUX_CHANNEL(rmnet_eth)");
     }
 
-    static const char *const eth_en[] = { "rx-gro", NULL };
-    static const char *const eth_dis[] = { "rx-udp-gro-forwarding", "rx-gro-list", NULL };
     if (if_nametoindex(vchan) != 0)
         (void)set_netdev_features(fd, vchan, eth_en, eth_dis);
     (void)ensure_rmnet_vnd_rtnl_kind(ifname, (uint16_t)mux_id, vchan, "rmnet_eth", true);

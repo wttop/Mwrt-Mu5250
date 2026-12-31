@@ -127,7 +127,7 @@ start_stock_ssr_guard() {
 	) >/dev/null 2>&1 </dev/null &
 	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f /etc/misc/wifi/WCNSS_qcom_cfg.ini ]; then
 		if grep -q '^gIPAConfig=0$' /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null; then
-			cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
+			cat "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" > /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
 			chmod 0644 /etc/misc/wifi/WCNSS_qcom_cfg.ini 2>/dev/null || :
 		fi
 	fi

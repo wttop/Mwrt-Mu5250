@@ -6,7 +6,8 @@
 set -u
 
 ACTION="${1:-status}"
-STATE_DIR="/data/openwrt-custom/state"
+STATE_DIR="${U60_STATE_DIR:-/data/openwrt-custom/state}"
+RUN_DIR="${U60_RUN_DIR:-/tmp/run}"
 DISABLED_FLAG="$STATE_DIR/ipa-accel.disabled"
 LOCK_FILE="/tmp/u60-ipa-accel.lock"
 
@@ -15,7 +16,13 @@ json_escape() {
 }
 
 is_mainline_ipa() {
+	[ "${U60_FORCE_MAINLINE_IPA:-0}" = "1" ] && return 0
 	[ ! -c /dev/ipa ] && [ -d /sys/class/net/rmnet_ipa0 ]
+}
+
+is_eth_bridge_active() {
+	[ -f "$RUN_DIR/u60-eth-bridge.active" ] && return 0
+	return 1
 }
 
 sync_ipv6_safety_masq() {
@@ -41,6 +48,19 @@ sync_ipv6_safety_masq() {
 
 sync_mainline_flowtable() {
 	sync_ipv6_safety_masq
+	if is_eth_bridge_active; then
+		rm -f "$RUN_DIR/u60-ipa-ft.synced" 2>/dev/null || :
+		_fo="$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo 0)"
+		_fo_hw="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo 0)"
+		if [ "$_fo" != "0" ] || [ "$_fo_hw" != "0" ]; then
+			uci -q set firewall.@defaults[0].flow_offloading='0'
+			uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+			uci -q commit firewall 2>/dev/null || :
+			/etc/init.d/firewall reload >/dev/null 2>&1 || fw4 reload >/dev/null 2>&1 || :
+		fi
+		command -v nft >/dev/null 2>&1 && nft delete flowtable inet fw4 ft >/dev/null 2>&1 || :
+		return 0
+	fi
 	[ -f "$DISABLED_FLAG" ] && return 0
 	_fo="$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo 0)"
 	_fo_hw="$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null || echo 0)"
@@ -79,8 +99,8 @@ sync_mainline_flowtable() {
 			nft replace rule inet fw4 forward handle "$_hdl" meta l4proto \{ tcp, udp \} th dport != 53 th sport != 53 ct packets \>= 4 flow add @ft comment '"!u60: Direct WDI3 HW offload (IPAv6.0+WDI3)"' 2>/dev/null || :
 		fi
 	fi
-	mkdir -p /tmp/run 2>/dev/null || :
-	: > /tmp/run/u60-ipa-ft.synced
+	mkdir -p "$RUN_DIR" 2>/dev/null || :
+	: > "$RUN_DIR/u60-ipa-ft.synced"
 }
 
 print_mainline_status() {
@@ -88,7 +108,7 @@ print_mainline_status() {
 	_err="${2:-}"
 	_en="true"
 	[ -f "$DISABLED_FLAG" ] && _en="false"
-	if [ "$_en" = "true" ] && [ ! -f /tmp/run/u60-ipa-ft.synced ]; then
+	if [ "$_en" = "true" ] && [ ! -f "$RUN_DIR/u60-ipa-ft.synced" ] && ! is_eth_bridge_active; then
 		sync_mainline_flowtable
 	fi
 	_fo="$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null || echo 0)"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-u60-kmod-ctl: Universal 5.15-Baseline Kernel Module Unlock & Safe Loader for U60 Pro (MU5250)
+u60-kmod-ctl: Universal 5.15-Baseline Kernel Module Unlock & Safe Loader for ZTE U60 Pro (MU5250)
 
 Capabilities:
   - `status [--json]` : Inspect active slot, live/on-disk sig_enforce, AVB_LE v3 signature,
@@ -44,6 +44,7 @@ BOOT_CACHE_JSON = "/tmp/u60-kmod-bootcache.json"
 SDK_EXPORT_TAR = "/tmp/u60pro-kmod-sdk.tar.gz"
 ENABLED_FLAG = os.path.join(STATE_DIR, "kmods.enabled")
 BBR_DISABLED_FLAG = os.path.join(STATE_DIR, "bbr.disabled")
+BBR_ENABLED_FLAG = os.path.join(STATE_DIR, "bbr.enabled")
 DISABLED_KMODS_JSON = os.path.join(STATE_DIR, "kmods-disabled.json")
 
 PROTECTED_STOCK_MODULES = {
@@ -1038,8 +1039,16 @@ def get_loaded_modules() -> set:
     return loaded
 
 
-def apply_bbr_sysctl() -> bool:
+def is_bbr_configured(uname_r: str = None) -> bool:
     if os.path.exists(BBR_DISABLED_FLAG):
+        return False
+    if is_mainline_kernel(uname_r or os.uname().release):
+        return os.path.exists(BBR_ENABLED_FLAG)
+    return True
+
+
+def apply_bbr_sysctl(force: bool = False) -> bool:
+    if not force and not is_bbr_configured():
         return False
     avail = read_text_first("/proc/sys/net/ipv4/tcp_available_congestion_control", "")
     if "bbr" not in avail.split():
@@ -1583,7 +1592,7 @@ def cmd_full_status() -> dict:
             (b_info["sig_enforce_val"] == 0) != live_unlocked
             or uname_r != b_info["uts_release"]
         ),
-        "bbr_enabled": (not os.path.exists(BBR_DISABLED_FLAG)),
+        "bbr_enabled": is_bbr_configured(uname_r),
         "bbr_active": (cur_cc == "bbr"),
         "available_cc": avail_cc,
         "tcp_congestion_control": cur_cc,
@@ -1602,14 +1611,18 @@ def cmd_set_bbr(enable_flag: str) -> dict:
     if en:
         if os.path.exists(BBR_DISABLED_FLAG):
             os.unlink(BBR_DISABLED_FLAG)
+        with open(BBR_ENABLED_FLAG, "w") as f:
+            f.write("1\n")
         disabled_set = get_disabled_kmods()
         if "tcp_bbr.ko" in disabled_set:
             disabled_set.discard("tcp_bbr.ko")
             save_disabled_kmods(disabled_set)
         if get_live_sig_enforce_state()[1]:
             cmd_load()
-        apply_bbr_sysctl()
+        apply_bbr_sysctl(force=True)
     else:
+        if os.path.exists(BBR_ENABLED_FLAG):
+            os.unlink(BBR_ENABLED_FLAG)
         with open(BBR_DISABLED_FLAG, "w") as f:
             f.write("1\n")
         avail = read_text_first("/proc/sys/net/ipv4/tcp_available_congestion_control", "").split()
@@ -1619,7 +1632,7 @@ def cmd_set_bbr(enable_flag: str) -> dict:
 
     return {
         "ok": True,
-        "bbr_enabled": (not os.path.exists(BBR_DISABLED_FLAG)),
+        "bbr_enabled": is_bbr_configured(),
         "tcp_congestion_control": read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", ""),
         "default_qdisc": read_text_first("/proc/sys/net/core/default_qdisc", ""),
     }
@@ -1684,7 +1697,7 @@ def cmd_install_ko(src_path: str, orig_name: str = "") -> dict:
             norm_mod = (mod_name or safe_name[:-3]).replace("-", "_")
 
         if norm_mod in PROTECTED_STOCK_MODULES:
-            raise RuntimeError(f"禁止覆盖核心硬件驱动模块: {norm_mod}")
+            raise RuntimeError(f"禁止覆盖高通/中兴核心硬件驱动模块: {norm_mod}")
 
         os.makedirs(USER_EXTRA_KMOD_DIR, exist_ok=True)
         dst_perm = os.path.join(USER_EXTRA_KMOD_DIR, safe_name)
@@ -1819,7 +1832,7 @@ def cmd_remove_ko(fname: str) -> dict:
 
 
 SDK_BUILD_SH = """#!/usr/bin/env bash
-# U60 Pro (MU5250 / SDX75 5.15-perf) Automated External .ko Module Builder
+# ZTE U60 Pro (MU5250 / SDX75 5.15-perf) Automated External .ko Module Builder
 # Usage (on Ubuntu/Debian Linux, WSL2, or Docker):
 #   ./build-kmod.sh /path/to/your-module-dir
 set -euo pipefail
@@ -1901,7 +1914,7 @@ SDK_EXAMPLE_C = """// SPDX-License-Identifier: GPL-2.0
 
 static int __init hello_u60_init(void)
 {
-    pr_info("u60_demo: Hello from custom external .ko on U60 Pro!\\n");
+    pr_info("u60_demo: Hello from custom external .ko on ZTE U60 Pro!\\n");
     return 0;
 }
 
@@ -1913,12 +1926,12 @@ static void __exit hello_u60_exit(void)
 module_init(hello_u60_init);
 module_exit(hello_u60_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Sample out-of-tree kernel module for U60 Pro");
+MODULE_DESCRIPTION("Sample out-of-tree kernel module for ZTE U60 Pro");
 """
 
 
 SDK_MAINLINE_BUILD_SH = """#!/usr/bin/env bash
-# U60 Pro (MU5250 / SDX75 Mainline Linux __VERMAGIC_REL__) Automated External .ko Builder
+# ZTE U60 Pro (MU5250 / SDX75 Mainline Linux __VERMAGIC_REL__) Automated External .ko Builder
 # Usage (on Ubuntu/Debian Linux, WSL2, or Docker):
 #   ./build-kmod.sh /path/to/your-module-dir
 set -euo pipefail

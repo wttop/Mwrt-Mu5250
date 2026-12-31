@@ -3125,6 +3125,7 @@ static int cmd_voice_nv(bool do_set, bool voice_enable) {
             if (nfv1 != 1) { changed = true; reboot_mpss = true; efs_write_1b_item(pSend, client_id, k_nr5g_voice_paths[1], want_nfv); }
         } else {
             if (nfv0 > 0)  { changed = true; reboot_mpss = true; efs_write_1b_item(pSend, client_id, k_nr5g_voice_paths[0], 0); }
+            if (nfv1 > 0)  { changed = true; reboot_mpss = true; efs_write_1b_item(pSend, client_id, k_nr5g_voice_paths[1], 0); }
         }
 
         /* Clear/restore bit 0 (CM_CALL_TYPE_VOICE) in Legacy NV 5280 (NV_DISABLE_CM_CALL_TYPE_I) */
@@ -3277,6 +3278,28 @@ static int cmd_voice_nv(bool do_set, bool voice_enable) {
                     if (!efs_write_blob(pSend, client_id, "/nv/item_files/ims/IMSVoiceDynamicConfig", v0, 1024)) ok = false;
                 }
                 fclose(vfp);
+            }
+            FILE *comfp = fopen("/data/openwrt-custom/state/ims_bak/qp_ims_common_config.bak", "rb");
+            if (comfp) {
+                uint8_t combak[1024];
+                if (fread(combak, 1, 1024, comfp) == 1024 && ncom0 == 1024 && memcmp(com0, combak, 1024) != 0) {
+                    memcpy(com0, combak, 1024);
+                    changed = true;
+                    reboot_mpss = true;
+                    if (!efs_write_blob(pSend, client_id, k_ims_com_sub0, com0, 1024)) ok = false;
+                }
+                fclose(comfp);
+            }
+            FILE *rcffp = fopen("/data/openwrt-custom/state/ims_bak/RegistrationConfiguration.bak", "rb");
+            if (rcffp) {
+                uint8_t rcfbak[1024];
+                if (fread(rcfbak, 1, 1024, rcffp) == 1024 && nrcf0 == 1024 && memcmp(rcf0, rcfbak, 1024) != 0) {
+                    memcpy(rcf0, rcfbak, 1024);
+                    changed = true;
+                    reboot_mpss = true;
+                    if (!efs_write_blob(pSend, client_id, k_ims_rcf_sub0, rcf0, 1024)) ok = false;
+                }
+                fclose(rcffp);
             }
         }
 

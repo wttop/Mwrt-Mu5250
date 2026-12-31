@@ -139,6 +139,7 @@ def main() -> None:
 
     # Validate the exact bytes before opening an existing release for writing.
     bootctl = read_boot_script("u60-bootctl")
+    uninstall_sh = read_boot_script("u60-uninstall")
     decide = read_boot_script("decide-boot.sh")
     wrapper = read_boot_script("rc.common.wrapper")
     inst_tpl = read_boot_script("u60-install.sh.in").decode("utf-8")
@@ -269,7 +270,12 @@ def main() -> None:
                     emitted.add(arc)
 
                 # 4. Top-level Dual-Slot & Fastboot tools + signed Mwrt 7.3.9 boot.img
+                if "rootfs/usr/sbin/u60-uninstall" not in emitted:
+                    ensure_parents(tf, "rootfs/usr/sbin/u60-uninstall")
+                    add_bytes(tf, "rootfs/usr/sbin/u60-uninstall", uninstall_sh, 0o755)
+                    emitted.add("rootfs/usr/sbin/u60-uninstall")
                 add_bytes(tf, "bin/u60-bootctl", bootctl, 0o755)
+                add_bytes(tf, "bin/u60-uninstall", uninstall_sh, 0o755)
                 for top_arc, top_bp in (
                     ("bin/unshare", BIN_DIR / "unshare"),
                     ("bin/u60-bootsplash", BIN_DIR / "u60-bootsplash"),

@@ -882,7 +882,7 @@ if [ -d /etc/u60-owrt-override ]; then
     klog "Applied RAM userspace overrides from /etc/u60-owrt-override into $OWRT_RUN_ROOT"
 fi
 
-# Ensure A/B slot-aware u60-bootctl is available at /usr/bin/u60-bootctl & /usr/sbin/u60-bootctl
+# Ensure A/B slot-aware u60-bootctl & u60-uninstall are available in /usr/bin & /usr/sbin
 for _bctl_src in "$CUSTOM_BASE/bin/u60-bootctl" /usr/bin/u60-bootctl; do
     if [ -x "$_bctl_src" ]; then
         if ! cmp -s "$_bctl_src" "$OWRT_RUN_ROOT/usr/bin/u60-bootctl" 2>/dev/null; then
@@ -893,6 +893,12 @@ for _bctl_src in "$CUSTOM_BASE/bin/u60-bootctl" /usr/bin/u60-bootctl; do
         break
     fi
 done
+if [ -x "$CUSTOM_BASE/bin/u60-uninstall" ]; then
+    if ! cmp -s "$CUSTOM_BASE/bin/u60-uninstall" "$OWRT_RUN_ROOT/usr/sbin/u60-uninstall" 2>/dev/null; then
+        cp -pf "$CUSTOM_BASE/bin/u60-uninstall" "$OWRT_RUN_ROOT/usr/sbin/u60-uninstall" 2>/dev/null || true
+        chmod 0755 "$OWRT_RUN_ROOT/usr/sbin/u60-uninstall" 2>/dev/null || true
+    fi
+fi
 
 # Sync Dropbear host key & mainline test SSH key into overlay
 if [ -f "$STATE_DIR/dropbear_ed25519_host_key" ]; then

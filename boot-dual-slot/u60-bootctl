@@ -262,6 +262,7 @@ switch_to_slot_a_stock() {
 	# asynchronously on Stock Slot A boot by decide-boot.sh once remoteproc0 is running, avoiding
 	# 40-90s of synchronous QRTR/DCI timeouts before reboot!
 	# Ensure underlying Stock /etc/misc/wifi/WCNSS_qcom_cfg.ini has factory gIPAConfig=0x46d across A/B slots
+	# (overwrite in-place via cat to preserve existing SELinux security.selinux xattr)
 	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
 		for _wini in \
 			/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini \
@@ -269,7 +270,7 @@ switch_to_slot_a_stock() {
 			/proc/1/root/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini \
 			/proc/1/root/zteoverlay/etc-upper_b/misc/wifi/WCNSS_qcom_cfg.ini; do
 			if [ -f "$_wini" ] && grep -q '^gIPAConfig=0$' "$_wini" 2>/dev/null; then
-				cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "$_wini" 2>/dev/null || :
+				cat "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" > "$_wini" 2>/dev/null || :
 				chmod 0644 "$_wini" 2>/dev/null || :
 			fi
 		done
@@ -336,19 +337,30 @@ case "$cmd" in
 		echo "Rolled back $CUSTOM_BASE/current -> $prev_rf (reboot to activate)."
 		show_status
 		;;
+	uninstall)
+		shift
+		for _uninst in /usr/sbin/u60-uninstall "$CUSTOM_BASE/bin/u60-uninstall"; do
+			if [ -x "$_uninst" ]; then
+				exec "$_uninst" "$@"
+			fi
+		done
+		echo "Error: u60-uninstall not found at /usr/sbin/u60-uninstall or $CUSTOM_BASE/bin/u60-uninstall." >&2
+		exit 1
+		;;
 	uninstall-hook)
 		echo "stock" > "$MODE_FILE"
-		umount /usr/bin/zte_topsw_devui /etc/init.d/zte_topsw_devui /usr/ui/startdui.sh /usr/bin/mtdev2tuio.sh /etc/rc.local 2>/dev/null || :
+		umount /usr/bin/zte_topsw_devui /etc/init.d/zte_topsw_devui /usr/ui/startdui.sh /usr/bin/mtdev2tuio.sh /etc/rc.local /sbin/usb/compositions/usb_switch 2>/dev/null || :
 		if [ -f /etc/rc.common.stock ]; then
-			cp -pf /etc/rc.common.stock /etc/rc.common
+			mv -f /etc/rc.common.stock /etc/rc.common
+			chmod 0755 /etc/rc.common 2>/dev/null || :
 			sync
 			echo "Restored original /etc/rc.common from /etc/rc.common.stock."
 		else
-			echo "Note: run uninstall-hook from host namespace where /etc/rc.common.stock resides."
+			echo "Note: run 'u60-uninstall [--purge]' for complete A/B boot + zteoverlay + baseband restoration."
 		fi
 		;;
 	*)
-		echo "Usage: $0 {status|mwrt|stock|persistent|once|set-success|rollback|uninstall-hook}" >&2
+		echo "Usage: $0 {status|mwrt|stock|persistent|once|set-success|rollback|uninstall|uninstall-hook}" >&2
 		exit 2
 		;;
 esac

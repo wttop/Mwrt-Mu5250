@@ -6,10 +6,13 @@
  * Slot A pre-kernel GPIO 93 -> Fastboot anti-brick stub installer for U60 Pro (MU5250).
  *
  * Usage:
- *   u60-slot-a-fastboot-patch patch-slot-a <boot_a_dev> <backup_gz_path>
- *   u60-slot-a-fastboot-patch flash-boot   <signed_boot_img> <boot_b_dev>
- *   u60-slot-a-fastboot-patch restore-slot-a <backup_gz_path> <boot_a_dev>
- *   u60-slot-a-fastboot-patch test-patch   <in_boot_img> <out_boot_img>
+ *   u60-slot-a-fastboot-patch patch-slot-a   <boot_a_dev>     <backup_gz_path>
+ *   u60-slot-a-fastboot-patch unpatch-slot-a <boot_a_dev>     [unused]
+ *   u60-slot-a-fastboot-patch backup-boot    <boot_part_dev>  <backup_gz_path>
+ *   u60-slot-a-fastboot-patch flash-boot     <signed_boot_img> <boot_b_dev>
+ *   u60-slot-a-fastboot-patch restore-slot-a <backup_gz_path> <boot_part_dev>
+ *   u60-slot-a-fastboot-patch test-patch     <in_boot_img>    <out_boot_img>
+ *   u60-slot-a-fastboot-patch test-unpatch   <in_boot_img>    <out_boot_img>
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -492,18 +495,35 @@ static uint8_t *load_gzip_backup(const char *gz_path, size_t *out_len) {
     uint8_t *buf = (uint8_t *)malloc(MAX_BOOT_PART_BYTES);
     if (!buf) { close(pfd[0]); waitpid(pid, NULL, 0); return NULL; }
     size_t total = 0;
-    while (total < MAX_BOOT_PART_BYTES) {
-        ssize_t n = read(pfd[0], buf + total, MAX_BOOT_PART_BYTES - total);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            break;
+    bool overflow_nonzero = false;
+    for (;;) {
+        if (total < MAX_BOOT_PART_BYTES) {
+            ssize_t n = read(pfd[0], buf + total, MAX_BOOT_PART_BYTES - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+        } else {
+            /* Drain EOF cleanly so full 70 MiB partition gzip backups never hit SIGPIPE */
+            uint8_t drain[4096];
+            ssize_t n = read(pfd[0], drain, sizeof(drain));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            for (ssize_t i = 0; i < n; i++) {
+                if (drain[i] != 0) { overflow_nonzero = true; break; }
+            }
+            if (overflow_nonzero) break;
         }
-        total += (size_t)n;
     }
     close(pfd[0]);
     int st = 0;
     waitpid(pid, &st, 0);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || total < 8192) {
+    if (overflow_nonzero || !WIFEXITED(st) || WEXITSTATUS(st) != 0 || total < 8192) {
         free(buf);
         return NULL;
     }
@@ -633,12 +653,58 @@ static int patch_slot_a_buffer(uint8_t *img, size_t body_sz, size_t pgsz, size_t
     return 0;
 }
 
+/*
+ * Deterministically reverses patch_slot_a_buffer() if STUB_BODY is present:
+ * restores Image+4 `b primary_entry`, zeros the 556-byte stub in the inittext
+ * alignment padding, and recomputes the deterministic PKCS#1 v1.5 AVB_LE
+ * RSA-2048 signature (recovering bit-for-bit identical factory boot_a bytes).
+ */
+static int unpatch_slot_a_buffer(uint8_t *img, size_t body_sz, size_t pgsz, size_t ksz, bool *was_patched) {
+    *was_patched = false;
+    uint8_t *kimg = img + pgsz;
+    if (memcmp(kimg + 56, "ARM\x64", 4) != 0) return -2;
+
+    uint32_t code1 = get_le32(kimg + 4);
+    int64_t b_tgt = decode_b_target(4U, code1);
+    if (b_tgt <= 0 || (size_t)b_tgt >= ksz) return -3;
+    size_t target_off = (size_t)b_tgt;
+    size_t stub_total = sizeof(STUB_BODY) + 4U;
+
+    if (target_off + stub_total > ksz ||
+        memcmp(kimg + target_off, STUB_BODY, sizeof(STUB_BODY)) != 0) {
+        return 0; /* Already clean (no GPIO93 Fastboot stub installed) */
+    }
+
+    uint32_t tail_b = get_le32(kimg + target_off + sizeof(STUB_BODY));
+    int64_t orig_pe = decode_b_target(target_off + sizeof(STUB_BODY), tail_b);
+    if (orig_pe <= 0x10000LL || (size_t)orig_pe >= ksz) return -4;
+
+    int64_t orig_words = (orig_pe - 4LL) / 4LL;
+    if (orig_words < -(1LL << 25) || orig_words >= (1LL << 25)) return -4;
+    uint32_t orig_code1 = 0x14000000U | ((uint32_t)orig_words & 0x03ffffffU);
+
+    put_le32(kimg + 4, orig_code1);
+    memset(kimg + target_off, 0, stub_total);
+
+    uint8_t new_sig[256];
+    if (!rsa_sign_avble(img, body_sz, new_sig)) return -7;
+    memset(img + body_sz, 0, pgsz);
+    memcpy(img + body_sz, new_sig, 256);
+    *was_patched = true;
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "Usage: %s <patch-slot-a|flash-boot|restore-slot-a|test-patch> <arg1> <arg2>\n", argv[0]);
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <patch-slot-a|unpatch-slot-a|backup-boot|flash-boot|restore-slot-a|test-patch|test-unpatch> <arg1> [arg2]\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
+
+    if (strcmp(cmd, "unpatch-slot-a") != 0 && argc < 4) {
+        fprintf(stderr, "Usage: %s <patch-slot-a|unpatch-slot-a|backup-boot|flash-boot|restore-slot-a|test-patch|test-unpatch> <arg1> [arg2]\n", argv[0]);
+        return 1;
+    }
 
     if (strcmp(cmd, "test-patch") == 0) {
         int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
@@ -663,6 +729,116 @@ int main(int argc, char **argv) {
         hex_encode32(sha, shex);
         printf("{\"ok\":true,\"already\":%s,\"sha256\":\"%s\"}\n", already ? "true" : "false", shex);
         free(img);
+        return 0;
+    }
+
+    if (strcmp(cmd, "test-unpatch") == 0) {
+        int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 2;
+        uint8_t hdr[4096];
+        if (!read_exact(fd, hdr, sizeof(hdr))) { close(fd); return 3; }
+        size_t pgsz, ksz, body_sz, signed_sz;
+        if (!parse_boot_sizes(hdr, &pgsz, &ksz, &body_sz, &signed_sz)) { close(fd); return 4; }
+        uint8_t *img = (uint8_t *)malloc(signed_sz);
+        if (!img) { close(fd); return 5; }
+        if (!read_boot_image_fd(fd, img, body_sz, signed_sz)) { free(img); close(fd); return 6; }
+        close(fd);
+        if (!rsa_verify_avble(img, body_sz, img + body_sz)) { free(img); return 7; }
+        bool was_patched = false;
+        int rc = unpatch_slot_a_buffer(img, body_sz, pgsz, ksz, &was_patched);
+        if (rc != 0) { free(img); return 10 - rc; }
+        int ofd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (ofd < 0 || !write_exact(ofd, img, signed_sz)) { free(img); if (ofd >= 0) close(ofd); return 8; }
+        close(ofd);
+        uint8_t sha[32]; char shex[65];
+        sha256_mem(img, signed_sz, sha);
+        hex_encode32(sha, shex);
+        printf("{\"ok\":true,\"unpatched\":%s,\"sha256\":\"%s\"}\n", was_patched ? "true" : "false", shex);
+        free(img);
+        return 0;
+    }
+
+    if (strcmp(cmd, "unpatch-slot-a") == 0) {
+        const char *part_dev = argv[2];
+        int fd = open(part_dev, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { printf("{\"ok\":false,\"error\":\"open %s failed\"}\n", part_dev); return 1; }
+        uint8_t hdr[4096];
+        if (!read_exact(fd, hdr, sizeof(hdr))) { close(fd); printf("{\"ok\":false,\"error\":\"read header failed\"}\n"); return 1; }
+        size_t pgsz, ksz, body_sz, signed_sz;
+        if (!parse_boot_sizes(hdr, &pgsz, &ksz, &body_sz, &signed_sz)) {
+            close(fd);
+            printf("{\"ok\":false,\"error\":\"unsupported boot header\"}\n");
+            return 1;
+        }
+        uint8_t *img = (uint8_t *)malloc(signed_sz);
+        if (!img || !read_boot_image_fd(fd, img, body_sz, signed_sz)) {
+            free(img); close(fd);
+            printf("{\"ok\":false,\"error\":\"read boot image failed\"}\n");
+            return 1;
+        }
+        close(fd);
+        if (!rsa_verify_avble(img, body_sz, img + body_sz)) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"boot AVB_LE signature mismatch\"}\n");
+            return 1;
+        }
+        bool was_patched = false;
+        int rc = unpatch_slot_a_buffer(img, body_sz, pgsz, ksz, &was_patched);
+        if (rc != 0) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"unpatch failed\",\"rc\":%d}\n", rc);
+            return 1;
+        }
+        char shex[65];
+        if (!write_and_verify_partition(part_dev, img, signed_sz, shex)) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"write/verify boot partition failed\"}\n");
+            return 1;
+        }
+        free(img);
+        printf("{\"ok\":true,\"status\":\"%s\",\"sha256\":\"%s\"}\n",
+               was_patched ? "unpatched" : "already_clean", shex);
+        return 0;
+    }
+
+    if (strcmp(cmd, "backup-boot") == 0) {
+        const char *part_dev = argv[2];
+        const char *bak_gz = argv[3];
+        int fd = open(part_dev, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { printf("{\"ok\":false,\"error\":\"open %s failed\"}\n", part_dev); return 1; }
+        uint8_t hdr[4096];
+        if (!read_exact(fd, hdr, sizeof(hdr))) { close(fd); printf("{\"ok\":false,\"error\":\"read header failed\"}\n"); return 1; }
+        size_t pgsz, ksz, body_sz, signed_sz;
+        if (!parse_boot_sizes(hdr, &pgsz, &ksz, &body_sz, &signed_sz)) {
+            close(fd);
+            printf("{\"ok\":false,\"error\":\"unsupported boot header\"}\n");
+            return 1;
+        }
+        uint8_t *img = (uint8_t *)malloc(signed_sz);
+        if (!img || !read_boot_image_fd(fd, img, body_sz, signed_sz)) {
+            free(img); close(fd);
+            printf("{\"ok\":false,\"error\":\"read boot image failed\"}\n");
+            return 1;
+        }
+        close(fd);
+        if (!rsa_verify_avble(img, body_sz, img + body_sz)) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"AVB_LE signature check failed\"}\n");
+            return 1;
+        }
+        bool was_patched = false;
+        (void)unpatch_slot_a_buffer(img, body_sz, pgsz, ksz, &was_patched);
+        if (!save_gzip_backup(bak_gz, img, signed_sz)) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"failed to save gzip backup\"}\n");
+            return 1;
+        }
+        uint8_t sha[32]; char shex[65];
+        sha256_mem(img, signed_sz, sha);
+        hex_encode32(sha, shex);
+        free(img);
+        printf("{\"ok\":true,\"bytes\":%zu,\"unpatched\":%s,\"sha256\":\"%s\"}\n",
+               signed_sz, was_patched ? "true" : "false", shex);
         return 0;
     }
 
@@ -703,8 +879,16 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (already) {
+            /* If boot_a was already patched on an earlier run where backup was missing,
+             * still save a deterministically unpatched factory backup to bak_gz! */
+            if (access(bak_gz, R_OK) != 0) {
+                bool was_p = false;
+                if (unpatch_slot_a_buffer(orig_copy, body_sz, pgsz, ksz, &was_p) == 0 && was_p) {
+                    (void)save_gzip_backup(bak_gz, orig_copy, signed_sz);
+                }
+            }
             uint8_t sha[32]; char shex[65];
-            sha256_mem(img, signed_sz, sha);
+            sha256_mem(img, body_sz + pgsz, sha);
             hex_encode32(sha, shex);
             free(orig_copy); free(img);
             printf("{\"ok\":true,\"status\":\"already_patched\",\"sha256\":\"%s\"}\n", shex);
@@ -783,6 +967,19 @@ int main(int argc, char **argv) {
             printf("{\"ok\":false,\"error\":\"backup AVB_LE signature check failed\"}\n");
             return 1;
         }
+        for (size_t i = body_sz + 256U; i < signed_sz; i++) {
+            if (img[i] != 0) {
+                free(img);
+                printf("{\"ok\":false,\"error\":\"backup signature page has trailing non-zero bytes\"}\n");
+                return 1;
+            }
+        }
+        bool stripped_stub = false;
+        if (unpatch_slot_a_buffer(img, body_sz, pgsz, ksz, &stripped_stub) != 0) {
+            free(img);
+            printf("{\"ok\":false,\"error\":\"failed to strip pre-kernel stub from backup\"}\n");
+            return 1;
+        }
         char shex[65];
         if (!write_and_verify_partition(part_dev, img, signed_sz, shex)) {
             free(img);
@@ -790,7 +987,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         free(img);
-        printf("{\"ok\":true,\"restored\":true,\"sha256\":\"%s\"}\n", shex);
+        printf("{\"ok\":true,\"restored\":true,\"unpatched\":%s,\"sha256\":\"%s\"}\n",
+               stripped_stub ? "true" : "false", shex);
         return 0;
     }
 

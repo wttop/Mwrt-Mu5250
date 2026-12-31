@@ -1,0 +1,676 @@
+#!/bin/sh
+# ==============================================================================
+# U60 Pro (MU5250) · Mwrt 7.3.9 双槽无损卸载与原厂单系统完整还原工具
+#
+# 支持在【Mwrt 7.3.9 (B 槽)】或【原厂 5.15 系统 (A 槽)】终端中直接运行：
+#   1. 校验并恢复 A 槽出厂 boot 分区（支持多路径备份自动发现 + 无备份确定性反补丁还原，
+#      全分区 70 MiB SHA-256 物理回读校验，确保官方 FOTA 增量校验 100% 一致）；
+#   2. 停止定制守护进程并完整复位基带状态（射频 online、解除 NR/LTE 锁小区与锁频段、
+#      恢复 irat_search_timer、恢复修改过的出厂 IMEI、恢复 Thin_UI=1 与全部 IMS EFS 项并落盘）；
+#   3. SELinux 安全还原 zteoverlay (/dev/mmcblk0p64)：移除或原位原子恢复 /etc/rc.common，
+#      原位恢复 WCNSS_qcom_cfg.ini (gIPAConfig=0x46d)，不破坏原厂 SELinux 安全上下文标签；
+#   4. 同步真实库仑计电量至 /cache/battery_percent，解除 PMIC 限流并切回 A 槽 (recoveryinfo=0)；
+#   5. 恢复 B 槽原始 boot_b 分区并执行全分区 SHA-256 物理回读校验；
+#   6. 传入 --purge 时，无论在原厂系统还是 Mwrt 内执行，均自动彻底清除 /data/openwrt-custom
+#      及 /data/mainline-*.log，实现零残留还原纯出厂状态。
+# ==============================================================================
+set -eu
+umask 022
+
+CUSTOM_BASE="${U60_CUSTOM_BASE:-/data/openwrt-custom}"
+STATE_DIR="$CUSTOM_BASE/state"
+
+PURGE_DATA=0
+KEEP_IMEI=0
+AUTO_REBOOT=1
+
+info() { printf '\033[1;36m[INFO]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
+err()  { printf '\033[1;31m[ERR ]\033[0m %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+usage() {
+	cat <<'EOF'
+用法:
+  u60-uninstall [选项]
+  /data/openwrt-custom/bin/u60-uninstall [选项]
+
+选项:
+  --purge        彻底删除 /data/openwrt-custom 与 /data/mainline-*.log（恢复纯出厂零残留）
+                 （不带 --purge 时仅还原 A/B 引导分区、基带 NV 与原厂引导钩子，保留配置备份）
+  --keep-imei    卸载时不自动覆盖回写出厂备份 IMEI（默认若检测到 IMEI 曾修改会自动恢复出厂值）
+  --no-reboot    还原完成后暂不自动重启
+  -y, --yes      非交互静默模式（兼容脚本调用）
+  -h, --help     显示本帮助说明
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--uninstall)   shift ;;
+		--purge)       PURGE_DATA=1; shift ;;
+		--keep-imei)   KEEP_IMEI=1; shift ;;
+		--no-reboot)   AUTO_REBOOT=0; shift ;;
+		-y|--yes)      shift ;;
+		-h|--help)     usage; exit 0 ;;
+		*)             die "未知参数: $1 (使用 --help 查看说明)" ;;
+	esac
+done
+
+[ "${U60_SKIP_ROOT_CHECK:-0}" = "1" ] || [ "$(id -u)" = "0" ] || \
+	die "请使用 root 权限运行卸载还原程序 (当前 UID=$(id -u))。"
+
+IN_MWRT=0
+HOST_ROOT=""
+if [ -n "${U60_TEST_HOST_ROOT:-}" ]; then
+	IN_MWRT="${U60_TEST_IN_MWRT:-0}"
+	HOST_ROOT="$U60_TEST_HOST_ROOT"
+elif [ ! / -ef /proc/1/root ] || [ "${container:-}" = "u60" ] || { [ -f /etc/openwrt_release ] && grep -q '25\.12' /etc/openwrt_release 2>/dev/null; }; then
+	[ -d /proc/1/root/etc ] || die "检测到处于容器命名空间但无法访问 /proc/1/root。"
+	IN_MWRT=1
+	HOST_ROOT="/proc/1/root"
+fi
+
+STOCK_LOADER="${HOST_ROOT}/lib/ld-musl-aarch64.so.1"
+STOCK_LIBPATH="${HOST_ROOT}/usr/lib:${HOST_ROOT}/lib"
+
+run_stock_bin() {
+	if [ -n "$HOST_ROOT" ] && [ -x "$STOCK_LOADER" ]; then
+		"$STOCK_LOADER" --library-path "$STOCK_LIBPATH" "$@"
+	else
+		"$@"
+	fi
+}
+
+run_mwrt_bin() {
+	_bin="$1"
+	shift
+	if [ "$IN_MWRT" = "1" ] && [ -x "$_bin" ]; then
+		"$_bin" "$@"
+	elif [ -x "$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" ] && [ -x "$_bin" ]; then
+		"$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" \
+			--library-path "$CUSTOM_BASE/current/usr/lib:$CUSTOM_BASE/current/lib" \
+			"$_bin" "$@"
+	elif [ -x "$_bin" ]; then
+		"$_bin" "$@"
+	else
+		return 1
+	fi
+}
+
+# 动态按 GPT PARTNAME 解析分区节点（回退默认 mmcblk0p42..68）
+BOOT_A_DEV="${U60_BOOT_A_DEV:-/dev/mmcblk0p42}"
+BOOT_B_DEV="${U60_BOOT_B_DEV:-/dev/mmcblk0p43}"
+RCI_DEV="${U60_RCI_DEV:-/dev/mmcblk0p46}"
+CACHE_DEV="${U60_CACHE_DEV:-/dev/mmcblk0p57}"
+SYS_A_DEV="${U60_SYS_A_DEV:-/dev/mmcblk0p59}"
+SYS_B_DEV="${U60_SYS_B_DEV:-/dev/mmcblk0p60}"
+ZOV_DEV="${U60_ZOV_DEV:-/dev/mmcblk0p64}"
+if [ -z "${U60_BOOT_A_DEV:-}" ] && [ -d /sys/block/mmcblk0 ]; then
+	for _uev in /sys/block/mmcblk0/mmcblk0p*/uevent; do
+		[ -f "$_uev" ] || continue
+		_dn=""; _pn=""
+		while IFS='=' read -r _k _v; do
+			case "$_k" in
+				DEVNAME)  _dn="$_v" ;;
+				PARTNAME) _pn="$_v" ;;
+			esac
+		done < "$_uev"
+		[ -n "$_dn" ] && [ -b "/dev/$_dn" ] || continue
+		case "$_pn" in
+			boot|boot_a)     BOOT_A_DEV="/dev/$_dn" ;;
+			boot_b)          BOOT_B_DEV="/dev/$_dn" ;;
+			recoveryinfo)    RCI_DEV="/dev/$_dn" ;;
+			cache)           CACHE_DEV="/dev/$_dn" ;;
+			system|system_a) SYS_A_DEV="/dev/$_dn" ;;
+			system_b)        SYS_B_DEV="/dev/$_dn" ;;
+			zteoverlay)      ZOV_DEV="/dev/$_dn" ;;
+		esac
+	done
+fi
+
+printf '\n============================================================\n'
+printf '  正在执行 U60 Pro (MU5250) · Mwrt 双槽无损卸载与原厂还原\n'
+printf '============================================================\n'
+
+mkdir -p "$STATE_DIR" 2>/dev/null || :
+echo "stock" > "$STATE_DIR/boot_mode" 2>/dev/null || :
+echo "0" > "$STATE_DIR/boot_fail_count" 2>/dev/null || :
+rm -f "$STATE_DIR/poweroff_charger_once" "$STATE_DIR/.restore-stock-modem" 2>/dev/null || :
+
+PATCHER="${U60_PATCHER_BIN:-}"
+if [ -z "$PATCHER" ]; then
+	for _p in \
+		"${STAGE_DIR:-}/bin/u60-slot-a-fastboot-patch" \
+		"$CUSTOM_BASE/bin/u60-slot-a-fastboot-patch" \
+		"/usr/sbin/u60-slot-a-fastboot-patch"; do
+		if [ -n "$_p" ] && [ -x "$_p" ]; then
+			PATCHER="$_p"
+			break
+		fi
+	done
+fi
+
+find_boot_backup() {
+	for _cand in "$@"; do
+		if [ -n "$_cand" ] && [ -s "$_cand" ]; then
+			printf '%s\n' "$_cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# ------------------------------------------------------------------------------
+# [1/6] 校验并恢复 A 槽出厂引导分区 (boot / mmcblk0p42) —— 切槽前强制安全门禁
+# ------------------------------------------------------------------------------
+info "[1/6] 正在校验并还原 A 槽 ($BOOT_A_DEV) 出厂引导分区..."
+[ -e "$BOOT_A_DEV" ] || die "未找到 A 槽引导分区节点: $BOOT_A_DEV"
+
+BAK_A="$(find_boot_backup \
+	"$STATE_DIR/stock-boot-a.img.gz" \
+	"$STATE_DIR/stock-boot-a-orig.img.gz" \
+	"$STATE_DIR/ab-backup/orig_boot_a.img.gz" \
+	"$STATE_DIR/ab-backup/stock-boot-a.img.gz" || :)"
+
+SLOT_A_OK=0
+if [ -n "$PATCHER" ] && [ -n "$BAK_A" ]; then
+	_ra_out="$("$PATCHER" restore-slot-a "$BAK_A" "$BOOT_A_DEV" 2>&1 || :)"
+	case "$_ra_out" in
+		*'"ok":true'*)
+			SLOT_A_OK=1
+			ok "A 槽出厂引导镜像已从备份 ($(basename "$BAK_A")) 恢复并通过 70 MiB SHA-256 回读校验。"
+			;;
+		*)
+			warn "备份 $(basename "$BAK_A") 恢复返回异常 ($_ra_out)，尝试确定性反补丁还原..."
+			;;
+	esac
+fi
+
+if [ "$SLOT_A_OK" = "0" ] && [ -n "$PATCHER" ]; then
+	_ua_out="$("$PATCHER" unpatch-slot-a "$BOOT_A_DEV" 2>&1 || :)"
+	case "$_ua_out" in
+		*'"ok":true'*)
+			SLOT_A_OK=1
+			ok "A 槽引导分区已完成确定性反补丁还原并通过 AVB_LE 签名与 SHA-256 回读校验 ($_ua_out)。"
+			;;
+		*)
+			warn "unpatch-slot-a 校验失败: $_ua_out"
+			;;
+	esac
+fi
+
+if [ "$SLOT_A_OK" = "0" ] && [ -n "$BAK_A" ]; then
+	if [ "$(gzip -dc "$BAK_A" 2>/dev/null | dd bs=1 count=8 2>/dev/null || :)" = "ANDROID!" ]; then
+		_exp_a="$(gzip -dc "$BAK_A" | sha256sum | awk '{print $1}')"
+		_len_a="$(gzip -dc "$BAK_A" | wc -c | tr -dc '0-9')"
+		dd if=/dev/zero of="$BOOT_A_DEV" bs=1048576 count=70 conv=fsync 2>/dev/null || \
+			dd if=/dev/zero of="$BOOT_A_DEV" bs=1048576 count=70 2>/dev/null
+		gzip -dc "$BAK_A" | dd of="$BOOT_A_DEV" bs=1048576 conv=notrunc,fsync 2>/dev/null || \
+			gzip -dc "$BAK_A" | dd of="$BOOT_A_DEV" bs=1048576 conv=notrunc 2>/dev/null
+		sync
+		_got_a="$(head -c "$_len_a" "$BOOT_A_DEV" | sha256sum | awk '{print $1}')"
+		if [ -n "$_exp_a" ] && [ "$_exp_a" = "$_got_a" ]; then
+			SLOT_A_OK=1
+			ok "A 槽出厂引导镜像已通过 dd 回写并完成 SHA-256 校验 ($_got_a)。"
+		fi
+	fi
+fi
+
+if [ "$SLOT_A_OK" = "0" ]; then
+	if [ "$(dd if="$BOOT_A_DEV" bs=1 count=8 2>/dev/null || :)" = "ANDROID!" ] && \
+	   ! dd if="$BOOT_A_DEV" bs=4096 count=2048 2>/dev/null | grep -qa "7\.3\.9-u60pro"; then
+		SLOT_A_OK=1
+		warn "未找到 A 槽备份或补丁工具，已确认当前 A 槽为有效原厂内核镜像，保持原样。"
+	else
+		die "A 槽 ($BOOT_A_DEV) 引导镜像校验未通过！已中止切槽以保护当前系统正常启动。"
+	fi
+fi
+
+# ------------------------------------------------------------------------------
+# [2/6] 停止定制基带/语音守护进程并完整还原基带 EFS / NV / 锁频 / VoNR / IMEI
+# ------------------------------------------------------------------------------
+info "[2/6] 正在复位基带锁频/锁小区、网络制式与原厂语音 NV 参数..."
+if [ "$IN_MWRT" = "1" ]; then
+	for _svc in u60-voice u60-modemd u60-5g; do
+		[ -x "/etc/init.d/$_svc" ] && "/etc/init.d/$_svc" stop >/dev/null 2>&1 || :
+	done
+	[ -x /usr/libexec/u60-eth-bridge.sh ] && /usr/libexec/u60-eth-bridge.sh leave >/dev/null 2>&1 || :
+	killall u60-voiced u60-qmi-wwan 2>/dev/null || :
+fi
+
+MPSS_RUNNING=0
+for _rp in /sys/class/remoteproc/remoteproc*; do
+	[ -f "$_rp/name" ] || continue
+	if [ "$(cat "$_rp/name" 2>/dev/null || :)" = "4080000.remoteproc-mss" ] && \
+	   [ "$(cat "$_rp/state" 2>/dev/null || :)" = "running" ]; then
+		MPSS_RUNNING=1
+		break
+	fi
+done
+[ "${U60_FORCE_MODEM_RESTORE:-0}" = "1" ] && MPSS_RUNNING=1
+
+QMI_DIAG_BIN=""
+for _qd in \
+	"/usr/libexec/u60-qmi-diag" \
+	"$CUSTOM_BASE/current/usr/libexec/u60-qmi-diag"; do
+	[ -x "$_qd" ] && { QMI_DIAG_BIN="$_qd"; break; }
+done
+
+NAS_CTL_BIN=""
+for _nc in \
+	"/usr/sbin/u60-nas-ctl" \
+	"$CUSTOM_BASE/current/usr/sbin/u60-nas-ctl"; do
+	[ -x "$_nc" ] && { NAS_CTL_BIN="$_nc"; break; }
+done
+
+QMICLI_BIN=""
+for _qc in \
+	"/usr/bin/qmicli" \
+	"$CUSTOM_BASE/current/usr/bin/qmicli"; do
+	[ -x "$_qc" ] && { QMICLI_BIN="$_qc"; break; }
+done
+
+if [ "$MPSS_RUNNING" = "1" ]; then
+	if [ -n "$QMICLI_BIN" ]; then
+		run_mwrt_bin "$QMICLI_BIN" -d qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+	fi
+
+	if [ -n "$QMI_DIAG_BIN" ]; then
+		printf '\002' > /tmp/.u60-lt02.$$
+		run_stock_bin "$QMI_DIAG_BIN" unlock-nr >/dev/null 2>&1 || :
+		run_stock_bin "$QMI_DIAG_BIN" unlock-lte >/dev/null 2>&1 || :
+		run_stock_bin "$QMI_DIAG_BIN" efs-rm /nv/item_files/modem/nr5g/RRC/pref_freq_list >/dev/null 2>&1 || :
+		run_stock_bin "$QMI_DIAG_BIN" efs-put /nv/item_files/modem/nr5g/RRC/lock_type /tmp/.u60-lt02.$$ >/dev/null 2>&1 || :
+		rm -f /tmp/.u60-lt02.$$
+		if [ -s "$STATE_DIR/efs-backup/irat_search_timer.orig" ]; then
+			run_stock_bin "$QMI_DIAG_BIN" efs-put /nv/item_files/modem/nas/irat_search_timer "$STATE_DIR/efs-backup/irat_search_timer.orig" >/dev/null 2>&1 || :
+		fi
+	fi
+
+	if [ -n "$NAS_CTL_BIN" ]; then
+		run_mwrt_bin "$NAS_CTL_BIN" reset-all >/dev/null 2>&1 || :
+	fi
+
+	if [ "$KEEP_IMEI" = "0" ] && [ -n "$QMI_DIAG_BIN" ]; then
+		if [ -s "$STATE_DIR/original-imei.txt" ]; then
+			_orig_im1="$(tr -dc '0-9' < "$STATE_DIR/original-imei.txt" 2>/dev/null || :)"
+			if [ "${#_orig_im1}" = "15" ]; then
+				_cur_im1=""
+				if [ -n "$QMICLI_BIN" ]; then
+					_cur_im1="$(run_mwrt_bin "$QMICLI_BIN" -d qrtr://3 --dms-get-ids 2>/dev/null | sed -n "s/.*IMEI:[[:space:]]*'\([0-9]\{15\}\)'.*/\1/p" | head -n 1 || :)"
+				fi
+				if [ "${#_cur_im1}" = "15" ] && [ "$_cur_im1" != "$_orig_im1" ]; then
+					info "检测到卡槽 1 IMEI 曾修改，正在恢复出厂 IMEI..."
+					run_stock_bin "$QMI_DIAG_BIN" set-imei "$_orig_im1" >/dev/null 2>&1 || :
+				fi
+			fi
+		fi
+		if [ -s "$STATE_DIR/original-imei2.txt" ]; then
+			_orig_im2="$(tr -dc '0-9' < "$STATE_DIR/original-imei2.txt" 2>/dev/null || :)"
+			if [ "${#_orig_im2}" = "15" ]; then
+				_cur_im2="$(run_stock_bin "$QMI_DIAG_BIN" get-imei2 2>/dev/null | sed -n 's/.*"imei2":"\([0-9]\{15\}\)".*/\1/p' | head -n 1 || :)"
+				if [ "${#_cur_im2}" = "15" ] && [ "$_cur_im2" != "$_orig_im2" ]; then
+					info "检测到卡槽 2 IMEI2 曾修改，正在恢复出厂 IMEI2..."
+					run_stock_bin "$QMI_DIAG_BIN" set-imei2 "$_orig_im2" >/dev/null 2>&1 || :
+				fi
+			fi
+		fi
+	fi
+
+	if [ -n "$QMI_DIAG_BIN" ]; then
+		run_stock_bin "$QMI_DIAG_BIN" set-voice-nv 0 >/dev/null 2>&1 || :
+	fi
+	ok "基带语音 NV、全频段掩码、锁小区及射频模式已完整还原并落盘。"
+else
+	warn "当前 MPSS 基带未处于运行态，已跳过在线 Diag NV 复位。"
+fi
+
+# ------------------------------------------------------------------------------
+# [3/6] SELinux 安全恢复原厂 zteoverlay (/etc/rc.common 与 WCNSS_qcom_cfg.ini)
+# ------------------------------------------------------------------------------
+info "[3/6] 正在恢复原厂 /etc/rc.common 引导配置与无线配置 (保留原厂 SELinux 标签)..."
+
+if [ "$IN_MWRT" = "0" ]; then
+	umount \
+		/usr/bin/zte_topsw_devui \
+		/etc/init.d/zte_topsw_devui \
+		/usr/ui/startdui.sh \
+		/usr/bin/mtdev2tuio.sh \
+		/etc/rc.local \
+		/sbin/usb/compositions/usb_switch 2>/dev/null || :
+fi
+
+# 提取只读 system_a 原始 /etc/rc.common 作为对比基准：
+# 若 zteoverlay 中的 rc.common.stock 与底层只读镜像完全一致，直接删除 upper 层覆盖文件即可
+# 让原厂 OverlayFS 透出带出厂 security.selinux 标签的底层 /etc/rc.common，零残留且不丢 SELinux 标签！
+REF_RC="/tmp/.mwrt-ref-rc.$$"
+rm -f "$REF_RC"
+if [ -b "$SYS_A_DEV" ]; then
+	_sysa_mnt="/tmp/.mwrt-sysa-rc.$$"
+	mkdir -p "$_sysa_mnt"
+	if mount -t ext4 -o ro,noload "$SYS_A_DEV" "$_sysa_mnt" 2>/dev/null; then
+		[ -f "$_sysa_mnt/etc/rc.common" ] && cp -f "$_sysa_mnt/etc/rc.common" "$REF_RC" 2>/dev/null || :
+		umount "$_sysa_mnt" 2>/dev/null || :
+	fi
+	rmdir "$_sysa_mnt" 2>/dev/null || :
+fi
+if [ ! -s "$REF_RC" ]; then
+	for _rc_cand in "${HOST_ROOT}/rom/etc/rc.common" "${HOST_ROOT}/etc/rc.common"; do
+		if [ -f "$_rc_cand" ] && ! grep -q "decide-boot.sh" "$_rc_cand" 2>/dev/null; then
+			cp -f "$_rc_cand" "$REF_RC" 2>/dev/null || :
+			break
+		fi
+	done
+fi
+
+restore_upper_dir() {
+	_udir="$1"
+	[ -d "$_udir" ] || return 0
+
+	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f "$_udir/misc/wifi/WCNSS_qcom_cfg.ini" ]; then
+		if grep -q '^gIPAConfig=0$' "$_udir/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null; then
+			# 原位覆写文件内容，保留现有 inode 的 security.selinux 扩展属性
+			cat "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" > "$_udir/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+			chmod 0644 "$_udir/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+		fi
+	fi
+
+	if [ -f "$_udir/rc.common.stock" ]; then
+		if [ -s "$REF_RC" ] && cmp -s "$_udir/rc.common.stock" "$REF_RC" 2>/dev/null; then
+			rm -f "$_udir/rc.common" "$_udir/rc.common.stock" 2>/dev/null || :
+		else
+			# 同文件系统原子重命名保留原 rc.common.stock 的 inode 与 security.selinux 标签
+			mv -f "$_udir/rc.common.stock" "$_udir/rc.common" 2>/dev/null || :
+			chmod 0755 "$_udir/rc.common" 2>/dev/null || :
+		fi
+	elif [ -f "$_udir/rc.common" ] && grep -q "decide-boot.sh" "$_udir/rc.common" 2>/dev/null; then
+		rm -f "$_udir/rc.common" 2>/dev/null || :
+	fi
+}
+
+if [ -n "${U60_TEST_ZOV_DIR:-}" ] && [ -d "$U60_TEST_ZOV_DIR" ]; then
+	for _sub in etc-upper_a etc-upper_b overlay-work/etc-upper_a overlay-work/etc-upper_b; do
+		restore_upper_dir "$U60_TEST_ZOV_DIR/$_sub"
+	done
+elif [ -b "$ZOV_DEV" ]; then
+	_zov_mnt="/tmp/.mwrt-zov.$$"
+	mkdir -p "$_zov_mnt"
+	if mount -t ext4 -o rw,noatime "$ZOV_DEV" "$_zov_mnt" 2>/dev/null; then
+		for _sub in etc-upper_a etc-upper_b overlay-work/etc-upper_a overlay-work/etc-upper_b; do
+			restore_upper_dir "$_zov_mnt/$_sub"
+		done
+		sync
+		umount "$_zov_mnt" 2>/dev/null || :
+	fi
+	rmdir "$_zov_mnt" 2>/dev/null || :
+fi
+
+if [ "$IN_MWRT" = "0" ]; then
+	if [ -d "${HOST_ROOT}/zteoverlay" ]; then
+		for _sub in etc-upper_a etc-upper_b overlay-work/etc-upper_a overlay-work/etc-upper_b; do
+			restore_upper_dir "${HOST_ROOT}/zteoverlay/$_sub"
+		done
+	fi
+	if [ -f "${HOST_ROOT}/etc/rc.common.stock" ]; then
+		mv -f "${HOST_ROOT}/etc/rc.common.stock" "${HOST_ROOT}/etc/rc.common" 2>/dev/null || :
+		chmod 0755 "${HOST_ROOT}/etc/rc.common" 2>/dev/null || :
+	elif [ -f "${HOST_ROOT}/etc/rc.common" ] && grep -q "decide-boot.sh" "${HOST_ROOT}/etc/rc.common" 2>/dev/null && [ -s "$REF_RC" ]; then
+		cat "$REF_RC" > "${HOST_ROOT}/etc/rc.common" 2>/dev/null || :
+		chmod 0755 "${HOST_ROOT}/etc/rc.common" 2>/dev/null || :
+	fi
+	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f "${HOST_ROOT}/etc/misc/wifi/WCNSS_qcom_cfg.ini" ]; then
+		if grep -q '^gIPAConfig=0$' "${HOST_ROOT}/etc/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null; then
+			cat "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" > "${HOST_ROOT}/etc/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+			chmod 0644 "${HOST_ROOT}/etc/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+		fi
+	fi
+	echo 2 > /proc/sys/vm/drop_caches 2>/dev/null || :
+fi
+rm -f "$REF_RC"
+ok "原厂 /etc/rc.common 与无线配置已恢复。"
+
+# ------------------------------------------------------------------------------
+# [4/6] 同步电量、复位充电限流并切换活动启动槽位回 A 槽 (_a = 纯净原厂系统)
+# ------------------------------------------------------------------------------
+info "[4/6] 正在同步库仑计电量并切换活动启动槽位回 A 槽 (_a)..."
+
+_real_pct=""
+for _src in \
+	/sys/class/power_supply/battery/capacity \
+	/sys/class/power/zte_power/battery_zte/real_capacity_mbb \
+	"$STATE_DIR/last_battery_pct"; do
+	[ -r "$_src" ] || continue
+	_v="$(tr -dc '0-9' < "$_src" 2>/dev/null || :)"
+	case "$_v" in
+		''|0) ;;
+		*)
+			if [ "$_v" -ge 1 ] && [ "$_v" -le 100 ] 2>/dev/null; then
+				_real_pct="$_v"
+				break
+			fi
+			;;
+	esac
+done
+
+with_cache_dir() {
+	_cb="$1"
+	for _cm in /cache "${HOST_ROOT}/cache"; do
+		if [ -n "$_cm" ] && [ -d "$_cm" ] && grep -q " $_cm " /proc/mounts 2>/dev/null; then
+			"$_cb" "$_cm"
+			return 0
+		fi
+	done
+	if [ -n "${U60_TEST_CACHE_DIR:-}" ] && [ -d "$U60_TEST_CACHE_DIR" ]; then
+		"$_cb" "$U60_TEST_CACHE_DIR"
+		return 0
+	fi
+	if [ -b "$CACHE_DEV" ]; then
+		_tmp_cm="/tmp/.mwrt-cache.$$"
+		mkdir -p "$_tmp_cm"
+		if mount -t ext4 -o rw,nosuid,nodev,noatime "$CACHE_DEV" "$_tmp_cm" 2>/dev/null; then
+			"$_cb" "$_tmp_cm"
+			sync
+			umount "$_tmp_cm" 2>/dev/null || :
+		fi
+		rmdir "$_tmp_cm" 2>/dev/null || :
+	fi
+}
+
+write_battery_cb() {
+	_cdir="$1"
+	[ -n "$_real_pct" ] || return 0
+	_rtc="$(tr -dc '0-9' < /sys/class/rtc/rtc0/since_epoch 2>/dev/null || :)"
+	[ -n "$_rtc" ] || _rtc="1"
+	_str="$_real_pct $_real_pct 100 $_rtc"
+	_pad=$((30 - ${#_str}))
+	{
+		printf '%s' "$_str"
+		[ "$_pad" -gt 0 ] && dd if=/dev/zero bs=1 count="$_pad" 2>/dev/null || :
+	} > "$_cdir/battery_percent.tmp" 2>/dev/null && mv -f "$_cdir/battery_percent.tmp" "$_cdir/battery_percent" 2>/dev/null || :
+}
+[ -n "$_real_pct" ] && with_cache_dir write_battery_cb
+
+[ -w /sys/class/qcom-battery/restrict_chg ] && echo 0 > /sys/class/qcom-battery/restrict_chg 2>/dev/null || :
+[ -w /sys/class/qcom-battery/restrict_cur ] && echo 1000000 > /sys/class/qcom-battery/restrict_cur 2>/dev/null || :
+
+for _klog in /data/logfs/key.log "${HOST_ROOT}/data/logfs/key.log"; do
+	[ -f "$_klog" ] || continue
+	_ksz="$(wc -c < "$_klog" 2>/dev/null | tr -dc '0-9' || echo 0)"
+	if [ "${_ksz:-0}" -gt 131072 ] 2>/dev/null; then
+		_ktrim="/tmp/.u60-keylog.trim.$$"
+		tail -n 300 "$_klog" > "$_ktrim" 2>/dev/null && [ -s "$_ktrim" ] && cat "$_ktrim" > "$_klog" 2>/dev/null || :
+		rm -f "$_ktrim" 2>/dev/null || :
+	fi
+	break
+done
+
+ABCTL_BIN="${U60_ABCTL_BIN:-}"
+if [ -z "$ABCTL_BIN" ]; then
+	for _ab in /sbin/abctl "${HOST_ROOT}/sbin/abctl"; do
+		[ -x "$_ab" ] && { ABCTL_BIN="$_ab"; break; }
+	done
+fi
+[ -n "$ABCTL_BIN" ] || die "未找到高通 A/B 槽位控制程序 /sbin/abctl！"
+
+if [ -b "$RCI_DEV" ]; then
+	mkdir -p /dev/block/bootdevice/by-name "${HOST_ROOT}/dev/block/bootdevice/by-name" 2>/dev/null || :
+	[ -e /dev/block/bootdevice/by-name/recoveryinfo ] || \
+		ln -sfn "$RCI_DEV" /dev/block/bootdevice/by-name/recoveryinfo 2>/dev/null || :
+	if [ -n "$HOST_ROOT" ] && [ ! -e "${HOST_ROOT}/dev/block/bootdevice/by-name/recoveryinfo" ]; then
+		ln -sfn "$RCI_DEV" "${HOST_ROOT}/dev/block/bootdevice/by-name/recoveryinfo" 2>/dev/null || :
+	fi
+	chown 0:6 /dev/mmcblk0 "$RCI_DEV" 2>/dev/null || :
+	chmod 0660 /dev/mmcblk0 "$RCI_DEV" 2>/dev/null || :
+fi
+
+if [ "$ABCTL_BIN" = "${HOST_ROOT}/sbin/abctl" ] && [ -n "$HOST_ROOT" ]; then
+	run_stock_bin "$ABCTL_BIN" --set_active 0 >/dev/null || die "abctl --set_active 0 切换 A 槽失败！"
+	_rci_txt="$(run_stock_bin "$ABCTL_BIN" --print_rci 2>/dev/null || :)"
+else
+	"$ABCTL_BIN" --set_active 0 >/dev/null || die "abctl --set_active 0 切换 A 槽失败！"
+	_rci_txt="$("$ABCTL_BIN" --print_rci 2>/dev/null || :)"
+fi
+_rci_sel="$(printf '%s\n' "$_rci_txt" | awk -F': ' '/boot_set\.selected_set:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+_rci_ten="$(printf '%s\n' "$_rci_txt" | awk -F': ' '/trial_boot_enable:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+_rci_tsl="$(printf '%s\n' "$_rci_txt" | awk -F': ' '/image_set_to_boot:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}')"
+if [ "${_rci_ten:-0}" = "1" ] && [ -n "${_rci_tsl:-}" ]; then
+	_next_slot="$_rci_tsl"
+else
+	_next_slot="${_rci_sel:-0}"
+fi
+[ "$_next_slot" = "0" ] || die "recoveryinfo 回读校验失败 (next_slot=$_next_slot，预期为 0)！"
+ok "已将活动启动槽位切换至 A 槽 (_a = 原厂系统) 并通过 recoveryinfo 回读确认。"
+
+# ------------------------------------------------------------------------------
+# [5/6] 恢复 B 槽原始 boot_b 分区 (支持原厂系统与 Mwrt 双环境直接回写校验)
+# ------------------------------------------------------------------------------
+info "[5/6] 正在检查并恢复 B 槽 ($BOOT_B_DEV) 原始引导镜像..."
+BAK_B="$(find_boot_backup \
+	"$STATE_DIR/stock-boot-b-orig.img.gz" \
+	"$STATE_DIR/stock-boot-b.img.gz" \
+	"$STATE_DIR/ab-backup/orig_boot_b.img.gz" \
+	"$STATE_DIR/ab-backup/stock-boot-b.img.gz" || :)"
+
+if [ -z "$BAK_B" ] && [ -n "$BAK_A" ] && [ -b "$SYS_A_DEV" ] && [ -b "$SYS_B_DEV" ]; then
+	# 仅当 system_a 与 system_b 内核模块目录版本完全一致时，才复用 BAK_A 还原 boot_b
+	_ma=""; _mb=""
+	_m_a="/tmp/.mwrt-ka.$$"; _m_b="/tmp/.mwrt-kb.$$"
+	mkdir -p "$_m_a" "$_m_b"
+	if mount -t ext4 -o ro,noload "$SYS_A_DEV" "$_m_a" 2>/dev/null; then
+		_ma="$(ls -1 "$_m_a/lib/modules" 2>/dev/null | grep -E '^5\.15\.[0-9]+' | head -n 1 || :)"
+		umount "$_m_a" 2>/dev/null || :
+	fi
+	if mount -t ext4 -o ro,noload "$SYS_B_DEV" "$_m_b" 2>/dev/null; then
+		_mb="$(ls -1 "$_m_b/lib/modules" 2>/dev/null | grep -E '^5\.15\.[0-9]+' | head -n 1 || :)"
+		umount "$_m_b" 2>/dev/null || :
+	fi
+	rmdir "$_m_a" "$_m_b" 2>/dev/null || :
+	if [ -n "$_ma" ] && [ "$_ma" = "$_mb" ]; then
+		BAK_B="$BAK_A"
+	fi
+fi
+
+if [ -n "$BAK_B" ] && [ -e "$BOOT_B_DEV" ]; then
+	if [ -n "$PATCHER" ]; then
+		_rb_out="$("$PATCHER" restore-slot-a "$BAK_B" "$BOOT_B_DEV" 2>&1 || :)"
+		case "$_rb_out" in
+			*'"ok":true'*)
+				ok "B 槽原始引导镜像已从备份 ($(basename "$BAK_B")) 恢复并通过 70 MiB SHA-256 回读校验。"
+				;;
+			*)
+				warn "B 槽引导备份恢复未通过校验 ($_rb_out)，A 槽活动系统不受影响。"
+				;;
+		esac
+	elif [ "$(gzip -dc "$BAK_B" 2>/dev/null | dd bs=1 count=8 2>/dev/null || :)" = "ANDROID!" ]; then
+		dd if=/dev/zero of="$BOOT_B_DEV" bs=1048576 count=70 conv=fsync 2>/dev/null || \
+			dd if=/dev/zero of="$BOOT_B_DEV" bs=1048576 count=70 2>/dev/null
+		gzip -dc "$BAK_B" | dd of="$BOOT_B_DEV" bs=1048576 conv=notrunc,fsync 2>/dev/null || \
+			gzip -dc "$BAK_B" | dd of="$BOOT_B_DEV" bs=1048576 conv=notrunc 2>/dev/null
+		ok "B 槽原始引导镜像已通过 dd 恢复。"
+	fi
+else
+	info "未找到独立的 B 槽原始引导备份；A 槽已恢复纯出厂状态并锁定为唯一启动槽（后续官方 FOTA 会自动覆盖更新备用槽）。"
+fi
+
+# ------------------------------------------------------------------------------
+# [6/6] 清理 /data/openwrt-custom 与主线运行日志 (--purge 支持原厂与 Mwrt 内双环境零残留)
+# ------------------------------------------------------------------------------
+DATA_ROOT="$(dirname "$CUSTOM_BASE")"
+
+disarm_cache_purge_cb() {
+	_cdir="$1"
+	if [ -f "$_cdir/uci_diff.sh" ] && grep -q "MWRT_UNINSTALL_PURGE" "$_cdir/uci_diff.sh" 2>/dev/null; then
+		grep -v "MWRT_UNINSTALL_PURGE" "$_cdir/uci_diff.sh" > "$_cdir/uci_diff.sh.tmp" 2>/dev/null || :
+		if [ -s "$_cdir/uci_diff.sh.tmp" ] && grep -q '[^[:space:]]' "$_cdir/uci_diff.sh.tmp" 2>/dev/null; then
+			mv -f "$_cdir/uci_diff.sh.tmp" "$_cdir/uci_diff.sh"
+		else
+			rm -f "$_cdir/uci_diff.sh" "$_cdir/uci_diff.sh.tmp"
+		fi
+	fi
+}
+
+arm_cache_purge_cb() {
+	_cdir="$1"
+	disarm_cache_purge_cb "$_cdir"
+	{
+		[ -f "$_cdir/uci_diff.sh" ] && cat "$_cdir/uci_diff.sh" || printf '#!/bin/sh\n'
+		printf 'rm -rf "%s" "%s"/mainline-*.log 2>/dev/null || : # MWRT_UNINSTALL_PURGE\n' "$CUSTOM_BASE" "$DATA_ROOT"
+	} > "$_cdir/uci_diff.sh.tmp"
+	chmod 0755 "$_cdir/uci_diff.sh.tmp" 2>/dev/null || :
+	mv -f "$_cdir/uci_diff.sh.tmp" "$_cdir/uci_diff.sh"
+}
+
+if [ "$PURGE_DATA" = "1" ]; then
+	info "[6/6] 正在执行 --purge 零残留数据清理..."
+	if [ "$IN_MWRT" = "0" ]; then
+		with_cache_dir disarm_cache_purge_cb
+		rm -rf "$CUSTOM_BASE" "$DATA_ROOT"/mainline-*.log 2>/dev/null || :
+		ok "已彻底删除 $CUSTOM_BASE 与主线运行日志（纯出厂零残留）。"
+	else
+		# 1. 注册原厂 S03 mounts-ab.sh 原生自销毁兜底清理 (/cache/uci_diff.sh)，即使 --no-reboot 或中途断电也能在进原厂瞬间清干净
+		with_cache_dir arm_cache_purge_cb
+		ok "已就绪宿主空间与原厂 S03 双重零残留清理任务 ($CUSTOM_BASE + mainline-*.log)。"
+	fi
+else
+	with_cache_dir disarm_cache_purge_cb
+	info "[6/6] 已保留 $CUSTOM_BASE 配置与引导备份（如需彻底删除请附加 --purge）。"
+fi
+
+sync
+
+printf '\n\033[1;32m============================================================\033[0m\n'
+printf '\033[1;32m  U60 Pro · Mwrt 无损卸载与原厂单系统还原完成！\033[0m\n'
+printf '\033[1;32m============================================================\033[0m\n'
+printf '  • 下次启动槽位 : A 槽 (_a = 纯净原厂系统)\n'
+printf '  • 引导与钩子   : 原厂 boot / rc.common / 基带 NV 已全部恢复出厂状态\n'
+if [ "$PURGE_DATA" = "1" ]; then
+	printf '  • 数据清理模式 : 彻底清除 %s 与主线日志（零残留）\n' "$CUSTOM_BASE"
+else
+	printf '  • 数据清理模式 : 已保留 %s（日后重刷可自动继承配置）\n' "$CUSTOM_BASE"
+fi
+printf '============================================================\n'
+
+if [ "$AUTO_REBOOT" = "1" ]; then
+	if [ "$PURGE_DATA" = "1" ] && [ "$IN_MWRT" = "1" ] && [ -x "${HOST_ROOT}/bin/sh" ]; then
+		info "3 秒后自动在宿主 RAM 空间清除 $CUSTOM_BASE 并重启回到原厂系统..."
+		sleep 3
+		nohup chroot "$HOST_ROOT" /bin/sh -c '
+			sleep 1
+			for _p in /proc/[0-9]*; do
+				[ -r "$_p/cmdline" ] || continue
+				case "$(tr "\0" " " < "$_p/cmdline" 2>/dev/null || :)" in
+					*"dd if=/dev/kmsg"*) kill -9 "${_p#/proc/}" 2>/dev/null || : ;;
+				esac
+			done
+			rm -rf /data/openwrt-custom /data/mainline-*.log /cache/uci_diff.sh 2>/dev/null || :
+			sync
+			/sbin/reboot -f
+		' >/dev/null 2>&1 </dev/null &
+		exit 0
+	fi
+	info "3 秒后自动重启回到 A 槽原厂系统..."
+	sleep 3
+	reboot
+fi

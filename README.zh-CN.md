@@ -169,32 +169,33 @@ cd Mwrt-Mu5250
 | **网页高清电话** | `https://mwrt.me/cgi-bin/luci/admin/modem/voice` | WebAudio / VoNR 浏览器语音通话（需 HTTPS 授权麦克风） |
 | **SSH 终端** | `ssh root@mwrt.me` | 端口 `22`，与网页后台共用密码 |
 
-### 双系统切换、备份位置与 Fastboot 救砖指南
+### 双系统切换、无损卸载还原与 Fastboot 救砖指南
 
 #### 1. 分区对应关系与机内自动备份位置
 
-Mwrt 从不改动原厂的 `system_a`（`/dev/mmcblk0p59`）、`system_b`（`/dev/mmcblk0p60`）、`modem_a`/`modem_b` 及射频校准分区。操作引导分区时请特别留意U60 Pro (`MU5250`) 的 GPT / Fastboot 分区命名：
+Mwrt 从不改动原厂的 `system_a`（`/dev/mmcblk0p59`）、`system_b`（`/dev/mmcblk0p60`）、`modem_a`/`modem_b` 及射频校准分区。操作引导分区时请特别留意 U60 Pro (`MU5250`) 的 GPT / Fastboot 分区命名：
 
-| 槽位角色 | 块设备（原厂 / 宿主） | 块设备（Mwrt 容器内） | Fastboot 分区名 | 说明 |
+| 槽位角色 | 块设备（原厂 / Mwrt 通用） | 容器宿主路径 | Fastboot 分区名 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | **A 槽引导（原厂）** | `/dev/mmcblk0p42` | `/proc/1/root/dev/mmcblk0p42` | **`boot`** *(注意无 `_a` 后缀！)* | 70 MiB (`73,400,320` 字节)，原厂 `5.15` 内核 |
 | **B 槽引导（Mwrt）** | `/dev/mmcblk0p43` | `/proc/1/root/dev/mmcblk0p43` | **`boot_b`** | 70 MiB (`73,400,320` 字节)，主线 `7.3.9` 内核 |
 | **A/B 槽位控制块** | `/dev/mmcblk0p46` | `/proc/1/root/dev/mmcblk0p46` | `recoveryinfo` | 由 `u60-bootctl` / `/sbin/abctl` 读写 |
 
-首次通过 `u60-install.sh` 刷机时，脚本会自动在持久化的 `/data` 分区（`/dev/mmcblk0p68`，重刷内核不丢）生成带校验的原厂引导备份：
-- **A 槽原始出厂引导备份**：`/data/openwrt-custom/state/stock-boot-a-orig.img.gz` *(若此前使用过 5.15 外部 `.ko` 解锁工具，同目录还会有 `stock-boot-a.img.gz`)*
-- **B 槽原始出厂引导备份**：`/data/openwrt-custom/state/stock-boot-b-orig.img.gz`
+首次通过 `u60-install.sh` 刷机时，脚本会自动在持久化的 `/data` 分区（`/dev/mmcblk0p68`，重刷内核不丢）生成经 `AVB_LE` RSA-2048 签名校验的原厂引导备份：
+- **A 槽出厂引导备份**：`/data/openwrt-custom/state/stock-boot-a-orig.img.gz` *(若此前在 5.15 下启用过外部 `.ko` 解锁，同目录还保留最原始的 `stock-boot-a.img.gz`，卸载时优先选用)*
+- **B 槽原始引导备份**：`/data/openwrt-custom/state/stock-boot-b-orig.img.gz`
+- **无备份确定性反补丁保护**：即使机内备份归档被意外删除，内置的 `u60-slot-a-fastboot-patch unpatch-slot-a` 也能直接逆向剥离 A 槽注入的 556 字节 `GPIO 93` 引导桩并重新生成确定性 PKCS#1 v1.5 `AVB_LE` 签名，**逐字节 100% 恢复出厂 `boot` 分区的原始 SHA-256**。
 
 > **电脑离线备份建议**：由于官方不公开 U60 Pro 完整线刷底包，建议将机内的 `stock-boot-a-orig.img.gz`（或直接导出 `dd if=/dev/mmcblk0p42 bs=1048576 count=70 > stock_boot_a.img`）拷到电脑保存；有条件可一并备份 `recoveryinfo`（`mmcblk0p46`）、`system_a`（`mmcblk0p59`）、`zteoverlay`（`mmcblk0p64`）以及本机独有的射频校准分区（`fsg`、`modemst1`、`modemst2`、`persist` —— **仅限本机恢复，严禁跨机互刷**）。
 
-#### 2. Mwrt (B 槽) 与原厂系统 (A 槽) 互切方法
+#### 2. Mwrt (B 槽) 与原厂系统 (A 槽) 日常互切（保留双系统）
 
 - **机身电源键菜单切换**：
   - 在 **Mwrt (B 槽)** 下：长按机身电源键 1.5 秒 → 点击屏幕上的 **「原厂系统」** → 自动重启回到 A 槽原厂系统。
   - 在 **原厂系统 (A 槽)** 下：长按机身电源键 1.5 秒 → 点击关机菜单下方的 **「切换至 Mwrt 系统」** → 重启进入 B 槽 Mwrt。
 - **SSH / 终端命令行切换**：
   ```sh
-  # 查看当前及下次启动槽位状态
+  # 查看当前及下次启动槽位状态（Mwrt 内可直接敲 u60-bootctl，原厂内为 /data/openwrt-custom/bin/u60-bootctl）
   /data/openwrt-custom/bin/u60-bootctl status
 
   # 切回 A 槽（纯净原厂系统）
@@ -205,26 +206,49 @@ Mwrt 从不改动原厂的 `system_a`（`/dev/mmcblk0p59`）、`system_b`（`/de
   ```
   *(若在没有 `/data/openwrt-custom` 的纯原厂终端手动切槽，底层原生命令为 `/sbin/abctl --set_active 0 && reboot` 回 A 槽、`/sbin/abctl --set_active 1 && reboot` 去 B 槽。)*
 
-#### 3. 将备份刷回 A 槽 / 无损卸载还原纯出厂状态
+#### 3. 无损卸载 Mwrt 与彻底还原纯出厂单系统
 
-- **一键无损卸载并彻底还原原厂单系统（推荐）**：
+系统已内置独立卸载还原命令 **`u60-uninstall`**（无需重新上传原刷机脚本，无论当前处在 **Mwrt (B 槽)** 还是 **原厂系统 (A 槽)** 的 SSH / WebSSH 终端均可直接执行）：
+
+- **模式一：彻底无损卸载并清理全部残留（推荐，适用于官方 FOTA 升级或恢复纯出厂单系统）**
   ```sh
-  sh /tmp/u60-install.sh --uninstall --purge
+  # 在 Mwrt 的 SSH 终端中直接执行：
+  u60-uninstall --purge
+
+  # 或在原厂系统 SSH / WebSSH 终端中执行：
+  /data/openwrt-custom/bin/u60-uninstall --purge
+  # （等效于运行原刷机脚本：sh /tmp/u60-install.sh --uninstall --purge）
   ```
-  自动用机内备份恢复出厂 `boot_a` / `boot_b`（含物理回读 SHA-256 校验）、还原基带默认语音/锁频 NV、恢复原厂 `/etc/rc.common`、切回 A 槽并在原厂环境下清理 `/data/openwrt-custom`。
-- **在 Mwrt 的 SSH 中手动将机内备份刷回 A 槽 (`mmcblk0p42`)**：
+- **模式二：还原原厂单系统引导与基带，但保留 `/data/openwrt-custom` 配置与备份（便于日后免丢配置重装）**
   ```sh
-  # 方式一：使用内置校验与自动补零刷写工具
-  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch restore-slot-a \
-    /data/openwrt-custom/state/stock-boot-a-orig.img.gz /proc/1/root/dev/mmcblk0p42
+  u60-uninstall
+  ```
+  *(可选参数：`--keep-imei` 卸载时不自动回写出厂备份 IMEI；`--no-reboot` 还原完成后暂不立即重启。)*
 
-  # 方式二：使用 dd 手动刷回（先清零整块 70 MiB 分区，防止签名页后残留非零脏数据）
-  dd if=/dev/zero of=/proc/1/root/dev/mmcblk0p42 bs=1048576 count=70 conv=fsync
+执行 `u60-uninstall [--purge]` 将按顺序自动完成以下 **6 步安全还原与回读校验**：
+1. **A 槽 `boot` 出厂镜像恢复与 70 MiB 全分区校验**：优先从机内备份（`stock-boot-a.img.gz` / `stock-boot-a-orig.img.gz`）恢复，无备份时自动执行 `unpatch-slot-a` 确定性剥离防砖桩，将尾部剩余空间清零并完成 `AVB_LE` 签名与 70 MiB 全字节 SHA-256 物理回读校验（校验未通过前绝不切槽）；
+2. **基带射频、锁频与语音 NV 完整复位**：平滑停止定制守护进程，将射频置回 `online`，解除全部 NR/LTE 锁小区与频段掩码（`u60-nas-ctl reset-all`），恢复 `irat_search_timer`、曾修改过的出厂双卡 IMEI，以及原厂 MiFi `Thin_UI=1` / `NV 5280` / 全部 6 项 IMS EFS 配置并通过 `EFS2_DIAG_SYNC` 刷入 `modemst1/2`；
+3. **原厂 `zteoverlay` SELinux 安全还原**：自动清理 `etc-upper_a` / `etc-upper_b` 中的 `rc.common` 引导钩子，直接透出 `system_a` 底层带出厂 `security.selinux` 标签的原始 `/etc/rc.common`（若原厂此前有自定义修改则原位原子重命名保留 SELinux 标签），并原位恢复 `WCNSS_qcom_cfg.ini` (`gIPAConfig=0x46d`)；
+4. **电量同步与 `recoveryinfo` 切回 A 槽**：同步库仑计真实电量至 `/cache/battery_percent`、解除 PMIC 充电限流，执行 `abctl --set_active 0` 切回 A 槽并回读确认 `selected_set=0`；
+5. **B 槽 `boot_b` 原始镜像恢复**：无论在原厂系统还是 Mwrt 内运行，均自动将 `stock-boot-b-orig.img.gz` 回写至 `/dev/mmcblk0p43` 并完成 70 MiB SHA-256 物理回读校验；
+6. **双环境 `--purge` 零残留清理**：附加 `--purge` 时，在原厂系统下直接清理，在运行中的 Mwrt 下通过宿主 RAM 命名空间与原厂 `S03` 自销毁清理钩子双重保障，彻底删除 `/data/openwrt-custom` 与 `/data/mainline-*.log`。
+
+- **进阶：仅手动刷回或反补丁还原 A 槽 (`mmcblk0p42`)**
+  ```sh
+  # 方式一：从机内压缩备份刷回（自动校验 AVB_LE 签名、整块尾部补零并回读核对 SHA-256）
+  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch restore-slot-a \
+    /data/openwrt-custom/state/stock-boot-a-orig.img.gz /dev/mmcblk0p42
+
+  # 方式二：无备份确定性反补丁（直接剥离 A 槽 GPIO 93 防砖桩并恢复 100% 出厂字节与 SHA-256）
+  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch unpatch-slot-a /dev/mmcblk0p42
+
+  # 方式三：使用 dd 手动刷回（务必先清零整块 70 MiB 分区，防止签名页后残留非零脏数据）
+  dd if=/dev/zero of=/dev/mmcblk0p42 bs=1048576 count=70 conv=fsync
   gzip -dc /data/openwrt-custom/state/stock-boot-a-orig.img.gz | \
-    dd of=/proc/1/root/dev/mmcblk0p42 bs=1048576 conv=notrunc,fsync
+    dd of=/dev/mmcblk0p42 bs=1048576 conv=notrunc,fsync
   sync
   ```
-  *(注：刷回纯出厂未修改的 `boot_a` 备份后，A 槽将恢复 100% 出厂字节，对应的“在 A 槽开机按 Reset 进 Fastboot”防砖桩也会被还原；B 槽的 Reset 进 Fastboot 不受影响。)*
+  *(注：还原纯出厂未修改的 `boot_a` 后，A 槽将恢复 100% 出厂字节以通过官方 FOTA 校验，对应的“在 A 槽开机按 Reset 进 Fastboot”防砖桩也会一并移除。)*
 
 #### 4. 系统无法启动时的 Fastboot 救砖与恢复
 
@@ -236,12 +260,12 @@ Mwrt 从不改动原厂的 `system_a`（`/dev/mmcblk0p59`）、`system_b`（`/de
      ```bash
      fastboot boot stock_boot_a.img
      ```
-     待原厂 5.15 系统启动后，进终端执行 `/data/openwrt-custom/bin/u60-bootctl stock && reboot`（或 `sh u60-install.sh --uninstall`）即可永久固定回 A 槽原厂。
+     待原厂 5.15 系统启动后，进终端执行 `/data/openwrt-custom/bin/u60-bootctl stock && reboot`（或直接运行 `/data/openwrt-custom/bin/u60-uninstall --purge`）即可永久固定回 A 槽原厂。
   2. **方法二（已解锁 `devinfo` 的设备）—— Fastboot 直接重刷引导分区**：
-     注意 A 槽分区名为 **`boot`**（没有 `_a`）：
+     注意 A 槽分区名为 **`boot`**（没有 `_a`）；若同时备份过 B 槽镜像 `stock_boot_b.img`，可一并恢复 `boot_b`（切勿将不同版本底包的 `boot_a` 盲刷至版本不同的 `boot_b`）：
      ```bash
      fastboot flash boot stock_boot_a.img
-     fastboot flash boot_b stock_boot_a.img
+     # 若有本机 B 槽备份：fastboot flash boot_b stock_boot_b.img
      fastboot --set-active=a
      fastboot reboot
      ```

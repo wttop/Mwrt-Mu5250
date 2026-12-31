@@ -162,6 +162,7 @@ case "$INTERFACE" in
 				ip link set dev wlan0 master br-lan 2>/dev/null || :
 			fi
 			sync_ml_ft
+			[ -x /usr/libexec/u60-eth-bridge.sh ] && /usr/libexec/u60-eth-bridge.sh sync >/dev/null 2>&1 || :
 		fi
 		;;
 esac

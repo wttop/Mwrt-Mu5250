@@ -71,6 +71,7 @@ struct ipa_u60_wdi3_wlan_params {
 	void (*on_pipes_resumed)(void *priv);
 	void (*on_pipes_deactivated)(void *priv);
 	void (*dump_wlan_rings)(void *priv, struct seq_file *m);
+	void (*on_rx_peer_pkt)(void *priv, u8 vdev_id, u16 peer_id);
 };
 
 struct ipa_u60_ul_flow_spec {

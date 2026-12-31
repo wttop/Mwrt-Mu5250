@@ -171,32 +171,33 @@ The installer automatically:
 | **Web VoNR Phone** | `https://mwrt.me/cgi-bin/luci/admin/modem/voice` | Browser 5G VoNR / VoLTE calling (HTTPS required for mic access) |
 | **SSH Terminal** | `ssh root@mwrt.me` | Port `22`, shares the same password as WebUI |
 
-### Dual-Slot Switching, Backup Locations & Unbrick Guide
+### Dual-Slot Switching, Lossless Uninstall & Unbrick Guide
 
 #### 1. Partition Mapping & Automatic On-Device Backups
 
 Mwrt never modifies `system_a` (`/dev/mmcblk0p59`), `system_b` (`/dev/mmcblk0p60`), `modem_a`/`modem_b`, or RF calibration partitions. Pay special attention to the GPT / Fastboot partition names on U60 Pro (`MU5250`):
 
-| Role | Block Device (Host / Stock) | Block Device (Inside Mwrt) | Fastboot Partition Name | Notes |
+| Role | Block Device (Stock & Mwrt) | Host Namespace Path | Fastboot Partition Name | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Slot A Boot (Stock)** | `/dev/mmcblk0p42` | `/proc/1/root/dev/mmcblk0p42` | **`boot`** *(no `_a` suffix!)* | 70 MiB (`73,400,320` B), Stock `5.15` kernel |
 | **Slot B Boot (Mwrt)** | `/dev/mmcblk0p43` | `/proc/1/root/dev/mmcblk0p43` | **`boot_b`** | 70 MiB (`73,400,320` B), Mainline `7.3.9` kernel |
 | **A/B Slot Selector** | `/dev/mmcblk0p46` | `/proc/1/root/dev/mmcblk0p46` | `recoveryinfo` | Managed by `u60-bootctl` / `/sbin/abctl` |
 
-During initial installation, `u60-install.sh` automatically saves verified gzip backups on persistent `/data` (`/dev/mmcblk0p68`):
-- **Slot A original factory boot**: `/data/openwrt-custom/state/stock-boot-a-orig.img.gz` *(or `stock-boot-a.img.gz` if 5.15 `.ko` module unlock was used previously)*
-- **Slot B original factory boot**: `/data/openwrt-custom/state/stock-boot-b-orig.img.gz`
+During initial installation, `u60-install.sh` automatically saves `AVB_LE`-verified gzip backups on persistent `/data` (`/dev/mmcblk0p68`):
+- **Slot A factory boot backup**: `/data/openwrt-custom/state/stock-boot-a-orig.img.gz` *(if 5.15 `.ko` unlock was used previously, the untouched `stock-boot-a.img.gz` is also preserved and prioritized during restoration)*
+- **Slot B original boot backup**: `/data/openwrt-custom/state/stock-boot-b-orig.img.gz`
+- **Zero-Backup Deterministic Unpatch Protection**: Even if backup files are accidentally deleted, `u60-slot-a-fastboot-patch unpatch-slot-a` deterministically strips the 556-byte `GPIO 93` pre-kernel stub from Slot A and recomputes the deterministic PKCS#1 v1.5 `AVB_LE` RSA-2048 signature, **recovering 100% bit-for-bit factory `boot` bytes and SHA-256**.
 
 > **Recommended Offline PC Backup**: Since the vendor does not publish full factory flash packages, we recommend copying `stock-boot-a-orig.img.gz` (or dumping `dd if=/dev/mmcblk0p42 bs=1048576 count=70 > stock_boot_a.img`) to your computer, and optionally backing up `recoveryinfo` (`mmcblk0p46`), `system_a` (`mmcblk0p59`), `zteoverlay` (`mmcblk0p64`), and your unit's unique RF calibration partitions (`fsg`, `modemst1`, `modemst2`, `persist` — **never cross-flash RF partitions across different devices**).
 
-#### 2. Switching Between Mwrt (Slot B) and Stock OS (Slot A)
+#### 2. Everyday Switching Between Mwrt (Slot B) and Stock OS (Slot A)
 
 - **Touchscreen Power Menu**:
   - In **Mwrt (Slot B)**: Hold the Power button for 1.5s → tap **"原厂系统" (Stock OS)** to reboot into Slot A Stock OS.
   - In **Stock OS (Slot A)**: Hold the Power button for 1.5s → tap **"切换至 Mwrt 系统" (Switch to Mwrt)** below the power menu to reboot into Slot B Mwrt.
 - **SSH / CLI Commands**:
   ```sh
-  # Inspect active & next boot slot status
+  # Inspect active & next boot slot status (available as `u60-bootctl` in Mwrt PATH)
   /data/openwrt-custom/bin/u60-bootctl status
 
   # Switch to Slot A (Pure Stock OS)
@@ -207,26 +208,49 @@ During initial installation, `u60-install.sh` automatically saves verified gzip 
   ```
   *(In a bare Stock OS shell without `/data/openwrt-custom`, the underlying native commands are `/sbin/abctl --set_active 0 && reboot` for Slot A and `/sbin/abctl --set_active 1 && reboot` for Slot B.)*
 
-#### 3. Restoring Original Stock Boot Backup to Slot A / Lossless Uninstall
+#### 3. Lossless Uninstallation & Complete Factory Restoration
 
-- **One-Command Lossless Uninstall Back to Pure Factory Stock**:
+Mwrt ships a built-in standalone uninstaller **`u60-uninstall`** — no PC or original `u60-install.sh` file is required, and it can be run directly from **either Mwrt (Slot B) SSH or Stock OS (Slot A) SSH / WebSSH**:
+
+- **Mode 1: Complete Zero-Residue Factory Restoration (Recommended before official FOTA updates)**
   ```sh
-  sh /tmp/u60-install.sh --uninstall --purge
+  # From inside Mwrt SSH:
+  u60-uninstall --purge
+
+  # Or from Stock OS SSH / WebSSH:
+  /data/openwrt-custom/bin/u60-uninstall --purge
+  # (Equivalent to running the original installer: sh /tmp/u60-install.sh --uninstall --purge)
   ```
-  Automatically restores original `boot_a` & `boot_b` with physical SHA-256 readback verification, resets baseband VoNR/cell-lock NV to factory defaults, restores Stock `/etc/rc.common`, switches active boot slot to Slot A, and removes `/data/openwrt-custom` (when run from Stock OS).
-- **Manually Reflashing Slot A (`mmcblk0p42`) from On-Device Backup in Mwrt SSH**:
+- **Mode 2: Restore Single-OS Stock Boot & Baseband While Keeping `/data/openwrt-custom` Configs/Backups**
   ```sh
-  # Option 1: Built-in verifier & zero-padded flasher
-  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch restore-slot-a \
-    /data/openwrt-custom/state/stock-boot-a-orig.img.gz /proc/1/root/dev/mmcblk0p42
+  u60-uninstall
+  ```
+  *(Optional flags: `--keep-imei` skips restoring backed-up factory IMEIs; `--no-reboot` skips automatic reboot.)*
 
-  # Option 2: Manual dd (zero-fill full 70 MiB partition first to avoid trailing non-zero bytes)
-  dd if=/dev/zero of=/proc/1/root/dev/mmcblk0p42 bs=1048576 count=70 conv=fsync
+Running `u60-uninstall [--purge]` executes a **6-step verified restoration pipeline**:
+1. **Slot A (`boot`) Factory Restoration & Full 70 MiB Readback Check**: Restores from verified backup (`stock-boot-a.img.gz` / `stock-boot-a-orig.img.gz`) or falls back to deterministic `unpatch-slot-a`, zero-fills trailing space up to 70 MiB, and verifies `AVB_LE` RSA-2048 signature + full 70 MiB SHA-256 readback before allowing any slot switch;
+2. **Complete Baseband RF, Band/Cell-Lock & VoNR NV Reset**: Stops custom modem/voice daemons, sets DMS RF mode to `online`, clears all NR/LTE PCI & frequency locks, resets all LTE/NR band masks (`u60-nas-ctl reset-all`), restores `irat_search_timer`, restores modified dual-SIM factory IMEIs, and restores Stock MiFi `Thin_UI=1` / `NV 5280` / all 6 IMS EFS blobs with `EFS2_DIAG_SYNC` flush to `modemst1/2`;
+3. **SELinux-Safe `zteoverlay` Restoration**: Removes the `rc.common` hook from `etc-upper_a` / `etc-upper_b` so Stock OverlayFS directly exposes `system_a`'s original `security.selinux`-labeled `/etc/rc.common` (or atomically renames `rc.common.stock` in-place to preserve custom user edits & SELinux xattrs), and restores `WCNSS_qcom_cfg.ini` (`gIPAConfig=0x46d`) in-place;
+4. **Battery Sync & `recoveryinfo` Switch to Slot A**: Syncs coulomb-counter battery percentage to `/cache/battery_percent`, resets PMIC charge limits, sets Slot A active (`abctl --set_active 0`), and verifies `selected_set=0`;
+5. **Slot B (`boot_b`) Original Boot Restoration**: Restores `stock-boot-b-orig.img.gz` to `/dev/mmcblk0p43` with full 70 MiB SHA-256 readback verification from either Stock OS or Mwrt;
+6. **Dual-Environment `--purge` Zero-Residue Cleanup**: Removes `/data/openwrt-custom` and `/data/mainline-*.log` directly when run on Stock OS, or via host RAM namespace teardown + a self-erasing Stock `S03` hook when run from inside Mwrt.
+
+- **Advanced: Manually Reflashing or Unpatching Slot A (`mmcblk0p42`) Only**
+  ```sh
+  # Option 1: Built-in backup verifier & 70 MiB zero-padded flasher
+  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch restore-slot-a \
+    /data/openwrt-custom/state/stock-boot-a-orig.img.gz /dev/mmcblk0p42
+
+  # Option 2: Zero-backup deterministic unpatch (strips Slot A GPIO 93 stub -> 100% factory SHA-256)
+  /data/openwrt-custom/bin/u60-slot-a-fastboot-patch unpatch-slot-a /dev/mmcblk0p42
+
+  # Option 3: Manual dd (zero-fill full 70 MiB partition first to avoid trailing non-zero bytes)
+  dd if=/dev/zero of=/dev/mmcblk0p42 bs=1048576 count=70 conv=fsync
   gzip -dc /data/openwrt-custom/state/stock-boot-a-orig.img.gz | \
-    dd of=/proc/1/root/dev/mmcblk0p42 bs=1048576 conv=notrunc,fsync
+    dd of=/dev/mmcblk0p42 bs=1048576 conv=notrunc,fsync
   sync
   ```
-  *(Note: Restoring the untouched factory `boot_a` image returns Slot A to 100% factory bytes and removes the Slot A pre-kernel `GPIO 93` Fastboot stub; Slot B's `GPIO 93` Fastboot rescue remains active.)*
+  *(Note: Restoring the untouched factory `boot_a` image returns Slot A to 100% factory bytes for official FOTA validation and removes the Slot A pre-kernel `GPIO 93` Fastboot stub.)*
 
 #### 4. Fastboot Unbrick & Emergency Recovery (When OS Cannot Boot)
 
@@ -238,12 +262,12 @@ During initial installation, `u60-install.sh` automatically saves verified gzip 
      ```bash
      fastboot boot stock_boot_a.img
      ```
-     Once Stock OS comes online, run `/data/openwrt-custom/bin/u60-bootctl stock && reboot` (or `sh u60-install.sh --uninstall`) to persist Slot A permanently.
+     Once Stock OS comes online, run `/data/openwrt-custom/bin/u60-bootctl stock && reboot` (or `/data/openwrt-custom/bin/u60-uninstall --purge`) to persist Slot A permanently.
   2. **Direct Partition Flash in Fastboot (Requires unlocked `devinfo`)**:
-     Remember Slot A's partition name is **`boot`** (not `boot_a`):
+     Remember Slot A's partition name is **`boot`** (not `boot_a`); only flash `boot_b` if you have a matching `stock_boot_b.img` backup for Slot B's `system_b`:
      ```bash
      fastboot flash boot stock_boot_a.img
-     fastboot flash boot_b stock_boot_a.img
+     # Optional if you backed up Slot B: fastboot flash boot_b stock_boot_b.img
      fastboot --set-active=a
      fastboot reboot
      ```
