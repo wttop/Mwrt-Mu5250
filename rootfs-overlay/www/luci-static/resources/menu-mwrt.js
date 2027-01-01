@@ -290,7 +290,8 @@ const QUICK_KEYWORDS = {
 	'admin/network/firewall': '防火墙 端口转发 NAT 硬件加速 flow offload',
 	'admin/services/u60kmods': '内核模块 ko 驱动 BBR IPA 硬件加速',
 	'admin/services/speedtest': '测速 网络测速 speedtest 带宽 延迟 Ookla 全球网测',
-	'admin/system/package-manager': '插件商店 软件包 opkg apk 安装',
+	'admin/store': 'iStore 应用商店 插件 商店 软件包 安装 卸载 apk',
+	'admin/system/package-manager': '软件包 软件包管理器 opkg apk 安装 卸载',
 	'admin/system/admin': '密码 SSH 密钥 登录安全',
 	'admin/system/flash': '备份 升级 固件 恢复出厂',
 	'admin/system/reboot': '重启 关机 reboot'
@@ -601,12 +602,27 @@ return baseclass.extend({
 
 		var pkgNode = byName.system && byName.system.children &&
 			(byName.system.children['package-manager'] || byName.system.children.opkg);
+		var storeNode = byName.store;
+		var hasIStore = !!storeNode;
 
 		var order = ['status', 'modem', 'system', 'services', 'store', 'network'];
 		var groups = [];
 
 		order.forEach(function(key) {
 			if (key === 'store') {
+				if (hasIStore) {
+					groups.push({
+						key: 'store',
+						name: storeNode.name,
+						title: _(storeNode.title) || 'iStore',
+						style: CATEGORY_STYLE.store,
+						href: L.url('admin', 'store'),
+						direct: true,
+						isCurrent: L.env.dispatchpath[1] === 'store',
+						children: []
+					});
+					return;
+				}
 				if (!pkgNode) return;
 				groups.push({
 					key: 'store',
@@ -625,10 +641,10 @@ return baseclass.extend({
 			var st = CATEGORY_STYLE[key] || { icon: 'services', tone: 'blue', titleZh: _(src.title) };
 			var advMap = ADVANCED_ONLY_CHILDREN[key] || {};
 			var isCur = L.env.dispatchpath[1] === key &&
-				!(key === 'system' && pkgNode && L.env.dispatchpath[2] === pkgNode.name);
+				!(key === 'system' && !hasIStore && pkgNode && L.env.dispatchpath[2] === pkgNode.name);
 			var rawKids = ui.menu.getChildren(src).filter(function(k) {
 				if (k.name === 'argon-config' || k.name === 'leds') return false;
-				if (key === 'system' && (k.name === 'package-manager' || k.name === 'opkg')) return false;
+				if (!hasIStore && key === 'system' && (k.name === 'package-manager' || k.name === 'opkg')) return false;
 				if (!isAdvanced && advMap[k.name] && !(isCur && L.env.dispatchpath[2] === k.name))
 					return false;
 				return true;

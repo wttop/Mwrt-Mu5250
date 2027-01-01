@@ -311,7 +311,7 @@ cp -af /ml-overlay/lib/firmware/ath12k/WCN7850/hw2.0/* /newroot/lib/firmware/ath
 for rf in regulatory.db regulatory.db.p7s; do
     [ -f "/ml-overlay/lib/firmware/$rf" ] && cp -pf "/ml-overlay/lib/firmware/$rf" "/newroot/lib/firmware/$rf" 2>/dev/null || true
 done
-for b in rmtfs qrtr-lookup qrtr-cfg u60-bootsplash; do
+for b in rmtfs qrtr-lookup qrtr-cfg u60-bootsplash u60-kmsgd; do
     [ -f "/ml-overlay/usr/sbin/$b" ] && cp -pf "/ml-overlay/usr/sbin/$b" "/newroot/usr/sbin/$b" && chmod 0755 "/newroot/usr/sbin/$b"
 done
 if [ -f /ml-overlay/usr/bin/u60-bootctl ]; then

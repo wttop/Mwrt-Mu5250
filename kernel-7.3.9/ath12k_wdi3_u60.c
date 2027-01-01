@@ -670,6 +670,26 @@ u32 ath12k_u60_wdi3_rx_buf2_queued(struct ath12k_dp *dp)
 }
 EXPORT_SYMBOL(ath12k_u60_wdi3_rx_buf2_queued);
 
+#define U60_WDI3_RX_MAX_HYDRATED	11520
+#define U60_WDI3_RX_MIN_DESC_CAP	1792
+
+static bool ath12k_u60_wdi3_rx_needs_hydration(struct ath12k_dp *dp)
+{
+	struct ath12k_base *ab = dp ? dp->ab : NULL;
+	int desc_cap, max_hyd;
+
+	if (!ab)
+		return false;
+	if (atomic_read(&dp->u60_rx_refill_deficit) > 0)
+		return true;
+
+	desc_cap = max_t(int,
+			 (int)ath12k_dp_rx_desc_count(&ab->profile_param->dp_params) - 512,
+			 U60_WDI3_RX_MIN_DESC_CAP);
+	max_hyd = min_t(int, U60_WDI3_RX_MAX_HYDRATED, desc_cap);
+	return atomic_read(&dp->u60_rx_hydrated) < max_hyd;
+}
+
 bool ath12k_u60_wdi3_should_watch_rx_rings(struct ath12k_dp *dp)
 {
 	struct ath12k_u60_wdi3 *wdi3 = dp ? dp->u60_wdi3 : NULL;
@@ -679,7 +699,8 @@ bool ath12k_u60_wdi3_should_watch_rx_rings(struct ath12k_dp *dp)
 	return READ_ONCE(wdi3->pipes_activated) &&
 	       !READ_ONCE(wdi3->hif_suspended) &&
 	       READ_ONCE(wdi3->active_ap_vdev_mask) != 0 &&
-	       ipa_u60_wdi3_pipes_active();
+	       ipa_u60_wdi3_pipes_active() &&
+	       ath12k_u60_wdi3_rx_needs_hydration(dp);
 }
 EXPORT_SYMBOL(ath12k_u60_wdi3_should_watch_rx_rings);
 
@@ -814,7 +835,8 @@ static void ath12k_u60_wdi3_on_rx_peer_pkt(void *priv, u8 vdev_id, u16 peer_id)
 	wdi3 = dp ? dp->u60_wdi3 : NULL;
 	if (wdi3 && READ_ONCE(dp->u60_rx_works_ready) &&
 	    !READ_ONCE(wdi3->hif_suspended) &&
-	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
+	    !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+	    ath12k_u60_wdi3_rx_needs_hydration(dp)) {
 		struct hal_srng *b0 =
 			&ab->hal.srng_list[dp->rx_refill_buf_ring.refill_buf_ring.ring_id];
 		struct hal_srng *b2 =

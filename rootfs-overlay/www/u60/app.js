@@ -1517,7 +1517,7 @@
     const wfTags = [];
     if (r2.active) wfTags.push('2.4G');
     if (r5.active) wfTags.push('5G');
-    if (r6.active) wfTags.push('6G·320MHz');
+    if (r6.active) wfTags.push('6G·' + ((r6.live && r6.live.width_mhz) ? r6.live.width_mhz : 320) + 'MHz');
     const wiredCli = (wf.clients || []).find(c => c && c.wired);
     const caView = buildCarrierCardData(st);
 
@@ -1693,7 +1693,7 @@
     const wfTags = [];
     if (r2.active) wfTags.push('2.4G');
     if (r5.active) wfTags.push('5G');
-    if (r6.active) wfTags.push('6G·320MHz');
+    if (r6.active) wfTags.push('6G·' + ((r6.live && r6.live.width_mhz) ? r6.live.width_mhz : 320) + 'MHz');
     const wiredCli = (wf.clients || []).find(c => c && c.wired);
     setTxt('hm-wf-val', wfTags.length ? wfTags.join(' + ') : '已关闭');
     setTxt('hm-wf-sub', '终端 ' + (wf.clients || []).length + ' 台 · ' + (wiredCli ? (wiredCli.band || wf.usb_protocol || 'USB-CDC-NCM') : (wf.country_code || 'US')));

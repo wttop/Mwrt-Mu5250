@@ -379,11 +379,23 @@ return view.extend({
 					]),
 					E('div', {}, [
 						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '本机并发热点频段 (wlan2)' ]),
-						E('select', { 'id': 'u60-rep-apband', 'class': 'cbi-input-select', 'style': 'width:100%;' }, [
+						E('select', {
+							'id': 'u60-rep-apband',
+							'class': 'cbi-input-select',
+							'style': 'width:100%;',
+							'change': function(ev) {
+								var warn = document.getElementById('u60-rep-6g-warn');
+								if (warn) warn.style.display = (ev.target.value === '6g') ? 'block' : 'none';
+							}
+						}, [
 							E('option', { 'value': '5g', 'selected': (!rep.ap_band || rep.ap_band === '5g') ? '' : null }, [ '5 GHz 频段（推荐）' ]),
 							E('option', { 'value': '2g', 'selected': rep.ap_band === '2g' ? '' : null }, [ '2.4 GHz 频段' ]),
-							E('option', { 'value': '6g', 'selected': rep.ap_band === '6g' ? '' : null }, [ '6 GHz 频段 (320 MHz)' ])
-						])
+							E('option', { 'value': '6g', 'selected': rep.ap_band === '6g' ? '' : null }, [ '6 GHz 频段 (并发最高 160 MHz · 仅限 6G 终端)' ])
+						]),
+						E('div', {
+							'id': 'u60-rep-6g-warn',
+							'style': 'margin-top:6px;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:#b45309;display:' + (rep.ap_band === '6g' ? 'block' : 'none') + ';'
+						}, [ '注意：单发 6 GHz 缺少 2.4G/5G RNR 带外引导，国行及不支持 6 GHz / WPA3 的设备将无法搜到热点，且热点名称将切换为 6 GHz 频段 SSID；常规终端并发使用建议选择 5 GHz 频段。' ])
 					]),
 					E('div', {}, [
 						E('label', { 'style': 'display:block;font-size:12px;font-weight:600;margin-bottom:4px;' }, [ '指定上游 BSSID（选填，留空自动漫游）' ]),

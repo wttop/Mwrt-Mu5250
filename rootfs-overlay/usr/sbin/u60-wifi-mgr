@@ -2098,7 +2098,7 @@ function generate_runtime_configs() {
 	}
 
 	let dual_radio = !!((slot0 && slot2) || (rep_on && slot2));
-	let hbs_5g_6g  = !!((slot0 == '5g' && slot2 == '6g') || (slot0 == '6g' && slot2 == '5g'));
+	let hbs_5g_6g  = !!((slot0 == '5g' && slot2 == '6g') || (slot0 == '6g' && slot2 == '5g') || (rep_on && slot2 == '6g'));
 	let can_mlo = false;
 	if (cfg.mlo_supported && cfg.mlo && !rep_on && slot0 && slot2) {
 		let rs0 = cfg.radios[slot0], rs2 = cfg.radios[slot2];
@@ -3321,17 +3321,27 @@ if (cmd == 'status') {
 	let was_en = (ctx.get('u60_wifi', 'repeater', 'enabled') ?? '0') == '1';
 	ctx.set('u60_wifi', 'repeater', 'enabled', en ? '1' : '0');
 	if (en) {
+		let r2_en = (ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1' ? '1' : '0';
+		let r5_en = (ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1' ? '1' : '0';
+		let r6_en = (ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1' ? '1' : '0';
 		if (!was_en) {
-			let cur_mask = sprintf('%s,%s,%s',
-				(ctx.get('u60_wifi', 'radio_2g', 'enabled') ?? '1') == '1' ? '1' : '0',
-				(ctx.get('u60_wifi', 'radio_5g', 'enabled') ?? '1') == '1' ? '1' : '0',
-				(ctx.get('u60_wifi', 'radio_6g', 'enabled') ?? '0') == '1' ? '1' : '0');
+			let cur_mask = sprintf('%s,%s,%s', r2_en, r5_en, r6_en);
 			ctx.set('u60_wifi', 'repeater', 'saved_radios', cur_mask);
 		}
 		let apb = ctx.get('u60_wifi', 'repeater', 'ap_band') || '5g';
 		if (apb != '2g' && apb != '5g' && apb != '6g') apb = '5g';
+		if (!was_en && apb == '6g' && r6_en != '1' && (r5_en == '1' || r2_en == '1')) {
+			apb = (r5_en == '1') ? '5g' : '2g';
+			ctx.set('u60_wifi', 'repeater', 'ap_band', apb);
+		}
 		for (let ob in ['2g', '5g', '6g'])
 			ctx.set('u60_wifi', `radio_${ob}`, 'enabled', (ob == apb) ? '1' : '0');
+		if (apb == '6g') {
+			let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
+			if (cc == 'CN' || cc == '00') ctx.set('u60_wifi', 'global', 'country_code', 'US');
+		}
+		fs.unlink(IDLE_SLEEP_FILE);
+		fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	} else {
 		let sr = split(ctx.get('u60_wifi', 'repeater', 'saved_radios') || '', ',');
 		if (length(sr) == 3 && (sr[0] == '1' || sr[1] == '1' || sr[2] == '1')) {
@@ -3438,6 +3448,8 @@ if (cmd == 'status') {
 			let cc = ctx.get('u60_wifi', 'global', 'country_code') || 'US';
 			if (cc == 'CN' || cc == '00') ctx.set('u60_wifi', 'global', 'country_code', 'US');
 		}
+		fs.unlink(IDLE_SLEEP_FILE);
+		fs.writefile(IDLE_SINCE_FILE, '' + mono_uptime_sec());
 	} else if (was_en) {
 		let sr = split(ctx.get('u60_wifi', 'repeater', 'saved_radios') || '', ',');
 		if (length(sr) == 3 && (sr[0] == '1' || sr[1] == '1' || sr[2] == '1')) {
@@ -3508,8 +3520,9 @@ if (cmd == 'status') {
 	for (let c in (st.clients || [])) {
 		if (!c.wired) w_cnt++;
 	}
+	let rep_live = !!(st.repeater && st.repeater.enabled && length(st.repeater.ssid || '') > 0);
 	let any_en = st.radios['2g'].enabled || st.radios['5g'].enabled || st.radios['6g'].enabled;
-	if (st.idle_off_min > 0 && w_cnt == 0 && any_en && !st.idle_sleeping) {
+	if (st.idle_off_min > 0 && w_cnt == 0 && any_en && !st.idle_sleeping && !rep_live) {
 		fs.writefile(APPLYING_FILE, '' + time());
 		fs.writefile(IDLE_SLEEP_FILE, '' + time());
 		fs.unlink(IDLE_SINCE_FILE);

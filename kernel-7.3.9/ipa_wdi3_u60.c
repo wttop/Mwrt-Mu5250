@@ -173,6 +173,22 @@ MODULE_PARM_DESC(u60_usb_gsi_enable,
  * while excess flows seamlessly stay in Linux nf_flowtable (@ft) software fast-path.
  */
 #define U60_WDI3_MAX_HW_BI_CONNS	24U
+/* Anti-thrashing & P2P/PCDN swarm isolation for the 24-slot HW offload table:
+ *  - Cap concurrent UDP bi_conns sharing one local (client_ip, sport) at 2
+ *    (admits all 1-socket-per-server games/VoIP/QUIC + STUN, while keeping
+ *    single-port P2P/PCDN swarms in Linux nf_flowtable + fq qdisc).
+ *  - Cap one LAN client's concurrent HW UDP share at 10/24 slots unless it can
+ *    evict one of its own older UDP flows, preventing a multi-port P2P client
+ *    from starving another LAN client's low-latency game/voice UDP flows.
+ *  - Enforce a 2s minimum HW install hold before eviction and coalesce
+ *    data-plane QMI 0x37 DL filter syncs (50ms burst batch, 400ms min interval
+ *    + byte-exact rule-set deduplication).
+ */
+#define U60_WDI3_MAX_UDP_FANOUT_PER_SPORT	2U
+#define U60_WDI3_MAX_UDP_HW_PER_CLIENT		10U
+#define U60_WDI3_MIN_HW_HOLD_JIFFIES		(2 * HZ)
+#define U60_WDI3_QMI_DL_BATCH_MS		50U
+#define U60_WDI3_QMI_DL_MIN_INTERVAL_MS		400U
 
 /* IPA_HW_v6_0 Filter/Route Stats Base registers (verified in ipahal_reg.c:5745-5756) */
 #define U60_IPA60_STAT_FLT_V4_BASE_REG	0x00000734U
@@ -368,6 +384,7 @@ struct u60_bi_conn_entry {
 	u64 last_ul_bytes;
 	u64 last_dl_rt_pkts;
 	u64 last_used_jiffies;
+	u64 hw_installed_jiffies;
 };
 
 /* ---------- 1. SID 0x421 (qcom,sdx75-ipa-wlan-smmu) Page-Refcounted Mirror ---------- */
@@ -713,12 +730,22 @@ static struct {
 	u32 active_bi_v6_cnt;
 	struct u60_bi_conn_entry bi_conns[U60_WDI3_MAX_BI_CONNS];
 
-	struct work_struct qmi_dl_work;
+	struct delayed_work qmi_dl_work;
 	struct delayed_work qmi_ul_retry_work;
 	u32 qmi_ul_retry_left;
 	u32 qmi_dl_last_cnt;
 	int qmi_dl_last_rc;
 	u64 qmi_dl_syncs;
+	u64 last_qmi_dl_jiffies;
+	u64 qmi_dl_gen;
+	bool last_qmi_dl_valid;
+	u32 last_qmi_dl_cached_cnt;
+	struct ipa_u60_dl_qmi_rule last_qmi_dl_rules[U60_WDI3_MAX_HW_BI_CONNS];
+	u64 qmi_dl_coalesced;
+	u64 qmi_dl_dedup_skips;
+	u64 fanout_skipped;
+	u64 client_cap_skipped;
+	u64 hw_bi_evictions;
 	bool ft_indr_registered;
 	u64 tc_ft_replace_calls;
 	u64 tc_ft_destroy_calls;
@@ -876,6 +903,49 @@ static inline bool u60_any_ipa_pm_held(void)
 static inline bool u60_any_offload_pipe_active(void)
 {
 	return READ_ONCE(g_wdi3.pipes_active) || READ_ONCE(g_usb_gsi.pipes_active);
+}
+
+static void u60_wdi3_invalidate_qmi_dl_cache_locked(void)
+{
+	g_wdi3.last_qmi_dl_valid = false;
+	g_wdi3.last_qmi_dl_cached_cnt = 0;
+	g_wdi3.qmi_dl_gen++;
+}
+
+static void u60_wdi3_sched_qmi_dl(bool immediate)
+{
+	u64 now, last, next_ok;
+	unsigned long delay;
+
+	if (!READ_ONCE(g_wdi3.ipa_ready) || READ_ONCE(g_wdi3.pm_suspending))
+		return;
+
+	if (immediate) {
+		mod_delayed_work(system_wq, &g_wdi3.qmi_dl_work, 0);
+		return;
+	}
+
+	if (delayed_work_pending(&g_wdi3.qmi_dl_work)) {
+		g_wdi3.qmi_dl_coalesced++;
+		return;
+	}
+
+	now = get_jiffies_64();
+	last = READ_ONCE(g_wdi3.last_qmi_dl_jiffies);
+	delay = msecs_to_jiffies(U60_WDI3_QMI_DL_BATCH_MS);
+	next_ok = last + msecs_to_jiffies(U60_WDI3_QMI_DL_MIN_INTERVAL_MS);
+	if (last && now < next_ok && (next_ok - now) > delay)
+		delay = (unsigned long)(next_ok - now);
+
+	if (!queue_delayed_work(system_wq, &g_wdi3.qmi_dl_work, delay))
+		g_wdi3.qmi_dl_coalesced++;
+}
+
+static void u60_wdi3_flush_qmi_dl_sync(void)
+{
+	if (delayed_work_pending(&g_wdi3.qmi_dl_work))
+		mod_delayed_work(system_wq, &g_wdi3.qmi_dl_work, 0);
+	flush_delayed_work(&g_wdi3.qmi_dl_work);
 }
 
 static int u60_usb_commit_ep0_filters_locked(struct ipa *ipa);
@@ -2017,8 +2087,9 @@ void ipa_u60_wdi3_commit_modem_ul_routes(void)
 		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
 	if (!g_wdi3.qmi_ul_0x24_notified || !g_usb_gsi.qmi_ul_0x24_notified)
 		g_wdi3.qmi_ul_retry_left = 20;
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
 	if (g_wdi3.ipa && u60_any_offload_pipe_active())
-		schedule_work(&g_wdi3.qmi_dl_work);
+		u60_wdi3_sched_qmi_dl(true);
 	if (g_wdi3.ipa)
 		dev_info(g_wdi3.ipa->dev,
 			 "u60_wdi3: QMI UL routes synced (mux=%u v4=%d/rt%u/id%u v6=%d/rt%u/id%u 0x23_specs=%u ep2_specs=%u scratch2=0x%08x)\n",
@@ -2514,6 +2585,7 @@ static bool u60_wdi3_quiesce_v4_nat_for_reinit_locked(struct ipa *ipa,
 				r->v6.daddr = bc->v6.sta_ip;
 			}
 			rc = ipa_u60_qmi_install_wan_dl_rules(ipa, rules, n);
+			u60_wdi3_invalidate_qmi_dl_cache_locked();
 			g_wdi3.qmi_dl_last_cnt = n;
 			g_wdi3.qmi_dl_last_rc = rc;
 			g_wdi3.qmi_dl_syncs++;
@@ -3277,6 +3349,7 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 {
 	struct ipa_u60_dl_qmi_rule *rules;
 	struct ipa *ipa;
+	u64 snap_gen;
 	u32 i, n = 0;
 	int rc, ul_rc = 0, usb_ul_rc = 0;
 
@@ -3332,6 +3405,20 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 			r->v6.daddr = c->v6.sta_ip;
 		}
 	}
+
+	if (g_wdi3.last_qmi_dl_valid &&
+	    g_wdi3.last_qmi_dl_cached_cnt == n &&
+	    (n == 0 || memcmp(rules, g_wdi3.last_qmi_dl_rules,
+			      n * sizeof(*rules)) == 0)) {
+		u60_wdi3_retire_dl_slots_locked(ipa, 0, rules, n);
+		g_wdi3.qmi_dl_dedup_skips++;
+		mutex_unlock(&g_wdi3.lock);
+		kfree(rules);
+		return;
+	}
+
+	snap_gen = g_wdi3.qmi_dl_gen;
+	WRITE_ONCE(g_wdi3.last_qmi_dl_jiffies, get_jiffies_64());
 	mutex_unlock(&g_wdi3.lock);
 
 	rc = ipa_u60_qmi_install_wan_dl_rules(ipa, rules, n);
@@ -3341,6 +3428,15 @@ static void u60_wdi3_qmi_dl_work_fn(struct work_struct *work)
 	g_wdi3.qmi_dl_last_cnt = n;
 	g_wdi3.qmi_dl_last_rc = rc;
 	g_wdi3.qmi_dl_syncs++;
+	if (rc == 0 && g_wdi3.qmi_dl_gen == snap_gen) {
+		if (n > 0)
+			memcpy(g_wdi3.last_qmi_dl_rules, rules,
+			       n * sizeof(*rules));
+		g_wdi3.last_qmi_dl_cached_cnt = n;
+		g_wdi3.last_qmi_dl_valid = true;
+	} else if (rc != 0) {
+		u60_wdi3_invalidate_qmi_dl_cache_locked();
+	}
 	mutex_unlock(&g_wdi3.lock);
 
 	kfree(rules);
@@ -3366,6 +3462,7 @@ static void u60_wdi3_teardown_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	u60_accum_and_free_flow_cnt_locked(g_wdi3.ipa, c->ul_cnt_id, c->is_ipv6);
 	c->ul_cnt_id = 0;
 	c->hw_installed = false;
+	c->hw_installed_jiffies = 0;
 
 	if (c->is_ipv6) {
 		if (g_wdi3.active_bi_v6_cnt)
@@ -3378,20 +3475,86 @@ static void u60_wdi3_teardown_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 		*out_need_commit = true;
 }
 
-static int u60_wdi3_find_evictable_hw_bi_victim_locked(int skip_idx, u8 new_proto)
+static bool u60_wdi3_same_client_ip(const struct u60_bi_conn_entry *c,
+				    bool is_ipv6, __be32 priv_ip,
+				    const struct in6_addr *sta_ip6)
+{
+	if (c->is_ipv6 != is_ipv6)
+		return false;
+	if (!is_ipv6)
+		return c->v4.priv_ip == priv_ip;
+	return sta_ip6 && ipv6_addr_equal(&c->v6.sta_ip, sta_ip6);
+}
+
+static u32 u60_wdi3_count_udp_sport_locked(bool is_ipv6, __be32 priv_ip,
+					   const struct in6_addr *sta_ip6,
+					   __be16 priv_port, int skip_idx,
+					   bool hw_only)
+{
+	u32 cnt = 0, k;
+
+	for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
+		const struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[k];
+
+		if ((int)k == skip_idx || !c->slot_used)
+			continue;
+		if (hw_only && !c->hw_installed)
+			continue;
+		if (c->ip_proto != IPPROTO_UDP || c->priv_port != priv_port)
+			continue;
+		if (u60_wdi3_same_client_ip(c, is_ipv6, priv_ip, sta_ip6))
+			cnt++;
+	}
+	return cnt;
+}
+
+static u32 u60_wdi3_count_client_udp_hw_locked(bool is_ipv6, __be32 priv_ip,
+					       const struct in6_addr *sta_ip6,
+					       int skip_idx)
+{
+	u32 cnt = 0, k;
+
+	for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
+		const struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[k];
+
+		if ((int)k == skip_idx || !c->slot_used || !c->hw_installed)
+			continue;
+		if (c->ip_proto != IPPROTO_UDP)
+			continue;
+		if (u60_wdi3_same_client_ip(c, is_ipv6, priv_ip, sta_ip6))
+			cnt++;
+	}
+	return cnt;
+}
+
+static int u60_wdi3_find_evictable_hw_bi_victim_ext_locked(
+	int skip_idx, u8 new_proto, bool only_same_client,
+	bool is_ipv6, __be32 priv_ip, const struct in6_addr *sta_ip6)
 {
 	struct ipa *ipa = g_wdi3.ipa;
 	u64 now = get_jiffies_64();
 	int victim = -1;
+	int victim_tier = 0;
 	u64 victim_age = 0;
 	u32 k;
 
 	for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
 		struct u60_bi_conn_entry *cand = &g_wdi3.bi_conns[k];
-		u64 cur_p = 0, cur_b = 0, age;
-		bool evictable = false;
+		u64 cur_p = 0, cur_b = 0, age, hold;
+		int tier = 0;
 
 		if ((int)k == skip_idx || !cand->slot_used || !cand->hw_installed)
+			continue;
+
+		if (only_same_client &&
+		    (cand->ip_proto != IPPROTO_UDP ||
+		     !u60_wdi3_same_client_ip(cand, is_ipv6, priv_ip, sta_ip6)))
+			continue;
+
+		hold = (cand->hw_installed_jiffies &&
+			now > cand->hw_installed_jiffies) ?
+		       (now - cand->hw_installed_jiffies) : U60_WDI3_MIN_HW_HOLD_JIFFIES;
+		if (hold < U60_WDI3_MIN_HW_HOLD_JIFFIES)
 			continue;
 
 		if (ipa && cand->ul_cnt_id >= U60_CNT_FLOW_BASE &&
@@ -3406,20 +3569,38 @@ static int u60_wdi3_find_evictable_hw_bi_victim_locked(int skip_idx, u8 new_prot
 		age = (now > cand->last_used_jiffies) ?
 		      (now - cand->last_used_jiffies) : 0;
 		if (cand->ip_proto == IPPROTO_UDP) {
-			if (age >= 3 * HZ ||
-			    (new_proto == IPPROTO_TCP && cand->last_ul_pkts == 0 && cur_p == 0))
-				evictable = true;
+			bool is_fanout =
+				u60_wdi3_count_udp_sport_locked(
+					cand->is_ipv6, cand->v4.priv_ip,
+					&cand->v6.sta_ip, cand->priv_port,
+					-1, true) > 1U;
+
+			if (is_fanout && age >= 1 * HZ)
+				tier = 2;
+			else if (age >= 3 * HZ ||
+				 (new_proto == IPPROTO_TCP &&
+				  cand->last_ul_pkts == 0 && cur_p == 0))
+				tier = 1;
 		} else if (age >= 5 * HZ) {
-			evictable = true;
+			tier = 1;
 		}
 
-		if (evictable && (victim < 0 || age >= victim_age)) {
+		if (tier > 0 &&
+		    (victim < 0 || tier > victim_tier ||
+		     (tier == victim_tier && age >= victim_age))) {
 			victim = (int)k;
+			victim_tier = tier;
 			victim_age = age;
 		}
 	}
 
 	return victim;
+}
+
+static int u60_wdi3_find_evictable_hw_bi_victim_locked(int skip_idx, u8 new_proto)
+{
+	return u60_wdi3_find_evictable_hw_bi_victim_ext_locked(
+		skip_idx, new_proto, false, false, 0, NULL);
 }
 
 static bool u60_wdi3_can_accommodate_hw_bi_locked(int skip_idx, u8 new_proto)
@@ -3445,6 +3626,7 @@ static bool u60_wdi3_ensure_hw_bi_capacity_locked(int skip_idx, u8 new_proto,
 
 	u60_wdi3_teardown_bi_conn_hw_locked(&g_wdi3.bi_conns[victim], out_evicted);
 	memset(&g_wdi3.bi_conns[victim], 0, sizeof(g_wdi3.bi_conns[victim]));
+	g_wdi3.hw_bi_evictions++;
 	return (g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <
 	       U60_WDI3_MAX_HW_BI_CONNS;
 }
@@ -3457,7 +3639,7 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	u8 rt_idx = 0, dl_cnt_id;
 	u16 nat_idx = 0, indx_idx = 0;
 	u64 dl_rt_p = 0, dl_rt_b = 0;
-	int ret;
+	int ret = 0;
 
 	if (!ipa)
 		return -ENODEV;
@@ -3482,9 +3664,43 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	if (c->is_ipv6 && !g_wdi3.modem_v6_ul_valid)
 		return -EAGAIN;
 
+	if (c->ip_proto == IPPROTO_UDP) {
+		if (u60_wdi3_count_udp_sport_locked(
+			    c->is_ipv6, c->v4.priv_ip, &c->v6.sta_ip,
+			    c->priv_port, (int)slot_idx, true) >=
+		    U60_WDI3_MAX_UDP_FANOUT_PER_SPORT) {
+			g_wdi3.fanout_skipped++;
+			return -ENOSPC;
+		}
+		if (u60_wdi3_count_client_udp_hw_locked(
+			    c->is_ipv6, c->v4.priv_ip, &c->v6.sta_ip,
+			    (int)slot_idx) >=
+		    U60_WDI3_MAX_UDP_HW_PER_CLIENT) {
+			int self_victim =
+				u60_wdi3_find_evictable_hw_bi_victim_ext_locked(
+					(int)slot_idx, IPPROTO_UDP, true,
+					c->is_ipv6, c->v4.priv_ip,
+					&c->v6.sta_ip);
+
+			if (self_victim < 0) {
+				g_wdi3.client_cap_skipped++;
+				return -ENOSPC;
+			}
+			u60_wdi3_teardown_bi_conn_hw_locked(
+				&g_wdi3.bi_conns[self_victim], &evicted);
+			memset(&g_wdi3.bi_conns[self_victim], 0,
+			       sizeof(g_wdi3.bi_conns[self_victim]));
+			g_wdi3.hw_bi_evictions++;
+		}
+	}
+
 	if (!u60_wdi3_ensure_hw_bi_capacity_locked((int)slot_idx, c->ip_proto,
-						   &evicted))
-		return -ENOSPC;
+						   &evicted)) {
+		ret = -ENOSPC;
+		if (evicted)
+			goto err_sync_evicted;
+		return ret;
+	}
 
 	if (c->is_usb)
 		ret = u60_usb_ensure_dl_route_locked(ipa, c->sta_mac, c->ap_mac,
@@ -3537,6 +3753,7 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	(void)u60_wdi3_read_fnr_counter(ipa, dl_cnt_id, &dl_rt_p, &dl_rt_b);
 	c->last_dl_rt_pkts = dl_rt_p;
 	c->last_used_jiffies = get_jiffies_64();
+	c->hw_installed_jiffies = c->last_used_jiffies;
 	c->hw_installed = true;
 
 	if (c->is_ipv6)
@@ -3556,11 +3773,11 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	if (ret) {
 		u60_wdi3_teardown_bi_conn_hw_locked(c, NULL);
 		if (evicted)
-			schedule_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_sched_qmi_dl(false);
 		return ret;
 	}
 
-	schedule_work(&g_wdi3.qmi_dl_work);
+	u60_wdi3_sched_qmi_dl(false);
 	return 0;
 
 err_sync_evicted:
@@ -3569,7 +3786,7 @@ err_sync_evicted:
 			(void)u60_wdi3_commit_ep1_filters_locked(ipa);
 		if (g_usb_gsi.pipes_active)
 			(void)u60_usb_commit_ep0_filters_locked(ipa);
-		schedule_work(&g_wdi3.qmi_dl_work);
+		u60_wdi3_sched_qmi_dl(false);
 	}
 	return ret;
 }
@@ -3890,6 +4107,26 @@ static int u60_wdi3_tc_ft_replace(struct net_device *dev,
 	}
 
 	if (!slot) {
+		if (basic.key->ip_proto == IPPROTO_UDP) {
+			if (u60_wdi3_count_udp_sport_locked(
+				    is_ipv6, priv_ip, &sta_ip6, priv_port,
+				    -1, false) >=
+			    U60_WDI3_MAX_UDP_FANOUT_PER_SPORT) {
+				g_wdi3.fanout_skipped++;
+				mutex_unlock(&g_wdi3.lock);
+				return -ENOSPC;
+			}
+			if (u60_wdi3_count_client_udp_hw_locked(
+				    is_ipv6, priv_ip, &sta_ip6, -1) >=
+			    U60_WDI3_MAX_UDP_HW_PER_CLIENT &&
+			    u60_wdi3_find_evictable_hw_bi_victim_ext_locked(
+				    -1, IPPROTO_UDP, true, is_ipv6,
+				    priv_ip, &sta_ip6) < 0) {
+				g_wdi3.client_cap_skipped++;
+				mutex_unlock(&g_wdi3.lock);
+				return -ENOSPC;
+			}
+		}
 		if (free_idx < 0 ||
 		    !u60_wdi3_can_accommodate_hw_bi_locked(-1, basic.key->ip_proto)) {
 			mutex_unlock(&g_wdi3.lock);
@@ -3998,7 +4235,7 @@ static int u60_wdi3_tc_ft_destroy(struct net_device *dev,
 		else if (!was_usb && g_wdi3.pipes_active)
 			(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
 		if (u60_any_offload_pipe_active())
-			schedule_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_sched_qmi_dl(false);
 	}
 	mutex_unlock(&g_wdi3.lock);
 	return 0;
@@ -4256,7 +4493,7 @@ static void u60_wdi3_peer_purge_work_fn(struct work_struct *work)
 	if (changed && g_wdi3.ipa && g_wdi3.pipes_active && !g_wdi3.pm_suspending)
 		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
 	if (bi_changed && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending)
-		schedule_work(&g_wdi3.qmi_dl_work);
+		u60_wdi3_sched_qmi_dl(false);
 	mutex_unlock(&g_wdi3.lock);
 }
 
@@ -4609,7 +4846,8 @@ static int u60_wdi3_resume_locked(void)
 
 	if (!g_wdi3.qmi_ul_0x24_notified)
 		g_wdi3.qmi_ul_retry_left = 20;
-	schedule_work(&g_wdi3.qmi_dl_work);
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
+	u60_wdi3_sched_qmi_dl(true);
 	return 0;
 }
 
@@ -4623,6 +4861,7 @@ static void u60_wdi3_deactivate_locked(void)
 	WRITE_ONCE(g_wdi3.pipes_active, false);
 	WRITE_ONCE(g_wdi3.pipes_allocated, false);
 	g_wdi3.pipes_paused = false;
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
 
 	if (g_wdi3.wlan_registered && g_wdi3.wlan.on_pipes_deactivated)
 		g_wdi3.wlan.on_pipes_deactivated(g_wdi3.wlan.priv);
@@ -4842,7 +5081,8 @@ static int u60_wdi3_try_activate_locked(void)
 	g_wdi3.pipes_paused = false;
 	WRITE_ONCE(g_wdi3.pipes_active, true);
 	g_wdi3.qmi_ul_retry_left = 20;
-	schedule_work(&g_wdi3.qmi_dl_work);
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
+	u60_wdi3_sched_qmi_dl(true);
 	dev_info(ipa->dev,
 		 "u60_wdi3: WDI3_V2 ACTIVE (RX ch0/ep1 ev=%u db=%pa scratch2=0x%08x, TX ch3/ep34 ev=%u db=%pa bank=%u pkt_ofst=%u)\n",
 		 g_wdi3.rx_evt_ring_id, &rx_gsi_db_pa, g_wdi3.rx_scratch2_cur,
@@ -5515,6 +5755,11 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		   g_wdi3.nat_active_entries, g_wdi3.nat_inserts, g_wdi3.nat_deletes);
 	seq_printf(m, "qmi_dl_0x37: syncs=%llu last_cnt=%u last_rc=%d\n",
 		   g_wdi3.qmi_dl_syncs, g_wdi3.qmi_dl_last_cnt, g_wdi3.qmi_dl_last_rc);
+	seq_printf(m, "qmi_dl_anti_jitter: coalesced=%llu dedup=%llu\n",
+		   g_wdi3.qmi_dl_coalesced, g_wdi3.qmi_dl_dedup_skips);
+	seq_printf(m, "bi_anti_thrash: fanout_skip=%llu client_cap_skip=%llu evictions=%llu\n",
+		   g_wdi3.fanout_skipped, g_wdi3.client_cap_skipped,
+		   g_wdi3.hw_bi_evictions);
 	seq_printf(m, "tc_setup_ft: indr=%d replace=%llu destroy=%llu stats=%llu\n",
 		   g_wdi3.ft_indr_registered, g_wdi3.tc_ft_replace_calls,
 		   g_wdi3.tc_ft_destroy_calls, g_wdi3.tc_ft_stats_calls);
@@ -5980,10 +6225,10 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		if (g_wdi3.ipa && g_usb_gsi.pipes_active)
 			ret = u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
 		if (bi_changed)
-			schedule_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_sched_qmi_dl(true);
 		mutex_unlock(&g_wdi3.lock);
 		if (bi_changed)
-			flush_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_flush_qmi_dl_sync();
 		return ret ? ret : (ssize_t)count;
 	}
 
@@ -6053,7 +6298,7 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		}
 		mutex_unlock(&g_wdi3.lock);
 		if (!ret)
-			flush_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_flush_qmi_dl_sync();
 		return ret ? ret : (ssize_t)count;
 	}
 
@@ -6113,7 +6358,7 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		}
 		mutex_unlock(&g_wdi3.lock);
 		if (!ret)
-			flush_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_flush_qmi_dl_sync();
 		return ret ? ret : (ssize_t)count;
 	}
 
@@ -6122,10 +6367,11 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		g_wdi3.wan_mux_id = (u8)mux;
 		g_wdi3.qmi_ul_0x24_notified = false;
 		g_wdi3.qmi_ul_0x24_sig = 0;
+		u60_wdi3_invalidate_qmi_dl_cache_locked();
 		u60_wdi3_update_rx_qmap_id_locked();
 		u60_wdi3_refresh_modem_ul_routes_locked();
 		if (g_wdi3.ipa && g_wdi3.pipes_active)
-			schedule_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_sched_qmi_dl(true);
 		mutex_unlock(&g_wdi3.lock);
 		return (ssize_t)count;
 	}
@@ -6150,11 +6396,11 @@ static ssize_t u60_wdi3_ctrl_write(struct file *file, const char __user *ubuf,
 		}
 		if (need_commit && g_wdi3.ipa && g_wdi3.pipes_active) {
 			ret = u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
-			schedule_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_sched_qmi_dl(true);
 		}
 		mutex_unlock(&g_wdi3.lock);
 		if (bi_found) {
-			flush_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_flush_qmi_dl_sync();
 			return ret ? ret : (ssize_t)count;
 		}
 		ret = ipa_u60_wdi3_ul_flow_destroy(cookie);
@@ -6226,7 +6472,7 @@ static int u60_wdi3_pm_notify(struct notifier_block *nb,
 		if (READ_ONCE(g_wdi3.ipa_ready)) {
 			cancel_delayed_work_sync(&g_wdi3.qmi_ul_retry_work);
 			flush_work(&g_wdi3.peer_purge_work);
-			flush_work(&g_wdi3.qmi_dl_work);
+			u60_wdi3_flush_qmi_dl_sync();
 		}
 		break;
 	case PM_POST_SUSPEND:
@@ -6245,7 +6491,7 @@ static int u60_wdi3_pm_notify(struct notifier_block *nb,
 void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 {
 	INIT_WORK(&g_wdi3.peer_purge_work, u60_wdi3_peer_purge_work_fn);
-	INIT_WORK(&g_wdi3.qmi_dl_work, u60_wdi3_qmi_dl_work_fn);
+	INIT_DELAYED_WORK(&g_wdi3.qmi_dl_work, u60_wdi3_qmi_dl_work_fn);
 	INIT_DELAYED_WORK(&g_wdi3.qmi_ul_retry_work, u60_wdi3_qmi_ul_retry_work_fn);
 	INIT_WORK(&g_usb_gsi.sm_work, u60_usb_gsi_sm_work_fn);
 	if (!g_usb_gsi.wq)
@@ -6288,9 +6534,10 @@ void ipa_u60_wdi3_on_modem_crashed(struct ipa *ipa)
 		return;
 
 	cancel_delayed_work_sync(&g_wdi3.qmi_ul_retry_work);
-	cancel_work_sync(&g_wdi3.qmi_dl_work);
+	cancel_delayed_work_sync(&g_wdi3.qmi_dl_work);
 
 	mutex_lock(&g_wdi3.lock);
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
 	for (i = 0; i < U60_WDI3_MAX_UL_V4_FLOWS; i++) {
 		if (g_wdi3.ul_v4_flows[i].active) {
 			u60_accum_and_free_flow_cnt_locked(
@@ -6386,7 +6633,7 @@ void ipa_u60_wdi3_on_ipa_teardown(struct ipa *ipa)
 	}
 	cancel_delayed_work_sync(&g_wdi3.qmi_ul_retry_work);
 	cancel_work_sync(&g_wdi3.peer_purge_work);
-	cancel_work_sync(&g_wdi3.qmi_dl_work);
+	cancel_delayed_work_sync(&g_wdi3.qmi_dl_work);
 
 	mutex_lock(&g_wdi3.lock);
 	u60_wdi3_deactivate_locked();
@@ -7339,7 +7586,7 @@ static void u60_usb_gsi_purge_usb_flows_locked(void)
 	if (g_wdi3.ipa && g_usb_gsi.pm_held && !g_wdi3.suspended)
 		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
 	if (bi_changed && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending)
-		schedule_work(&g_wdi3.qmi_dl_work);
+		u60_wdi3_sched_qmi_dl(true);
 	mutex_unlock(&g_wdi3.lock);
 }
 
@@ -7678,8 +7925,9 @@ again:
 
 	mutex_lock(&g_wdi3.lock);
 	g_wdi3.qmi_ul_retry_left = 20;
+	u60_wdi3_invalidate_qmi_dl_cache_locked();
 	mutex_unlock(&g_wdi3.lock);
-	schedule_work(&g_wdi3.qmi_dl_work);
+	u60_wdi3_sched_qmi_dl(true);
 
 	dev_info(ipa->dev,
 		 "u60_usb_gsi: %s ACTIVE on %s (speed=%u maxp=%u buf=%uB OUT ch14/ep%u rsc=%u ev=%u ch_db=%pad, IN ch28/ep%u rsc=%u ev=%u ch_db=%pad)\n",

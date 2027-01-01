@@ -43,24 +43,31 @@ EOF
 	rm -f "$TMP_CNF" "${KEY_FILE}.tmp" "${CERT_FILE}.tmp"
 }
 
+# The user can enable airplane mode while an AT command or a DMS query is pending.
+voice_set_modem_mode() {
+	[ ! -f "$STATE_DIR/airplane-mode.enabled" ] || return 0
+	/usr/sbin/u60-nas-ctl at "AT+CFUN=$1" >/dev/null 2>&1 && return 0
+	[ ! -f "$STATE_DIR/airplane-mode.enabled" ] || return 0
+	qmicli -d qrtr://3 --dms-set-operating-mode="$2" >/dev/null 2>&1 || :
+}
+
 modem_graceful_reload() {
-	/usr/sbin/u60-nas-ctl at "AT+CFUN=0" >/dev/null 2>&1 || \
-		qmicli -d qrtr://3 --dms-set-operating-mode=low-power >/dev/null 2>&1 || :
+	[ ! -f "$STATE_DIR/airplane-mode.enabled" ] || return 0
+	voice_set_modem_mode 0 low-power
 	sleep 2
-	/usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1 || \
-		qmicli -d qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+	voice_set_modem_mode 1 online
 	for _i in $(seq 1 15); do
+		[ ! -f "$STATE_DIR/airplane-mode.enabled" ] || return 0
 		op="$(qmicli -d qrtr://3 --dms-get-operating-mode 2>/dev/null || :)"
 		if printf '%s\n' "$op" | grep -q "Mode: 'online'"; then
 			break
 		fi
-		if [ ! -f "$STATE_DIR/airplane-mode.enabled" ] && \
-		   printf '%s\n' "$op" | grep -qE "Mode: '(low-power|shutting-down|persistent-low-power)'"; then
-			/usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1 || \
-				qmicli -d qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+		if printf '%s\n' "$op" | grep -qE "Mode: '(low-power|shutting-down|persistent-low-power)'"; then
+			voice_set_modem_mode 1 online
 		fi
 		sleep 1
 	done
+	[ ! -f "$STATE_DIR/airplane-mode.enabled" ] || return 0
 	/etc/init.d/u60-5g restart >/dev/null 2>&1 || :
 }
 
@@ -211,8 +218,7 @@ start_hal() {
 		*)
 			if [ ! -f "$STATE_DIR/airplane-mode.enabled" ] && \
 			   qmicli -d qrtr://3 --dms-get-operating-mode 2>/dev/null | grep -qE "Mode: '(low-power|shutting-down|persistent-low-power)'"; then
-				/usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1 || \
-					qmicli -d qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+				voice_set_modem_mode 1 online
 			fi
 			;;
 	esac

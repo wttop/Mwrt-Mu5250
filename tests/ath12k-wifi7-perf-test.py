@@ -40,6 +40,8 @@ class Wifi7PerfAndMloTest(unittest.TestCase):
         self.assertIn("U60_MAC80211_AP_RX_PROTECTED_EHT_TTLM", PATCH)
         self.assertIn("ath12k_wmi_u60_send_mlo_peer_t2lm", PATCH)
         self.assertIn("WMI_MLO_PEER_TID_TO_LINK_MAP_CMDID", PATCH)
+        if "U60_ATH12K_ASSOC_RESP_TTLM_VALID_LINKS_GUARD" in PATCH:
+            self.assertIn("ieee80211_mle_basic_sta_prof_size_ok", PATCH)
 
     def test_wdi3_rx_peer_2g_reclaim_and_tx_stall_watchdog(self):
         self.assertIn("on_rx_peer_pkt", WDI3_H)

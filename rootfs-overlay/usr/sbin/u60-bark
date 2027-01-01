@@ -1488,7 +1488,7 @@ if (cmd == 'status') {
 		woken[fp] = now;
 		save_woken(woken);
 		let tok = wake_tok || fp;
-		system(`(${CTL_BIN} sms-list --readonly > ${TMP_DIR}/u60-scr-sms.json.tmp 2>/dev/null && mv ${TMP_DIR}/u60-scr-sms.json.tmp ${TMP_DIR}/u60-scr-sms.json) 3>&-`);
+		system(`${CTL_BIN} sms-list --readonly 3>&- >/dev/null 2>&1`);
 		fs.writefile(`${TMP_DIR}/u60-wake-sms`, tok + '\n');
 		system('kill -USR1 $(pidof u60-screen-ui) 3>&- >/dev/null 2>&1 || true');
 	};

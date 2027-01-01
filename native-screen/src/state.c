@@ -2243,7 +2243,7 @@ int state_wake_idle_wifi(u60_state_t *s, uint32_t now_ms)
 
 void state_request_sms_refresh(void)
 {
-    run_bg("/usr/bin/u60-ctl sms-list > " SMS_CACHE ".tmp && mv " SMS_CACHE ".tmp " SMS_CACHE);
+    run_bg("/usr/bin/u60-ctl sms-list");
 }
 
 int state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now_ms)

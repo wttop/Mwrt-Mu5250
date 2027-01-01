@@ -338,9 +338,15 @@ while :; do
 		# Arm MPSS OTA QoS capture BEFORE bringing RF online so cold-boot auto-attached
 		# 5G SA / LTE PDU sessions (e.g. China Telecom ctlte/ctnet) are captured on first attach.
 		run_qmi_diag arm-ambr >/dev/null 2>&1 || :
-		log "Modem cold-booted in CFUN=0 ($dms_out); turning radio online (CFUN=1)"
-		/usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1 || \
-			qmicli --device=qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+		# Airplane mode can be enabled while DIAG or the AT request is pending.
+		if [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ]; then
+			if /usr/sbin/u60-nas-ctl at "AT+CFUN=1" >/dev/null 2>&1; then
+				log "Requested radio online via AT after DMS report ($dms_out)"
+			elif [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ]; then
+				qmicli --device=qrtr://3 --dms-set-operating-mode=online >/dev/null 2>&1 || :
+				log "Requested radio online via DMS after AT failure ($dms_out)"
+			fi
+		fi
 	fi
 	attempt=$((attempt + 1))
 	if [ "$attempt" -ge 45 ]; then
@@ -474,13 +480,26 @@ fi
 # On live SIM hot-swap / eSIM profile switch (especially same-carrier swaps where Qualcomm MCFG
 # does not reload .mbn or drop Initial Attach PDN) or after restoring CID 1, perform a clean
 # RF LPM detach/re-attach so NAS negotiates a fresh attach APN for the current SIM.
+reattach_cfun() (
+	exec 8>/tmp/u60-at.lock
+	_i=0
+	while ! flock -n 8 2>/dev/null; do
+		_i=$((_i + 1))
+		[ "$_i" -lt 25 ] || exit 1
+		sleep 0.2
+	done
+	# Recheck under the lock, including after the detach delay.
+	[ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] || exit 1
+	/usr/sbin/u60-nas-ctl at "AT+CFUN=$1" >/dev/null 2>&1
+)
+
 if [ "$reattach_needed" = "true" ] || [ "$reattach_needed" = "1" ]; then
 	if [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && \
 	   ! grep -qE '"call_state":"(dialing|alerting|incoming|active|holding|waiting)"' /tmp/u60-voice-state.json 2>/dev/null; then
-		log "Refreshing modem NAS attach context for SIM ${cur_sim_iccid:-unknown} (cid1_restored=$cid1_changed)..."
-		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 25 ] || exit 1; sleep 0.2; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=4' >/dev/null 2>&1 ) || :
+		log "Refreshing modem NAS attach context (cid1_restored=$cid1_changed)..."
+		reattach_cfun 4 || :
 		sleep 1
-		( exec 8>/tmp/u60-at.lock; _i=0; while ! flock -n 8 2>/dev/null; do _i=$((_i+1)); [ $_i -lt 25 ] || exit 1; sleep 0.2; done; /usr/sbin/u60-nas-ctl at 'AT+CFUN=1' >/dev/null 2>&1 ) || :
+		reattach_cfun 1 || :
 		sleep 1
 	fi
 fi
@@ -671,7 +690,7 @@ elif [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
 	PROFILE=0
 	export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
 	APN_ARGS="--apn=$cfg_apn"
-	log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB iccid=${cur_sim_iccid:-unknown}"
+	log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
 elif [ "$SUB" = "2" ] && [ -n "$auto_apn" ]; then
 	PROFILE=0
 	export U60_CALL_AUTH=NONE
@@ -680,12 +699,16 @@ fi
 
 # Wait for NAS PS registration before launching WDS start_network so cold-boot RF search
 # never triggers transient QMI CallFailed (14) restart loops.
-nas_wait=0
-nas_logged=0
-while [ "$nas_wait" -lt 25 ]; do
+stop_if_data_disabled() {
 	if [ -f /data/openwrt-custom/state/mobile-data.disabled ] || [ -f /data/openwrt-custom/state/airplane-mode.enabled ]; then
 		exit 0
 	fi
+}
+
+nas_wait=0
+nas_logged=0
+while [ "$nas_wait" -lt 25 ]; do
+	stop_if_data_disabled
 	if [ "$SUB" = "2" ] && [ -x /usr/sbin/u60-nas-ctl ]; then
 		nas_ss="$(/usr/sbin/u60-nas-ctl nas-poll internal 2>/dev/null || :)"
 		if printf '%s\n' "$nas_ss" | grep -q '"registered":true'; then
@@ -705,10 +728,12 @@ while [ "$nas_wait" -lt 25 ]; do
 	sleep 1 &
 	wait $! || exit 0
 done
+# Registration may have succeeded, or the final sleep expired, after a toggle.
+stop_if_data_disabled
 
 [ -n "$cur_sim_iccid" ] && printf '%s\n' "$cur_sim_iccid" > /tmp/run/u60-5g.iccid 2>/dev/null || rm -f /tmp/run/u60-5g.iccid
 : > /tmp/run/u60-5g-booted 2>/dev/null || :
-log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE iccid=${cur_sim_iccid:-unknown})"
+log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} sub=$SUB ep=$EP_IFACE mux=$MUX_ID profile=$PROFILE ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
 # shellcheck disable=SC2086
 /usr/sbin/u60-qmi-wwan --node=3 --ep-iface="$EP_IFACE" --mux-id="$MUX_ID" --profile="$PROFILE" --subscription="$SUB" \
 	--ip-family="$IP_FAM" $APN_ARGS \

@@ -1638,7 +1638,7 @@ function poll_sms_summary() {
 		             (total_cnt > 0 && cur_sig != prev_sms_sig && cached_slow.sms_latest_time >= prev_sms_time);
 		if (is_new) {
 			let wake_tok = (cached_slow.sms_latest_time != '') ? `ts:${cached_slow.sms_latest_time}` : cur_sig;
-			system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
+			system('/usr/bin/u60-ctl sms-list >/dev/null 2>&1');
 			fs.writefile('/tmp/u60-wake-sms', wake_tok + '\n');
 			system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
 			if (fs.access(BARK_CFG))
@@ -3844,7 +3844,7 @@ function build_full_state(ui_active) {
 			} else {
 				g_wifi_down_since = 0;
 			}
-			if (!ap_up || w_cli > 0 || scr_is_on || has_usb_any || wifi_idle_off_min <= 0) {
+			if (!ap_up || w_cli > 0 || scr_is_on || has_usb_any || wifi_idle_off_min <= 0 || wj.repeater?.enabled) {
 				fs.writefile('/tmp/u60-wifi-idle-since', '' + uptime);
 			} else {
 				let since_u = int(read_first('/tmp/u60-wifi-idle-since', '0')) || 0;
@@ -4309,7 +4309,7 @@ if (ARGV[0] == '--sms-now') {
 	prev_sms_time = cur.sms_latest_time || '';
 	prev_sms_sig = `${prev_sms_cnt}|${prev_sms_time}|${cur.sms_latest_sender || ''}`;
 	poll_sms_summary();
-	system('/usr/bin/u60-ctl sms-list > /tmp/u60-scr-sms.json.tmp 2>/dev/null && mv /tmp/u60-scr-sms.json.tmp /tmp/u60-scr-sms.json');
+	system('/usr/bin/u60-ctl sms-list >/dev/null 2>&1');
 	if (cached_slow.sms_count > 0) {
 		let sig = `${cached_slow.sms_count}|${cached_slow.sms_latest_time}|${cached_slow.sms_latest_sender}`;
 		let wake_tok = (cached_slow.sms_latest_time != '') ? `ts:${cached_slow.sms_latest_time}` : sig;

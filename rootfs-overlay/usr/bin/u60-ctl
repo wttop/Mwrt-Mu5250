@@ -197,18 +197,20 @@ function simToken(slot) {
 
 /* Persist only a positively identified primary data profile. Secondary SIM
  * WDS sessions and Ethernet use different routing and must not touch CID 1. */
-function apnProfilePlan(cfg, previous) {
+function apnProfilePlan(cfg, previous, reset_profile) {
 	let ethernet = cfg.pdp_type == 'Ethernet';
 	let saved = previous.profile_restore;
-	if (sh('/usr/sbin/u60-sim current') != 'external') {
+	let slot = sh('/usr/sbin/u60-sim current');
+	let unavailable = function() {
+		/* A transient query failure must not consume the only restore point. */
 		if (saved) cfg.profile_restore = saved;
+		if (slot != 'internal' && (reset_profile || (saved && cfg.mode == 'auto' && !ethernet)))
+			return { error: 'apn_profile_unavailable' };
 		return { status: 'session_only' };
-	}
+	};
+	if (slot != 'external') return unavailable();
 	let token = simToken('external');
-	if (!token) {
-		if (saved) cfg.profile_restore = saved;
-		return { status: 'session_only' };
-	}
+	if (!token) return unavailable();
 	let sim_changed = !!(saved && saved.token != token);
 	if (ethernet && !saved) return { status: 'session_only', config_changed: sim_changed };
 	let list = sh('qmicli -d qrtr://3 --wds-get-lte-attach-pdn-list');
@@ -222,11 +224,20 @@ function apnProfilePlan(cfg, previous) {
 	}
 	if (!match(list, /Current list: '1'/) || !match(profile, /APN type: 'default'/) ||
 	    !match(profile, /PDP context number: '1'/) || !match(profile, /APN disabled: 'no'/))
-		return { status: 'session_only', config_changed: sim_changed };
+		return unavailable();
 	let row = match(plmnAT('AT+CGDCONT?'), /\+CGDCONT:[ \t]*1,"(IP|IPV6|IPV4V6)","([a-zA-Z0-9._-]{0,100})"/);
 	let apn = match(profile, /APN: '([^']*)'/);
-	if (!row || !apn || lc(row[2]) != lc(apn[1]) || match(row[2], /^(ims|sos|emergency)(\.|$)/i))
-		return { status: 'session_only', config_changed: sim_changed };
+	if (!row || !apn || lc(row[2]) != lc(apn[1]) || match(row[2], /^(ims|sos|emergency|xcap|v2x_ip|v2x_non_ip)(\.|$)/i))
+		return unavailable();
+	/* Only an explicit reset may clear an unknown baseline. A different SIM can
+	 * legitimately use the same APN as a previous manual override. */
+	if (reset_profile && cfg.mode == 'auto' && !ethernet) {
+		let before = { apn: row[2], pdp_type: row[1], token };
+		let target = { apn: '', pdp_type: cfg.pdp_type };
+		return { status: 'cid1', before, target, token,
+		         changed: before.apn != '' || before.pdp_type != target.pdp_type,
+		         config_changed: !!saved };
+	}
 	let carrier_of = function(s) {
 		let ef = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${s} imsi`);
 		if (!match(ef || '', /^[0-9a-fA-F]{16,24}$/)) return '';
@@ -268,7 +279,7 @@ function apnProfilePlan(cfg, previous) {
 	} : before;
 	let target = ethernet ? original : { apn: cfg.mode == 'manual' ? cfg.apn : original.apn, pdp_type: cfg.pdp_type };
 	if (!match(target.apn, /^[A-Za-z0-9._-]{0,100}$/) || !match(target.pdp_type, /^(IP|IPV6|IPV4V6)$/) ||
-	    match(target.apn, /^(ims|sos|emergency)(\.|$)/i)) return { error: 'apn_profile_protected' };
+	    match(target.apn, /^(ims|sos|emergency|xcap|v2x_ip|v2x_non_ip)(\.|$)/i)) return { error: 'apn_profile_protected' };
 	let changed = lc(before.apn) != lc(target.apn) || before.pdp_type != target.pdp_type;
 	if (lc(original.apn) != lc(target.apn) || original.pdp_type != target.pdp_type)
 		cfg.profile_restore = { ...original, applied: target };
@@ -863,9 +874,8 @@ function annotate_sms_read(messages, read_arr) {
 }
 
 function save_scr_sms_cache(obj) {
-	let tmp = `${SCR_SMS_CACHE}.tmp.${MY_PID}`;
-	fs.writefile(tmp, sprintf('%J\n', obj));
-	fs.rename(tmp, SCR_SMS_CACHE);
+	// Publish here only. Callers may refresh concurrently and must not re-publish stdout.
+	return writeJsonAtomic(SCR_SMS_CACHE, obj);
 }
 
 function load_sms_archive() {
@@ -1073,12 +1083,11 @@ function collect_sms_list(readonly, skip_lock) {
 		});
 	}
 
-	if (alock) alock.close();
-
 	sort(singles, (a, b) => (b.time > a.time) ? 1 : ((b.time < a.time) ? -1 : (b.index - a.index)));
 	let unread_count = annotate_sms_read(singles, read_arr);
 	let res = { ok: true, count: length(singles), unread_count, messages: singles, nv_slots_used: nv_raw_cnt };
 	save_scr_sms_cache(res);
+	if (alock) alock.close();
 	return res;
 }
 
@@ -1889,11 +1898,23 @@ if (cmd == 'signaling') {
 		let at_lock = lockFileRetry('/tmp/u60-at.lock', 0600, 25, 200);
 		if (at_lock) {
 			let plan = apnProfilePlan(next_cfg, cur);
-			if (!plan.error) {
-				if (plan.changed && writeApnProfile(plan.target, plan.token))
+			let failure = plan.error;
+			if (!failure && plan.changed) {
+				if (decodeEfIccid(plan.token) != sim.iccid)
+					failure = 'sim_changed';
+				else if (!writeApnProfile(plan.target, plan.token))
+					failure = 'apn_readback_failed';
+				else
 					cid1_changed = true;
-				if (res.dirty || plan.changed || plan.config_changed)
-					writeJsonAtomic(APN_CFG, next_cfg);
+			}
+			if (!failure && (res.dirty || plan.changed || plan.config_changed) &&
+			    !writeJsonAtomic(APN_CFG, next_cfg))
+				failure = 'config_write_failed';
+			if (failure) {
+				at_lock.close();
+				lock.close();
+				print(sprintf('%J\n', { ok: false, error: failure }));
+				exit(1);
 			}
 			at_lock.close();
 		} else if (res.dirty) {
@@ -2032,7 +2053,11 @@ if (cmd == 'signaling') {
 		print('{"ok":false,"error":"busy"}\n');
 		exit(1);
 	}
-	let plan = apnProfilePlan(next_cfg, cur);
+	let reset_profile = p.reset_profile === true && p.mode == 'auto' && pdp != 'Ethernet';
+	let plan = apnProfilePlan(next_cfg, cur, reset_profile);
+	if ((plan.changed || (reset_profile && plan.status == 'cid1')) &&
+	    (!sim.iccid || sim.slot != 'external' || decodeEfIccid(plan.token) != sim.iccid))
+		plan.error = 'sim_changed';
 	if (plan.error) {
 		at_lock.close();
 		lock.close();
@@ -2075,7 +2100,8 @@ if (cmd == 'signaling') {
 				iccid: sim.iccid,
 				slot: sim.slot,
 				carrier: sim.carrier,
-				pending_reattach_iccid: '',
+				/* apn-sync runs after the write and will see an unchanged CID 1. */
+				pending_reattach_iccid: (plan.changed || last_sim.pending_reattach_iccid == sim.iccid) ? sim.iccid : '',
 				updated: time()
 			});
 		}

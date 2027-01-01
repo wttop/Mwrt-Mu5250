@@ -968,8 +968,8 @@ return view.extend({
 						? (j.eth_mode === 'bridge' ? 'Ethernet · L2 透传桥接' : 'Ethernet · 三层 NAT 路由')
 						: pdpLabelZh(j.pdp_type);
 					var apnTxt = (j.mode === 'manual' && j.apn) ? j.apn : '自动默认';
-					if (j.profile_sync === 'session_only' && j.mode === 'manual' && j.pdp_type !== 'Ethernet') {
-						toastInfo('已保存拨号 APN；未确认可安全写入的默认数据配置，未修改基带 CID。');
+					if (j.profile_sync === 'session_only' && j.pdp_type !== 'Ethernet') {
+						toastInfo('已保存拨号配置，未修改基带 CID。');
 					} else if (j.apply === 'unchanged') {
 						toastInfo('APN 与承载配置未变更，保持当前连接无需重拨');
 					} else if (j.apply === 'deferred') {
@@ -979,7 +979,12 @@ return view.extend({
 						window.setTimeout(function() { self.refreshAllFromState(false); }, 3200);
 					}
 				} else {
-					ui.addNotification(null, E('p', 'APN / PDP 配置保存失败：' + ((j && j.error) || (res && res.stderr) || '')), 'warning');
+					var reason = (j && j.error) || (res && res.stderr) || '';
+					if (reason === 'apn_profile_unavailable')
+						reason = '无法确认外卡的默认数据 CID，已保留原配置，请待基带就绪后重试。';
+					if (reason === 'sim_changed')
+						reason = 'SIM 卡已切换或尚未就绪，请刷新后重试。';
+					ui.addNotification(null, E('p', 'APN / PDP 配置保存失败：' + reason), 'warning');
 				}
 			}).catch(function(err) {
 				ui.addNotification(null, E('p', 'APN / PDP 请求异常：' + (err && err.message ? err.message : err)), 'danger');
@@ -1161,6 +1166,7 @@ return view.extend({
 						syncApnUi();
 						return submitApnConfig({
 							mode: 'auto',
+							reset_profile: true,
 							apn: '',
 							pdp_type: 'IPV4V6',
 							eth_mode: 'router',
@@ -1169,7 +1175,7 @@ return view.extend({
 							password: ''
 						}, '正在恢复默认自动 APN 与 IPv4/IPv6 双栈承载...');
 					}
-				}, [ '恢复默认自动双栈' ])
+				}, [ '重置为自动双栈（清除外卡默认 APN）' ])
 			]),
 			E('p', { 'class': 'u60-lk-sub' }, [
 				'修改 APN 或 PDP 承载协议栈后，蜂窝数据会话将自动重拨生效；支持 IPv4/IPv6 双栈、单栈以及 3GPP 5G SA 二层 Ethernet PDU 会话承载 (rmnet_eth0)。'
