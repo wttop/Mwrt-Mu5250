@@ -243,6 +243,7 @@ QMI_LIBS=(
 "$CC" "${COMMON_CFLAGS[@]}" -static "$REPO_ROOT/src/u60-unshare.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/unshare"
 "$CC" "${COMMON_CFLAGS[@]}" -static "$REPO_ROOT/src/u60-slot-a-fastboot-patch.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-slot-a-fastboot-patch"
 "$CC" "${COMMON_CFLAGS[@]}" -static "$REPO_ROOT/src/u60-reboot-bootloader.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-reboot-bootloader"
+"$CC" "${COMMON_CFLAGS[@]}" -static "$REPO_ROOT/src/u60-kmsgd.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-kmsgd"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-ipa-ctl.c"  -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-ipa-ctl"
 "$CC" "${COMMON_CFLAGS[@]}" "$REPO_ROOT/src/u60-nsmount.c"  -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-nsmount"
 
@@ -309,7 +310,7 @@ done
     -lssl -lcrypto -o "$OUT_BIN_DIR/u60-lpac"
 rm -rf "$LPAC_WORK"
 
-for b in unshare u60-slot-a-fastboot-patch u60-reboot-bootloader u60-ipa-ctl u60-nsmount \
+for b in unshare u60-slot-a-fastboot-patch u60-reboot-bootloader u60-kmsgd u60-ipa-ctl u60-nsmount \
          u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl u60-sim u60-smtp-send \
          libu60_ipacm_shim.so u60-lpac; do
     [ -f "$OUT_BIN_DIR/$b" ] && "$STRIP" "$OUT_BIN_DIR/$b" && chmod 0755 "$OUT_BIN_DIR/$b"
@@ -381,6 +382,7 @@ verify_aarch64_elf \
     "$OUT_BIN_DIR/unshare" \
     "$OUT_BIN_DIR/u60-slot-a-fastboot-patch" \
     "$OUT_BIN_DIR/u60-reboot-bootloader" \
+    "$OUT_BIN_DIR/u60-kmsgd" \
     "$OUT_BIN_DIR/u60-ipa-ctl" \
     "$OUT_BIN_DIR/u60-nsmount" \
     "$OUT_BIN_DIR/u60-qmi-diag" \
@@ -432,11 +434,13 @@ for kb in qrtr-lookup qrtr-cfg rmtfs; do
     chmod 0755 "$KDIR/bin/$kb"
 done
 cp -pf "$OUT_BIN_DIR/u60-reboot-bootloader" "$KDIR/bin/u60-reboot-bootloader"
+cp -pf "$OUT_BIN_DIR/u60-kmsgd" "$KDIR/bin/u60-kmsgd"
 verify_aarch64_elf \
     "$KDIR/bin/qrtr-lookup" \
     "$KDIR/bin/qrtr-cfg" \
     "$KDIR/bin/rmtfs" \
-    "$KDIR/bin/u60-reboot-bootloader"
+    "$KDIR/bin/u60-reboot-bootloader" \
+    "$KDIR/bin/u60-kmsgd"
 
 PYCRATE_SRC="$WORK_DIR/pycrate"
 [ -d "$PYCRATE_SRC/.git" ] || git clone --depth 1 https://github.com/pycrate-org/pycrate.git "$PYCRATE_SRC"

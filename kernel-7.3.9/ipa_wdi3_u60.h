@@ -144,6 +144,7 @@ void ipa_u60_wdi3_record_modem_ul_route(u8 mux_id, bool is_ipv6, u8 qmi_action,
 					u32 meta_mask, u32 meta_val,
 					bool is_pure_ack);
 void ipa_u60_wdi3_commit_modem_ul_routes(void);
+void ipa_u60_wdi3_on_modem_crashed(struct ipa *ipa);
 
 int ipa_u60_wdi3_ul_flow_replace(const struct ipa_u60_ul_flow_spec *spec,
 				 bool require_sta_peer);
@@ -259,6 +260,7 @@ static inline void ipa_u60_wdi3_record_modem_ul_route(u8 mux_id, bool is_ipv6,
 						      u32 meta_val,
 						      bool is_pure_ack) {}
 static inline void ipa_u60_wdi3_commit_modem_ul_routes(void) {}
+static inline void ipa_u60_wdi3_on_modem_crashed(struct ipa *ipa) {}
 static inline int ipa_u60_wdi3_ul_flow_replace(const struct ipa_u60_ul_flow_spec *spec,
 					       bool require_sta_peer)
 {

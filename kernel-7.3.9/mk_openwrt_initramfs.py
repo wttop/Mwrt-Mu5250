@@ -435,6 +435,21 @@ echo "=== STAGE-1 START mode=$BOOT_MODE kernel=$(uname -a) ===" > /data/mainline
 klog "Mounted /data (userdata)"
 mkdir -p "$STATE_DIR"
 
+# Correct Stock OS localtime RTC (+8h = +28800s) immediately on early Stage-1 boot using last_utc_epoch
+if [ -r "$STATE_DIR/last_utc_epoch" ]; then
+    _seed_utc="$(tr -dc '0-9' < "$STATE_DIR/last_utc_epoch" 2>/dev/null || true)"
+    _cur_ep="$(date +%s 2>/dev/null || echo 0)"
+    _up_s="$(awk '{printf "%d\n", int($1)}' /proc/uptime 2>/dev/null || echo 0)"
+    if [ -n "$_seed_utc" ] && [ "$_seed_utc" -gt 1767225600 ] 2>/dev/null; then
+        _exp_ep=$((_seed_utc + _up_s))
+        _diff_ep=$((_cur_ep - _exp_ep))
+        if [ "$_cur_ep" -lt 1767225600 ] 2>/dev/null || { [ "$_diff_ep" -ge 21600 ] && [ "$_diff_ep" -le 50400 ]; } 2>/dev/null; then
+            date -u -s "@$_exp_ep" >/dev/null 2>&1 || date -s "@$_exp_ep" >/dev/null 2>&1 || true
+            klog "Corrected early system clock from last_utc_epoch ($_cur_ep -> $_exp_ep)"
+        fi
+    fi
+fi
+
 _pon_ev="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/event_power_on_event 2>/dev/null || true)"
 _pon_boot="$(tr -d ' \t\r\n' < /sys/class/power/zte_power/boot 2>/dev/null || true)"
 _had_poff_once=0
@@ -485,8 +500,18 @@ _cmdline="$(cat /proc/cmdline 2>/dev/null || echo '')"
 printf '=== ML-KMSG BOOT START %s | rtc_epoch=%s | slot=%s | mode=%s ===\ncmdline: %s\n' \
     "$(uname -a)" "$_rtc_ep" "$BOOT_SLOT" "$BOOT_MODE" "$_cmdline" > "$STATE_DIR/ml-kmsg.log" 2>/dev/null || true
 printf '=== ML-WIFI-DIAG START %s (mode=%s) ===\n' "$(uname -a)" "$BOOT_MODE" > "$STATE_DIR/ml-wifi-diag.log" 2>/dev/null || true
-dd if=/dev/kmsg bs=8192 >> "$STATE_DIR/ml-kmsg.log" 2>/dev/null </dev/null &
-KMSG_REC_PID=$!
+start_kmsg_recorder() {
+    for _km in /usr/sbin/u60-kmsgd "$CUSTOM_BASE/bin/u60-kmsgd" "$ROOTFS/usr/sbin/u60-kmsgd"; do
+        if [ -x "$_km" ]; then
+            "$_km" "$STATE_DIR/ml-kmsg.log" >/dev/null 2>&1 </dev/null &
+            KMSG_REC_PID=$!
+            return 0
+        fi
+    done
+    dd if=/dev/kmsg bs=8192 >> "$STATE_DIR/ml-kmsg.log" 2>/dev/null </dev/null &
+    KMSG_REC_PID=$!
+}
+start_kmsg_recorder
 
 # Archive any preserved pstore/ramoops records from the previous boot before continuing
 if ls /sys/fs/pstore/* >/dev/null 2>&1; then
@@ -1119,8 +1144,7 @@ while true; do
         reboot -f
     fi
     if [ -n "${KMSG_REC_PID:-}" ] && ! kill -0 "$KMSG_REC_PID" 2>/dev/null; then
-        dd if=/dev/kmsg bs=8192 >> "$STATE_DIR/ml-kmsg.log" 2>/dev/null </dev/null &
-        KMSG_REC_PID=$!
+        start_kmsg_recorder
     fi
     _diag_tick=$(( _diag_tick + 1 ))
     if [ "$_diag_tick" -ge 4 ]; then
@@ -1205,6 +1229,9 @@ def main():
         tool_p = OUT_DIR / "bin" / sbin_tool
         assert tool_p.is_file(), f"Missing required mainline helper binary: {tool_p}"
         include_files[f"ml-overlay/usr/sbin/{sbin_tool}"] = (tool_p.read_bytes(), 0o755)
+    kmsgd_p = OUT_DIR / "bin" / "u60-kmsgd"
+    if kmsgd_p.is_file():
+        include_files["ml-overlay/usr/sbin/u60-kmsgd"] = (kmsgd_p.read_bytes(), 0o755)
     splash_p = ROOT / "bin" / "u60-bootsplash"
     if splash_p.exists():
         include_files["ml-overlay/usr/sbin/u60-bootsplash"] = (splash_p.read_bytes(), 0o755)

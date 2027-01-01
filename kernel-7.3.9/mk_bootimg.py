@@ -59,7 +59,7 @@ def main():
     ap.add_argument("--key", default=KEY_DEFAULT, help="Path to vble-qti.key")
     ap.add_argument(
         "--cmdline",
-        default="console=ttyMSM0,115200n8 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=5 oops=panic hung_task_panic=1 softlockup_panic=1 loglevel=7",
+        default="console=ttyMSM0,115200n8 clk_ignore_unused pd_ignore_unused regulator_ignore_unused reboot=panic_warm panic=5 oops=panic hung_task_panic=1 softlockup_panic=1 loglevel=7",
         help="Kernel command line ( <= 511 chars )",
     )
     args = ap.parse_args()

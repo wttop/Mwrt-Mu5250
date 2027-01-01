@@ -2015,6 +2015,8 @@ void ipa_u60_wdi3_commit_modem_ul_routes(void)
 	if (g_wdi3.ipa && g_usb_gsi.hw_connected && g_usb_gsi.pm_held &&
 	    !g_wdi3.suspended && !g_wdi3.pm_suspending)
 		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
+	if (!g_wdi3.qmi_ul_0x24_notified || !g_usb_gsi.qmi_ul_0x24_notified)
+		g_wdi3.qmi_ul_retry_left = 20;
 	if (g_wdi3.ipa && u60_any_offload_pipe_active())
 		schedule_work(&g_wdi3.qmi_dl_work);
 	if (g_wdi3.ipa)
@@ -2425,6 +2427,113 @@ static int u60_nat_table_dma_one_locked(struct ipa *ipa, u8 tbl_type,
 static void u60_wdi3_teardown_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 						bool *out_need_commit);
 
+/*
+ * Quiesce all hardware IPv4 SRC_NAT / DST_NAT references BEFORE wiping
+ * g_wdi3.nat_virt and issuing IP_V4_NAT_INIT for a new WAN IPv4 address:
+ *   1. Disable ul_v4_nat_en / nat_hw_ready and purge all IPv4 UL flows & bi_conns.
+ *   2. Commit EP1 (WLAN) & EP0 (USB) filter tables so zero SRC_NAT rules remain.
+ *   3. Push remaining IPv6-only DL rules to Q6 so zero DST_NAT rules remain.
+ *   4. Issue an IPAHAL_HPS_CLEAR barrier so in-flight packets finish traversing
+ *      g_wdi3.nat_dma before CPU memset() zeroes the 24 KiB NAT DMA table.
+ */
+static bool u60_wdi3_quiesce_v4_nat_for_reinit_locked(struct ipa *ipa,
+						      int skip_bi_slot)
+{
+	bool had_v4_ul = false, had_v4_dl = false;
+	u32 k;
+
+	lockdep_assert_held(&g_wdi3.lock);
+
+	g_wdi3.ul_v4_nat_en = false;
+	g_wdi3.nat_hw_ready = false;
+	g_wdi3.nat_active_entries = 0;
+
+	for (k = 0; k < U60_WDI3_MAX_UL_V4_FLOWS; k++) {
+		if (g_wdi3.ul_v4_flows[k].active) {
+			u60_accum_and_free_flow_cnt_locked(
+				ipa, g_wdi3.ul_v4_flows[k].cnt_id, false);
+			g_wdi3.ul_v4_flows[k].active = false;
+			had_v4_ul = true;
+		}
+	}
+	g_wdi3.active_ul_v4_cnt = 0;
+
+	for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
+		if ((int)k == skip_bi_slot)
+			continue;
+		if (g_wdi3.bi_conns[k].slot_used &&
+		    !g_wdi3.bi_conns[k].is_ipv6) {
+			if (g_wdi3.bi_conns[k].hw_installed) {
+				g_wdi3.bi_conns[k].nat_abs_idx = 0;
+				g_wdi3.bi_conns[k].indx_abs_idx = 0;
+				u60_wdi3_teardown_bi_conn_hw_locked(
+					&g_wdi3.bi_conns[k], &had_v4_dl);
+				had_v4_ul = true;
+			}
+			memset(&g_wdi3.bi_conns[k], 0,
+			       sizeof(g_wdi3.bi_conns[k]));
+		}
+	}
+
+	if (ipa && g_wdi3.pipes_active)
+		(void)u60_wdi3_commit_ep1_filters_locked(ipa);
+	if (ipa && g_usb_gsi.pipes_active)
+		(void)u60_usb_commit_ep0_filters_locked(ipa);
+
+	if (ipa && (had_v4_dl || g_wdi3.qmi_dl_last_cnt > 0) &&
+	    u60_any_offload_pipe_active() && !g_wdi3.pm_suspending) {
+		struct ipa_u60_dl_qmi_rule *rules;
+		u32 n = 0;
+
+		rules = kcalloc(U60_WDI3_MAX_BI_CONNS, sizeof(*rules),
+				GFP_KERNEL);
+		if (rules) {
+			int rc;
+
+			for (k = 0;
+			     k < U60_WDI3_MAX_BI_CONNS &&
+			     n < U60_WDI3_MAX_HW_BI_CONNS;
+			     k++) {
+				const struct u60_bi_conn_entry *bc =
+					&g_wdi3.bi_conns[k];
+				struct ipa_u60_dl_qmi_rule *r;
+
+				if (!bc->slot_used || !bc->hw_installed ||
+				    !bc->is_ipv6)
+					continue;
+				r = &rules[n++];
+				r->is_ipv6 = true;
+				r->ip_proto = bc->ip_proto;
+				r->mux_id = g_wdi3.wan_mux_id;
+				r->rt_tbl_idx = bc->ap_rt_idx;
+				r->dst_nat = false;
+				r->rule_id = bc->dl_rule_id;
+				r->sport = bc->target_port;
+				r->dport = bc->priv_port;
+				r->v6.saddr = bc->v6.target_ip;
+				r->v6.daddr = bc->v6.sta_ip;
+			}
+			rc = ipa_u60_qmi_install_wan_dl_rules(ipa, rules, n);
+			g_wdi3.qmi_dl_last_cnt = n;
+			g_wdi3.qmi_dl_last_rc = rc;
+			g_wdi3.qmi_dl_syncs++;
+			kfree(rules);
+		}
+	}
+
+	if (ipa && u60_any_offload_pipe_active() && u60_any_ipa_pm_held() &&
+	    !g_wdi3.suspended && !g_wdi3.pm_suspending) {
+		struct gsi_trans *clr_trans = ipa_cmd_trans_alloc(ipa, 1);
+
+		if (clr_trans) {
+			ipa_cmd_register_write_add(clr_trans, 0, 0, 0, false);
+			gsi_trans_commit_wait(clr_trans);
+		}
+	}
+
+	return had_v4_ul || had_v4_dl;
+}
+
 static int u60_wdi3_ensure_nat_init_locked(struct ipa *ipa, u32 pub_ip_h)
 {
 	const struct ipa_mem *pdn_mem;
@@ -2462,23 +2571,8 @@ static int u60_wdi3_ensure_nat_init_locked(struct ipa *ipa, u32 pub_ip_h)
 	if (g_wdi3.nat_hw_ready && g_wdi3.nat_pub_ip_h == pub_ip_h)
 		return 0;
 
-	if (g_wdi3.nat_hw_ready && g_wdi3.nat_pub_ip_h != pub_ip_h) {
-		u32 k;
-
-		for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
-			if (g_wdi3.bi_conns[k].slot_used &&
-			    !g_wdi3.bi_conns[k].is_ipv6) {
-				if (g_wdi3.bi_conns[k].hw_installed) {
-					g_wdi3.bi_conns[k].nat_abs_idx = 0;
-					g_wdi3.bi_conns[k].indx_abs_idx = 0;
-					u60_wdi3_teardown_bi_conn_hw_locked(
-						&g_wdi3.bi_conns[k], NULL);
-				}
-				memset(&g_wdi3.bi_conns[k], 0,
-				       sizeof(g_wdi3.bi_conns[k]));
-			}
-		}
-	}
+	if (g_wdi3.nat_hw_ready && g_wdi3.nat_pub_ip_h != pub_ip_h)
+		(void)u60_wdi3_quiesce_v4_nat_for_reinit_locked(ipa, -1);
 
 	/* Initialize or re-initialize (on WAN IP change) DDR NAT & PDN[0] */
 	memset(g_wdi3.nat_virt, 0, U60_NAT_DMA_BYTES);
@@ -3402,25 +3496,14 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 		goto err_sync_evicted;
 
 	if (!c->is_ipv6) {
-		/* If WAN IP changed across redial, flush stale IPv4 bi_conns first */
+		/* If WAN IP changed across redial, quiesce EP1/EP0 SRC_NAT,
+		 * Q6 DL DST_NAT, and drain IPA HPS pipeline BEFORE NAT re-init.
+		 */
 		if (g_wdi3.nat_hw_ready &&
 		    g_wdi3.nat_pub_ip_h != ntohl(c->v4.pub_ip)) {
-			u32 k;
-
-			for (k = 0; k < U60_WDI3_MAX_BI_CONNS; k++) {
-				if (k != slot_idx &&
-				    g_wdi3.bi_conns[k].slot_used &&
-				    !g_wdi3.bi_conns[k].is_ipv6) {
-					if (g_wdi3.bi_conns[k].hw_installed) {
-						g_wdi3.bi_conns[k].nat_abs_idx = 0;
-						g_wdi3.bi_conns[k].indx_abs_idx = 0;
-						u60_wdi3_teardown_bi_conn_hw_locked(
-							&g_wdi3.bi_conns[k], &evicted);
-					}
-					memset(&g_wdi3.bi_conns[k], 0,
-					       sizeof(g_wdi3.bi_conns[k]));
-				}
-			}
+			if (u60_wdi3_quiesce_v4_nat_for_reinit_locked(
+				    ipa, (int)slot_idx))
+				evicted = true;
 		}
 
 		ret = u60_wdi3_nat_insert_locked(ipa,
@@ -6196,6 +6279,91 @@ void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 	if (READ_ONCE(g_usb_gsi.desired_active) && g_usb_gsi.wq)
 		queue_work(g_usb_gsi.wq, &g_usb_gsi.sm_work);
 }
+
+void ipa_u60_wdi3_on_modem_crashed(struct ipa *ipa)
+{
+	u32 i;
+
+	if (!READ_ONCE(g_wdi3.ipa_ready))
+		return;
+
+	cancel_delayed_work_sync(&g_wdi3.qmi_ul_retry_work);
+	cancel_work_sync(&g_wdi3.qmi_dl_work);
+
+	mutex_lock(&g_wdi3.lock);
+	for (i = 0; i < U60_WDI3_MAX_UL_V4_FLOWS; i++) {
+		if (g_wdi3.ul_v4_flows[i].active) {
+			u60_accum_and_free_flow_cnt_locked(
+				g_wdi3.ipa, g_wdi3.ul_v4_flows[i].cnt_id,
+				false);
+			g_wdi3.ul_v4_flows[i].active = false;
+		}
+	}
+	for (i = 0; i < U60_WDI3_MAX_UL_V6_FLOWS; i++) {
+		if (g_wdi3.ul_v6_flows[i].active) {
+			u60_accum_and_free_flow_cnt_locked(
+				g_wdi3.ipa, g_wdi3.ul_v6_flows[i].cnt_id,
+				true);
+			g_wdi3.ul_v6_flows[i].active = false;
+		}
+	}
+	for (i = 0; i < U60_WDI3_MAX_BI_CONNS; i++) {
+		if (g_wdi3.bi_conns[i].slot_used) {
+			if (g_wdi3.bi_conns[i].hw_installed) {
+				g_wdi3.bi_conns[i].nat_abs_idx = 0;
+				g_wdi3.bi_conns[i].indx_abs_idx = 0;
+				u60_wdi3_teardown_bi_conn_hw_locked(
+					&g_wdi3.bi_conns[i], NULL);
+			}
+			memset(&g_wdi3.bi_conns[i], 0,
+			       sizeof(g_wdi3.bi_conns[i]));
+		}
+	}
+	g_wdi3.active_ul_v4_cnt = 0;
+	g_wdi3.active_ul_v6_cnt = 0;
+	g_wdi3.active_bi_v4_cnt = 0;
+	g_wdi3.active_bi_v6_cnt = 0;
+
+	/* Reset Q6 QMI UL/DL & DDR NAT state so post-SSR modem boot re-inits cleanly */
+	g_wdi3.qmi_0x23_spec_cnt = 0;
+	memset(g_wdi3.qmi_0x23_specs, 0, sizeof(g_wdi3.qmi_0x23_specs));
+	g_wdi3.ep2_hw_spec_cnt = 0;
+	memset(g_wdi3.ep2_hw_specs, 0, sizeof(g_wdi3.ep2_hw_specs));
+	memset(g_wdi3.ep2_hw_ptrs, 0, sizeof(g_wdi3.ep2_hw_ptrs));
+	g_wdi3.modem_v4_ul_valid = false;
+	g_wdi3.modem_v6_ul_valid = false;
+	g_wdi3.qmi_ul_0x24_notified = false;
+	g_wdi3.qmi_ul_0x24_sig = 0;
+	g_wdi3.qmi_ul_retry_left = 0;
+	g_wdi3.qmi_dl_last_cnt = 0;
+	g_usb_gsi.qmi_ul_0x24_notified = false;
+	g_usb_gsi.qmi_ul_0x24_sig = 0;
+	g_wdi3.ul_v4_nat_en = false;
+	g_wdi3.nat_hw_ready = false;
+	g_wdi3.nat_pub_ip_h = 0;
+	g_wdi3.nat_active_entries = 0;
+
+	/* Switch EP1 & EP0 back to exception-only BEFORE ipa_table_reset() zeroes modem routes */
+	if (g_wdi3.ipa && g_wdi3.pipes_allocated && !g_wdi3.pm_suspending)
+		(void)u60_wdi3_commit_ep1_filters_locked(g_wdi3.ipa);
+	if (g_wdi3.ipa && g_usb_gsi.hw_connected && !g_wdi3.pm_suspending)
+		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);
+
+	if (ipa && u60_any_offload_pipe_active() && !g_wdi3.pm_suspending) {
+		struct gsi_trans *clr_trans = ipa_cmd_trans_alloc(ipa, 1);
+
+		if (clr_trans) {
+			ipa_cmd_register_write_add(clr_trans, 0, 0, 0, false);
+			gsi_trans_commit_wait(clr_trans);
+		}
+	}
+
+	if (g_wdi3.ipa)
+		dev_info(g_wdi3.ipa->dev,
+			 "u60_wdi3: quiesced WDI3/USB-GSI WAN offload flows for MPSS SSR recovery\n");
+	mutex_unlock(&g_wdi3.lock);
+}
+EXPORT_SYMBOL_GPL(ipa_u60_wdi3_on_modem_crashed);
 
 void ipa_u60_wdi3_on_ipa_teardown(struct ipa *ipa)
 {

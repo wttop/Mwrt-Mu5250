@@ -93,7 +93,7 @@ make -C "$LINUX_SRC" ARCH=arm64 LLVM=1 -j"$JOBS" Image qcom/sdx75-zte-mu5250.dtb
 
 # 6. Pack & sign AVB_LE Android Boot v2 image for Slot B
 # Note: ramoops@9d200000 is configured natively via Device Tree (/reserved-memory, unbuffered Device-nGnRnE)
-CMDLINE="console=ttyMSM0,115200n8 net.ifnames=0 panic=5 oops=panic hung_task_panic=1 softlockup_panic=1 loglevel=6"
+CMDLINE="console=ttyMSM0,115200n8 net.ifnames=0 reboot=panic_warm panic=5 oops=panic hung_task_panic=1 softlockup_panic=1 loglevel=6"
 
 python3 "$KDIR/mk_bootimg.py" \
     --kernel "$LINUX_SRC/arch/arm64/boot/Image" \

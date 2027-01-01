@@ -178,7 +178,17 @@ run_qmi_diag() {
 	fi
 }
 
+flush_wdi3_hw_flows() {
+	for _wctrl in /sys/kernel/debug/ipa_wdi3_ctrl /proc/1/root/sys/kernel/debug/ipa_wdi3_ctrl; do
+		if [ -w "$_wctrl" ]; then
+			echo clear > "$_wctrl" 2>/dev/null || :
+			break
+		fi
+	done
+}
+
 cleanup() {
+	flush_wdi3_hw_flows
 	if [ -n "$SLP_PID" ] && kill -0 "$SLP_PID" 2>/dev/null; then
 		kill -TERM "$SLP_PID" 2>/dev/null || :
 	fi
@@ -787,12 +797,7 @@ if [ "$IP_FAM" = "12" ] || [ "${PDU_TYPE:-}" = "Ethernet" ]; then
 else
 ip link set dev rmnet_data0 mtu "$mtu" up
 # Flush any stale IPAv6.0 + WDI3 hardware NAT / routed IPv6 flows from a prior 5G PDU session
-for _wctrl in /sys/kernel/debug/ipa_wdi3_ctrl /proc/1/root/sys/kernel/debug/ipa_wdi3_ctrl; do
-	if [ -w "$_wctrl" ]; then
-		echo clear > "$_wctrl" 2>/dev/null || :
-		break
-	fi
-done
+flush_wdi3_hw_flows
 # Apply sdxpinn dual-stage RPS (8/6), IPAv6.0 hardware offloads (rx-gro-hw, GSO, csum), fq_codel ECN & GRO batching
 [ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime >/dev/null 2>&1 || :
 
@@ -993,6 +998,7 @@ run_direct_ping() {
 
 recycle_qmi_session() {
 	log "$1"
+	flush_wdi3_hw_flows
 	rm -f /tmp/run/u60-dpm.ifindex
 	kill -TERM "$QMI_PID" 2>/dev/null || :
 	wait "$QMI_PID" 2>/dev/null || :
@@ -1178,6 +1184,7 @@ done
 
 wait "$QMI_PID" 2>/dev/null
 rc=$?
+flush_wdi3_hw_flows
 rm -f "$STATE_FILE"
 : > /tmp/.u60-force-slow 2>/dev/null || :
 log "u60-qmi-wwan exited with status $rc"

@@ -171,6 +171,7 @@ struct mu5250_bc_dev {
 	bool apsd_post_poll_pending;
 	bool apsd_second_poll_pending;
 	bool apsd_rerun_done;
+	bool apsd_post_poll_done;
 	bool early_pullup_active;
 	u8 apsd_wait_tries;
 	unsigned long data_try_jiffies;
@@ -919,6 +920,7 @@ static void mu5250_bc_update_usb_data_gate(struct mu5250_bc_dev *bc, bool force_
 		bc->apsd_post_poll_pending = false;
 		bc->apsd_second_poll_pending = false;
 		bc->apsd_rerun_done = false;
+		bc->apsd_post_poll_done = false;
 		bc->early_pullup_active = false;
 		bc->apsd_wait_tries = 0;
 		bc->data_try_jiffies = 0;
@@ -935,6 +937,7 @@ static void mu5250_bc_update_usb_data_gate(struct mu5250_bc_dev *bc, bool force_
 		bc->apsd_post_poll_pending = false;
 		bc->apsd_second_poll_pending = false;
 		bc->apsd_rerun_done = false;
+		bc->apsd_post_poll_done = false;
 		bc->apsd_wait_tries = 0;
 		bc->data_try_jiffies = 0;
 	}
@@ -971,7 +974,7 @@ static void mu5250_bc_update_usb_data_gate(struct mu5250_bc_dev *bc, bool force_
 			force_sync = true;
 			next_delay = msecs_to_jiffies(250);
 		} else if (!bc->apsd_rerun_pending && !bc->apsd_post_poll_pending &&
-			   rt == POWER_SUPPLY_USB_TYPE_DCP) {
+			   !bc->apsd_post_poll_done && rt == POWER_SUPPLY_USB_TYPE_DCP) {
 			/* Native hot-plug DCP -> HVDCP_3 handshake in progress (~1.5-2s) */
 			bc->apsd_post_poll_pending = true;
 			next_delay = msecs_to_jiffies(2000);
@@ -1087,11 +1090,13 @@ static void mu5250_bc_chg_check_worker(struct work_struct *work)
 				do_post_poll = true;
 			} else {
 				do_rerun = true;
+				bc->apsd_post_poll_done = false;
 				bc->apsd_post_poll_pending = true;
 			}
 		}
 	} else if (bc->apsd_post_poll_pending) {
 		bc->apsd_post_poll_pending = false;
+		bc->apsd_post_poll_done = true;
 		do_post_poll = true;
 	} else if (bc->apsd_second_poll_pending) {
 		bc->apsd_second_poll_pending = false;
