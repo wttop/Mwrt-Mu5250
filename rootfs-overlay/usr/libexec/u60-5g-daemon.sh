@@ -456,14 +456,13 @@ uim_slot="external"
 
 # Sync per-ICCID APN profile & restore Modem EFS CID 1 if previous same-carrier SIM modified it
 cur_sim_iccid=""
-cid1_changed="false"
-reattach_needed="false"
 if [ -x /usr/bin/u60-ctl ]; then
-	sync_json="$(/usr/bin/u60-ctl apn-sync --consume-reattach 2>/dev/null || :)"
+	sync_json="$(/usr/bin/u60-ctl apn-sync --reattach 2>/dev/null || :)"
 	if [ -n "$sync_json" ]; then
 		cur_sim_iccid="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.iccid' 2>/dev/null || :)"
-		cid1_changed="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.cid1_changed' 2>/dev/null || echo false)"
-		reattach_needed="$(printf '%s\n' "$sync_json" | jsonfilter -e '@.reattach_needed' 2>/dev/null || echo false)"
+		if [ "$(printf '%s\n' "$sync_json" | jsonfilter -e '@.reattach_needed' 2>/dev/null)" = true ]; then
+			log "Modem NAS reattach still pending for the next 5G service start"
+		fi
 	fi
 fi
 if [ -z "$cur_sim_iccid" ] && [ -x /usr/sbin/u60-nas-ctl ]; then
@@ -475,33 +474,6 @@ if [ -z "$cur_sim_iccid" ] && [ -x /usr/sbin/u60-nas-ctl ]; then
 		sub(/F+$/, "", s)
 		if (length(s) >= 15) print s
 	}')"
-fi
-
-# On live SIM hot-swap / eSIM profile switch (especially same-carrier swaps where Qualcomm MCFG
-# does not reload .mbn or drop Initial Attach PDN) or after restoring CID 1, perform a clean
-# RF LPM detach/re-attach so NAS negotiates a fresh attach APN for the current SIM.
-reattach_cfun() (
-	exec 8>/tmp/u60-at.lock
-	_i=0
-	while ! flock -n 8 2>/dev/null; do
-		_i=$((_i + 1))
-		[ "$_i" -lt 25 ] || exit 1
-		sleep 0.2
-	done
-	# Recheck under the lock, including after the detach delay.
-	[ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] || exit 1
-	/usr/sbin/u60-nas-ctl at "AT+CFUN=$1" >/dev/null 2>&1
-)
-
-if [ "$reattach_needed" = "true" ] || [ "$reattach_needed" = "1" ]; then
-	if [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && \
-	   ! grep -qE '"call_state":"(dialing|alerting|incoming|active|holding|waiting)"' /tmp/u60-voice-state.json 2>/dev/null; then
-		log "Refreshing modem NAS attach context (cid1_restored=$cid1_changed)..."
-		reattach_cfun 4 || :
-		sleep 1
-		reattach_cfun 1 || :
-		sleep 1
-	fi
 fi
 
 # Arm MPSS OTA QoS capture (0xB800 5GSM + 0xB0E2 LTE ESM) BEFORE establishing PDU session

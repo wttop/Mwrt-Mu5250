@@ -89,7 +89,45 @@ function readMemoryInfo(text) {
 	return result;
 }
 
-/* Short-lived 1.5s caches so parallel Dashboard polls share a single read */
+function parseU60ClientStats(raw, stFallback) {
+	const rows = [];
+	let monoMs = 0;
+	if (typeof raw === 'string' && raw) {
+		raw.split('\n').forEach((ln) => {
+			const s = ln.trim();
+			if (!s) return;
+			let m = s.match(/^mono_ms\s+(\d+)/);
+			if (m) {
+				monoMs = Number(m[1]);
+				return;
+			}
+			m = s.match(/^([0-9a-fA-F:]{17})\s+(\d+)\s+(\d+)/);
+			if (m) {
+				const rx = Number(m[2]), tx = Number(m[3]);
+				if (Number.isSafeInteger(rx) && Number.isSafeInteger(tx))
+					rows.push([m[1].toLowerCase(), rx, tx]);
+			}
+		});
+	}
+	if (!rows.length && stFallback && stFallback.wifi && Array.isArray(stFallback.wifi.clients)) {
+		monoMs = Number(stFallback.wifi.client_stats_ms || Date.now());
+		stFallback.wifi.clients.forEach((c) => {
+			if (!c || !c.mac) return;
+			const rx = Math.max(0, Math.floor(Number(c.down_bytes || 0)));
+			const tx = Math.max(0, Math.floor(Number(c.up_bytes || 0)));
+			if (Number.isSafeInteger(rx) && Number.isSafeInteger(tx))
+				rows.push([String(c.mac).toLowerCase(), rx, tx]);
+		});
+	}
+	if (!monoMs) monoMs = Date.now();
+	return {
+		source: 'u60_hw',
+		interval: 2,
+		mono_ms: monoMs,
+		columns: ['mac', 'rx_bytes', 'tx_bytes'],
+		data: rows
+	};
+}
 let u60Cache = null, u60CacheAt = 0, u60Inflight = null;
 function getU60State() {
 	const now = Date.now();
@@ -237,10 +275,13 @@ function buildU60Stations(st) {
 		if (!c || c.wired || !c.mac) return;
 		const bandStr = String(c.band || '').toUpperCase().replace(/\s+/g, '');
 		const ifname = bandStr.indexOf('6G') >= 0 ? 'u60_6g' : (bandStr.indexOf('5G') >= 0 ? 'u60_5g' : 'u60_2g');
+		const rate = Math.round(Number(c.tx_mbps || c.rx_mbps || c.rate_mbps || 0));
 		list.push({
 			ifname: ifname,
 			mac: String(c.mac).toLowerCase(),
-			signal: typeof c.signal_dbm === 'number' && c.signal_dbm < 0 ? c.signal_dbm : null
+			signal: typeof c.signal_dbm === 'number' && c.signal_dbm < 0 ? c.signal_dbm : null,
+			mlo: !!(c.mlo || bandStr.indexOf('MLO') >= 0),
+			rate_mbps: rate > 0 ? rate : null
 		});
 	});
 	return list;
@@ -379,17 +420,28 @@ const provider = {
 
 	hostHints: () => callHostHints().catch(() => ({})),
 
-	neighbors: () => fs.read('/proc/net/arp')
-		.catch(() => getDashMetrics().then((m) => m && m.arp))
-		.then((raw) => {
-			if (typeof raw !== 'string' || !raw) return null;
-			const lines = raw.split('\n');
-			if (lines.length <= 1) return raw;
-			/* Keep only downstream LAN bridge (br-lan) ARP entries so upstream WISP peers never appear as clients */
-			return [lines[0]].concat(lines.slice(1).filter((ln) => /\sbr-lan\s*$/.test(ln))).join('\n');
-		}),
+	neighbors: () => Promise.all([
+		fs.read('/proc/net/arp').catch(() => getDashMetrics().then((m) => m && m.arp)),
+		getU60State()
+	]).then(([raw, st]) => {
+		if (typeof raw !== 'string' || !raw) return null;
+		const lines = raw.split('\n');
+		if (lines.length <= 1) return raw;
+		const liveSet = (st && st.wifi && Array.isArray(st.wifi.clients))
+			? new Set(st.wifi.clients.map((c) => c && c.mac ? String(c.mac).toLowerCase() : '').filter(Boolean))
+			: null;
+		/* Keep only active downstream br-lan clients so upstream WISP peers & NUD_STALE offline entries never appear online */
+		return [lines[0]].concat(lines.slice(1).filter((ln) => {
+			if (!/\sbr-lan\s*$/.test(ln)) return false;
+			if (!liveSet) return true;
+			const f = ln.trim().split(/\s+/);
+			return f.length >= 4 && liveSet.has(String(f[3]).toLowerCase());
+		})).join('\n');
+	}),
 
-	deviceTraffic: () => traffic.read('nlbwmon'),
+	deviceTraffic: () => fs.read('/proc/net/u60_client_stats')
+		.then((raw) => parseU60ClientStats(raw, u60Cache))
+		.catch(() => getU60State().then((st) => parseU60ClientStats('', st))),
 
 	conntrack: () => Promise.all([
 		fs.read('/proc/sys/net/netfilter/nf_conntrack_count'),
@@ -508,7 +560,7 @@ return baseclass.extend({
 
 		const dashLink = document.querySelector('link[data-carbon-dash]');
 		const dashQueryVer = dashLink && /[?&]v=([^&#]+)/.exec(dashLink.href || '');
-		const ver = (dashQueryVer ? dashQueryVer[1] : encodeURIComponent((window.L && L.env && L.env.resource_version) || 'u60')) + '-3';
+		const ver = (dashQueryVer ? dashQueryVer[1] : encodeURIComponent((window.L && L.env && L.env.resource_version) || 'u60')) + '-4';
 		ensureStylesheet('/luci-static/carbon/dashboard.css?v=' + ver);
 		/* Hide LuCI default #view / h2 immediately while Carbon scripts load to prevent FOUC */
 		document.body.classList.add('cb-has-dash');

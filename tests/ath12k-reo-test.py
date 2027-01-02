@@ -65,7 +65,8 @@ static int phase;
                   (phase == 1 && dir == DMA_BIDIRECTIONAL)); phase = 2; } while (0)
 '''
 pre += "#define BASE %d\n" % args.baseline
-for s, key in [(rx, "U60_REO_QUAR_MAX_ENTRIES"), (rx, "U60_RX_SPARE_LOW"),
+for s, key in [(rx, "U60_REO_QUAR_HOLD_MS"), (rx, "U60_REO_QUAR_MAX_ENTRIES"),
+               (rx, "U60_RX_SPARE_LOW"),
                ((root / "hal.h").read_text(), "HAL_LINK_DESC_ALIGN")]:
     pre += cut(s, "#define " + key, "\n") + "\n"
 
@@ -104,8 +105,9 @@ static bool ipa_u60_wdi3_pipes_active(void) { return active; }
     cleanup = function(dp, "static void ath12k_dp_cleanup(struct ath12k_base *ab)\n{")
     assert cleanup.index("ath12k_dp_rx_stop_u60") < cleanup.index("ath12k_dp_cc_cleanup")
     assert cleanup.index("ath12k_dp_rx_stop_u60") < cleanup.index("ath12k_dp_srng_common_cleanup")
-    ml = peer[peer.index("Phase 1 registers"):]
+    ml = peer[peer.index("int ath12k_peer_mlo_link_peers_delete("):]
     assert ml.index("ath12k_u60_reo_delete_begin") < ml.index("ath12k_dp_peer_cleanup")
+    assert ml.index("ath12k_dp_peer_cleanup") < ml.index("ath12k_peer_delete_send")
     assert ml.count("ath12k_u60_reo_delete_end") == 2
 
 body = function(rx, "static void ath12k_u60_reo_tid_defer_cleanup")
@@ -114,8 +116,10 @@ pre += "static void clear(struct buf *tid_qbuf) {\n"
 pre += cut(body, start, "if (ab->hw_params") + "}\n"
 drain = function(rx, "static void ath12k_u60_reo_quarantine_drain")
 pre += """static void drain_test(struct ath12k_dp *dp, unsigned int n,
-                                  bool hold_active, bool force, bool young) {
-    struct elem item = {jiffies + (young ? 15 * HZ : 0)}, *q = &item;
+                                  bool del_inflight, bool hold_active,
+                                  bool force, bool young) {
+    struct elem item = {jiffies + (young ? (U60_REO_QUAR_HOLD_MS * HZ / 1000) : 0)}, *q = &item;
+    (void)del_inflight;
     dp->u60_reo_quar_cnt = n;
     for (unsigned int i = 0; i < n; i++) {
 """
@@ -154,24 +158,42 @@ int main(void) {
     assert(d.u60_reo_hold_until == (BASE ? 7 : 31) * HZ);
     printf("offset mismatches=%d/128; deadline=%lu ms after failure\n",
            failures, (d.u60_reo_hold_until - HZ) * 1000 / HZ);
-    drain_test(&d, 256, true, false, true);
+#if BASE
+    drain_test(&d, 256, false, true, false, true);
     assert(d.u60_reo_quar_cnt == 256);
-    drain_test(&d, 300, true, false, true);
+    drain_test(&d, 300, false, true, false, true);
     assert(d.u60_reo_quar_cnt == 256);
-    puts("300 protected entries: 44 early evictions under existing cap");
-    drain_test(&d, 257, false, false, true);
+    drain_test(&d, 257, false, false, false, true);
     assert(d.u60_reo_quar_cnt == 256);
-    drain_test(&d, 257, false, false, false);
+    drain_test(&d, 257, false, false, false, false);
     assert(!d.u60_reo_quar_cnt);
-    drain_test(&d, 257, true, true, true);
+    drain_test(&d, 257, true, true, true, true);
     assert(!d.u60_reo_quar_cnt);
-#if !BASE
+#else
+    assert(U60_REO_QUAR_HOLD_MS == 30000 && U60_REO_QUAR_MAX_ENTRIES == 4096);
+    /* Never prematurely unmap young (<30s) or del_inflight REO descriptors. */
+    drain_test(&d, 5000, false, true, false, true);
+    assert(d.u60_reo_quar_cnt == 5000 && !d.u60_reo_early && !d.u60_reo_early_held);
+    drain_test(&d, 5000, true, true, false, false);
+    assert(d.u60_reo_quar_cnt == 5000 && !d.u60_reo_early && !d.u60_reo_early_held);
+    drain_test(&d, 4096, false, true, false, false);
+    assert(d.u60_reo_quar_cnt == 4096 && !d.u60_reo_early);
+    /* Aged (>=30s) entries with no in-flight delete stay bounded at 4096 during hold. */
+    drain_test(&d, 4140, false, true, false, false);
+    assert(d.u60_reo_quar_cnt == 4096);
+    puts("5000 young/inflight entries: 0 premature unmaps; 4140 aged held entries: capped at 4096");
+    drain_test(&d, 4097, false, false, false, true);
+    assert(d.u60_reo_quar_cnt == 4097);
+    drain_test(&d, 4097, false, false, false, false);
+    assert(!d.u60_reo_quar_cnt);
+    drain_test(&d, 4097, true, true, true, true);
+    assert(!d.u60_reo_quar_cnt);
     assert(ath12k_u60_reo_reap_delay(100, 300, 0, false) == 200);
     assert(ath12k_u60_reo_reap_delay(100, 300, 600, false) == 500);
     assert(ath12k_u60_reo_reap_delay(300, 300, 0, true) == HZ);
     assert(ath12k_u60_reo_reap_delay(300, 300, 0, false) == 1);
     assert(ath12k_u60_reo_reap_delay(ULONG_MAX - 9, 25, 35, false) == 45);
-    assert(d.u60_reo_early == 45 && d.u60_reo_early_held == 44);
+    assert(d.u60_reo_early == 44 && d.u60_reo_early_held == 44);
     d.u60_reo_hold_until = 0;
     jiffies = ULONG_MAX - 10 * HZ;
     ath12k_u60_reo_delete_begin(&d);

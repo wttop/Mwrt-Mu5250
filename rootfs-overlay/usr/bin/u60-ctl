@@ -449,6 +449,33 @@ function writeJsonAtomic(path, obj) {
 	return true;
 }
 
+/* Caller holds the APN lock through the acknowledgement. Only the 5G
+ * supervisor may request a radio cycle, never background SIM sync. */
+function reattachApn(sim) {
+	let blocked = function() {
+		let voice = safe_json_obj(fs.readfile('/tmp/u60-voice-state.json'));
+		return fs.access('/data/openwrt-custom/state/airplane-mode.enabled') ||
+		       fs.access('/data/openwrt-custom/state/mobile-data.disabled') ||
+		       match(voice.call_state || '', /^(dialing|alerting|incoming|active|holding|waiting)$/);
+	};
+	if (blocked()) return false;
+	let at = lockFileRetry('/tmp/u60-at.lock', 0600, 25, 200);
+	if (!at) return false;
+	if (decodeEfIccid(simToken(sim.slot)) != sim.iccid || blocked()) {
+		at.close();
+		return false;
+	}
+	/* Keep the AT lock across both commands. Even a lost detach reply
+	 * can mean the modem went offline. Restore unless flight mode won. */
+	let detached = plmnAT('AT+CFUN=4');
+	sleep(1000);
+	let online = !fs.access('/data/openwrt-custom/state/airplane-mode.enabled') &&
+	             plmnAT('AT+CFUN=1');
+	at.close();
+	if (online) sleep(1000);
+	return !!(detached && online);
+}
+
 function changeMode(choice, selection) {
 	let args = selection?.mode == 1 ? ['manual', substr(selection.plmn, 0, 3), substr(selection.plmn, 3)] :
 		(selection?.mode == 0 ? ['auto'] : []);
@@ -1861,8 +1888,8 @@ if (cmd == 'signaling') {
 		live_apn
 	}));
 } else if (cmd == 'apn-sync') {
-	let consume_reattach = (ARGV[1] == '--consume-reattach');
-	let prev_arg = (!consume_reattach && ARGV[1]) ? trim('' + ARGV[1]) : trim('' + (ARGV[2] || ''));
+	let reattach = (ARGV[1] == '--reattach');
+	let prev_arg = trim('' + ((reattach ? ARGV[2] : ARGV[1]) || ''));
 	fs.mkdir(fs.dirname(APN_CFG));
 	let lock = lockFileRetry(APN_CFG + '.lock', 0600, 25, 100);
 	if (!lock) {
@@ -1893,6 +1920,7 @@ if (cmd == 'signaling') {
 		...(length(keys(profiles)) > 0 ? { sim_profiles: profiles } : {})
 	};
 	let cid1_changed = false;
+	let plan_deferred = false;
 	let need_plan = !!(cur.profile_restore || res.dirty || !isDefaultApnEntry(res.entry));
 	if (need_plan) {
 		let at_lock = lockFileRetry('/tmp/u60-at.lock', 0600, 25, 200);
@@ -1917,22 +1945,32 @@ if (cmd == 'signaling') {
 				exit(1);
 			}
 			at_lock.close();
-		} else if (res.dirty) {
-			if (cur.profile_restore) next_cfg.profile_restore = cur.profile_restore;
-			writeJsonAtomic(APN_CFG, next_cfg);
+		} else {
+			plan_deferred = true;
+			if (res.dirty) {
+				if (cur.profile_restore) next_cfg.profile_restore = cur.profile_restore;
+				writeJsonAtomic(APN_CFG, next_cfg);
+			}
 		}
 	}
 	let pending_reattach = (last_sim.pending_reattach_iccid == sim.iccid);
 	if (cid1_changed) pending_reattach = true;
 	if (sim_swapped && fs.access('/tmp/run/u60-5g-booted')) pending_reattach = true;
-	let reattach_needed = pending_reattach;
-	writeJsonAtomic(LAST_APN_SIM, {
+	let record = {
 		iccid: sim.iccid,
 		slot: sim.slot,
 		carrier: sim.carrier,
-		pending_reattach_iccid: consume_reattach ? '' : (pending_reattach ? sim.iccid : ''),
+		pending_reattach_iccid: pending_reattach ? sim.iccid : '',
 		updated: time()
-	});
+	};
+	/* Persist the request first. A skipped, interrupted or failed cycle
+	 * stays pending for the next normal service start, without a retry loop. */
+	let saved = writeJsonAtomic(LAST_APN_SIM, record);
+	let reattach_needed = pending_reattach;
+	if (saved && reattach && pending_reattach && !plan_deferred && reattachApn(sim)) {
+		record.pending_reattach_iccid = '';
+		reattach_needed = !writeJsonAtomic(LAST_APN_SIM, record);
+	}
 	if (!(next_cfg.pdp_type == 'Ethernet' && (next_cfg.eth_mode || 'router') == 'bridge') &&
 	    (fs.stat('/data/openwrt-custom/state/eth-bridge-backup.env') || fs.stat('/tmp/run/u60-eth-bridge.active'))) {
 		system('/usr/libexec/u60-eth-bridge.sh leave >/dev/null 2>&1');

@@ -67,15 +67,18 @@ struct ath12k_base {struct ath12k_dp dp;};
 """
 for k in ['ATH12K_DP_RX_REO_DESC_FREE_TIMEOUT_MS','ATH12K_DP_RX_REO_DESC_FREE_THRES']:
     c+=defn(h,k)
-for k in ['U60_REO_QUAR_MAX_ENTRIES','U60_REO_QUAR_HOLD_MS']:
+for k in ['U60_REO_QUAR_MAX_ENTRIES','U60_REO_QUAR_HOLD_MS','U60_REO_CACHE_FLUSH_SETTLE_MS']:
     c+=defn(rx,k)
 c+=defn((Path(sys.argv[1])/'include/linux/ieee80211.h').read_text(),'IEEE80211_NUM_TIDS')
 for k in ['static void ath12k_u60_reo_delete_begin','static void ath12k_u60_reo_delete_end']:
     c+=func(p,k)
 c+=func(rx,'static unsigned long ath12k_u60_reo_reap_delay')
 c+=func(rx,'static void ath12k_u60_reo_quarantine_drain')
-cache=rx.index('if (dp->reo_cmd_cache_flush_count > ATH12K_DP_RX_REO_DESC_FREE_THRES')
+flush_fn=func(rx,'static void ath12k_u60_reo_flush_pending_cache(struct ath12k_dp *dp)\n{')
+assert 'atomic_read(&dp->u60_peer_del_inflight) > 0' in flush_fn
+assert 'time_before(jiffies, due)' in flush_fn
 c+=r"""
+struct cache_item {unsigned long ts;};
 static void advance(struct ath12k_base *ab,unsigned long next) {
     assert(next>=jiffies);
     while(due && due<=next){
@@ -85,53 +88,66 @@ static void advance(struct ath12k_base *ab,unsigned long next) {
     }
     jiffies=next;
 }
+static void flush_settled_cache(struct ath12k_base *ab, item *entries,
+                                struct cache_item *queue,
+                                int in, int *out_p, int bypass) {
+    struct ath12k_dp *dp=&ab->dp;
+    unsigned long settle=msecs_to_jiffies(U60_REO_CACHE_FLUSH_SETTLE_MS);
+    while(*out_p<in){
+        if(!bypass && (atomic_read(&dp->u60_peer_del_inflight)>0 ||
+                       time_before(jiffies, queue[*out_p].ts+settle)))
+            break;
+        dp->reo_cmd_cache_flush_count--;
+        ath12k_u60_reo_quarantine_drain(ab,false);
+        item *q=&entries[(*out_p)++];
+        q->free_after=jiffies+msecs_to_jiffies(U60_REO_QUAR_HOLD_MS);
+        add(q,&dp->u60_reo_quar_list);
+        dp->u60_reo_quar_cnt++;
+        ath12k_u60_reo_quarantine_drain(ab,false);
+    }
+}
 static void scenario(int gap,int n,int bypass,int worker){
     struct ath12k_base ab={0};
     struct ath12k_dp *dp=&ab.dp;
-    item entries[1024]={0};
-    struct cache {unsigned long ts;} queue[1024],*elem;
+    static item entries[8192];
+    static struct cache_item queue[8192];
     int in=0,out=0;
+    __builtin_memset(entries,0,sizeof(entries));
+    __builtin_memset(queue,0,sizeof(queue));
     nfreed=too_young=late=0;timer=worker;due=0;jiffies=HZ;
     dp->u60_rx_works_ready=1;
     for (int i=0;i<n;i++){
         advance(&ab,HZ+i*msecs_to_jiffies(gap));
+        if(!bypass)flush_settled_cache(&ab,entries,queue,in,&out,0);
         ath12k_u60_reo_delete_begin(dp);
         for(int tid=0;tid<=IEEE80211_NUM_TIDS;tid++){
             queue[in++].ts=jiffies;
             dp->reo_cmd_cache_flush_count++;
-            while(out<in){
-                elem=&queue[out];
-                if(!bypass){
-"""
-c+=rx[cache:rx.index(' {',cache)]+' {} else break;\n}\n'
-c+=r"""
-                dp->reo_cmd_cache_flush_count--;
-                ath12k_u60_reo_quarantine_drain(&ab,false);
-                item *q=&entries[out++];
-                q->free_after=jiffies+msecs_to_jiffies(U60_REO_QUAR_HOLD_MS);
-                add(q,&dp->u60_reo_quar_list);
-                dp->u60_reo_quar_cnt++;
-                ath12k_u60_reo_quarantine_drain(&ab,false);
-            }
+            if(bypass)flush_settled_cache(&ab,entries,queue,in,&out,1);
         }
         ath12k_u60_reo_delete_end(dp,0);
     }
     int pending=dp->u60_reo_quar_cnt;
+    unsigned int early_before_idle=dp->u60_reo_early_held;
     advance(&ab,jiffies+31*HZ);
-    printf("timer=%d gap=%dms n=%d bypass=%d staged=%d depth=%d after_idle=%u early_held=%u under15s=%d wakes=%d\n",
+    printf("timer=%d gap=%dms n=%d bypass=%d staged=%d depth=%d after_idle=%u early_held=%u under30s=%d wakes=%d\n",
             worker,gap,n,bypass,dp->reo_cmd_cache_flush_count,pending,
             dp->u60_reo_quar_cnt,dp->u60_reo_early_held,too_young,late);
+    assert(too_young==0);
     if(worker)assert(!dp->u60_reo_quar_cnt && !due);
-    if(gap==6000 && n==20)assert(dp->u60_reo_early_held==(worker?0:67));
-    if(gap==100 && n==19)assert(too_young==3);
+    if(n<=20)assert(dp->u60_reo_early_held==0);
+    if(gap==100 && n==260 && bypass)assert(pending==4420 && early_before_idle==0);
+    if(gap==1000 && n==260 && bypass && worker)assert(pending<=U60_REO_QUAR_MAX_ENTRIES+34 && dp->u60_reo_early_held==324);
     assert(dp->u60_reo_quar_cnt+nfreed==(unsigned)out);
     ath12k_u60_reo_quarantine_drain(&ab,true);
     assert(nfreed==out);
 }
 int main(void){
+    assert(U60_REO_QUAR_HOLD_MS==30000 && U60_REO_QUAR_MAX_ENTRIES==4096);
     for(int w=0;w<2;w++){
         scenario(100,18,0,w);scenario(100,19,0,w);scenario(100,16,1,w);
         scenario(1000,20,0,w);scenario(6000,20,0,w);
+        scenario(100,260,1,w);scenario(1000,260,1,w);
     }
 }
 """

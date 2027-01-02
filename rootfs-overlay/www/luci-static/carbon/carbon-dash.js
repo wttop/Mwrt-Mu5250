@@ -1007,7 +1007,7 @@
 	C.DeviceRates.prototype.reset = function () { this.previous = null; };
 	C.DeviceRates.prototype.update = function (sample, now) {
 		const invalid = () => { this.reset(); return null; };
-		if (!sample || !Number.isFinite(now) || !Number.isFinite(sample.interval) || sample.interval < 5 ||
+		if (!sample || !Number.isFinite(now) || !Number.isFinite(sample.interval) || sample.interval < 1 ||
 			!Array.isArray(sample.columns) || !Array.isArray(sample.data)) return invalid();
 		const fields = ['mac', 'rx_bytes', 'tx_bytes'].map((k) => sample.columns.indexOf(k));
 		if (fields.some((i) => i < 0)) return invalid();
@@ -1028,16 +1028,19 @@
 		// Different collectors have unrelated totals.
 		if (this.previous && this.previous.source !== sample.source) this.reset();
 		const rates = new Map(), previous = this.previous;
-		const dt = previous ? (now - previous.time) / 1000 : 0;
-		const continuous = previous && previous.interval === sample.interval && dt >= sample.interval && dt <= sample.interval * 2.5;
+		const sampleTs = (Number.isFinite(sample.mono_ms) && sample.mono_ms > 0) ? sample.mono_ms : now;
+		const prevTs = previous ? ((Number.isFinite(previous.mono_ms) && previous.mono_ms > 0 && Number.isFinite(sample.mono_ms) && sample.mono_ms > 0) ? previous.mono_ms : previous.time) : 0;
+		const dt = previous ? (sampleTs - prevTs) / 1000 : 0;
+		const minDt = Math.max(0.5, sample.interval * 0.65);
+		const continuous = previous && previous.interval === sample.interval && dt >= minDt && dt <= Math.max(15, sample.interval * 4);
 		if (continuous) counters.forEach((value, mac) => {
 			const old = previous.counters.get(mac);
 			if (old && value.identity === old.identity && value.rx >= old.rx && value.tx >= old.tx)
 				rates.set(mac, { down: (value.rx - old.rx) / dt, up: (value.tx - old.tx) / dt });
 		});
 		// An early read must not move the baseline closer to the next sample.
-		if (!previous || dt <= 0 || dt >= sample.interval || previous.interval !== sample.interval)
-			this.previous = { counters: counters, interval: sample.interval, time: now, source: sample.source };
+		if (!previous || dt <= 0 || dt >= minDt || previous.interval !== sample.interval)
+			this.previous = { counters: counters, interval: sample.interval, time: now, mono_ms: Number.isFinite(sample.mono_ms) ? sample.mono_ms : 0, source: sample.source };
 		return { rates: rates, interval: sample.interval, seconds: continuous ? dt : null, source: sample.source };
 	};
 
@@ -1059,7 +1062,7 @@
 	const IP_ADDR = /^(?:(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?|(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{0,4}::(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{0,4}(?:(?:\d{1,3}\.){3}\d{1,3})?)(?:\/\d{1,3})?)$/i;
 	const PLACEHOLDER_HOST = /^[-*?]+$/;
 	const cleanHostname = (s) => {
-		const v = String(s || '').trim();
+		const v = String(s || '').trim().replace(/\.(lan|local)$/i, '');
 		return (!v || PLACEHOLDER_HOST.test(v) || IP_ADDR.test(v)) ? '' : v;
 	};
 
@@ -1109,7 +1112,11 @@
 			const d = get(st.mac);
 			if (!d) return;
 			d.active = true;
-			d.wifi = { band: (src.bands || {})[st.ifname] || null, signal: st.signal != null && st.signal < 0 ? st.signal : null };
+			d.wifi = {
+				band: st.mlo ? 'MLO' : ((src.bands || {})[st.ifname] || null),
+				signal: st.signal != null && st.signal < 0 ? st.signal : null,
+				rate_mbps: st.rate_mbps > 0 ? st.rate_mbps : null
+			};
 		});
 		const hints = src.hints || {};
 		list.forEach((d) => {
@@ -2115,20 +2122,33 @@
 				});
 			}
 
+			function fmtClientBps(bytesPerSec) {
+				if (bytesPerSec == null || isNaN(bytesPerSec)) return '—';
+				const bps = Math.max(0, +bytesPerSec) * 8;
+				if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' Gbps';
+				if (bps >= 1e6) return (bps / 1e6).toFixed(bps >= 1e8 ? 0 : (bps >= 1e7 ? 1 : 2)) + ' Mbps';
+				if (bps >= 1e3) return (bps / 1e3).toFixed(1) + ' Kbps';
+				return Math.round(bps) + ' bps';
+			}
+
 			function paintDeviceRates() {
 				if (!view.clients) return;
 				const data = st.rateData;
+				const ready = !!(data && data.seconds != null);
 				view.clients.rateNote.classList.toggle('hidden', !st.rateSeen);
 				view.clients.rateNote.textContent = t('Device speeds') + ' · ' + (st.rateSource ? st.rateSource + ' · ' : '') + (!data ? t('Unavailable') :
 					(data.seconds == null ? t('Waiting for next sample') : t('%d s average', Math.round(data.seconds))));
 				view.clients.rateNodes.forEach((nodes, mac) => {
 					nodes.row.classList.toggle('hidden', !st.rateSeen);
 					const rate = data && data.rates.get(mac);
-					const text = (v) => v == null ? '—' : fmt.bytes(v, true).join(' ');
-					nodes.down.textContent = '↓ ' + text(rate && rate.down);
-					nodes.up.textContent = '↑ ' + text(rate && rate.up);
-					nodes.down.setAttribute('aria-label', t('Download') + ' ' + text(rate && rate.down));
-					nodes.up.setAttribute('aria-label', t('Upload') + ' ' + text(rate && rate.up));
+					const dVal = rate ? rate.down : (ready ? 0 : null);
+					const uVal = rate ? rate.up : (ready ? 0 : null);
+					nodes.down.textContent = '↓ ' + fmtClientBps(dVal);
+					nodes.up.textContent = '↑ ' + fmtClientBps(uVal);
+					nodes.down.classList.toggle('is-active', !!(dVal && dVal >= 125));
+					nodes.up.classList.toggle('is-active', !!(uVal && uVal >= 125));
+					nodes.down.setAttribute('aria-label', t('Download') + ' ' + fmtClientBps(dVal));
+					nodes.up.setAttribute('aria-label', t('Upload') + ' ' + fmtClientBps(uVal));
 				});
 			}
 
@@ -2166,20 +2186,35 @@
 					else if (medium === 'USB' && !/iphone|pixel|xiaomi|huawei|oppo|vivo|phone/i.test(baseName)) glyph = 'pc';
 
 					const addr = l.ipaddr || l.ip6addr || (l.macaddr || '').toUpperCase();
+					const rateStr = (l.wifi && l.wifi.rate_mbps > 0) ? (l.wifi.rate_mbps + ' Mbps') : '';
+					const isOnline = !!(l.wifi || l.wired_label || l.active);
 					let leaseStr = '';
 					if (l.gateway) leaseStr = t('Gateway');
+					else if (!isOnline && l.expires > 0) leaseStr = '离线 · 租约剩余 ' + fmt.duration(l.expires);
 					else if (l.expires > 0) leaseStr = '租约剩余 ' + fmt.duration(l.expires);
-					else if (l.active) leaseStr = '当前在线';
-					const subStr = [addr, leaseStr].filter(Boolean).join(' · ');
+					else if (isOnline) leaseStr = '当前在线';
+					const subStr = [addr, rateStr, leaseStr].filter(Boolean).join(' · ');
+
+					let rateRow = null;
+					const macKey = String(l.macaddr || '').toLowerCase();
+					if (isOnline && macKey && typeof P.deviceTraffic === 'function') {
+						const downEl = h('span', { class: 'cb-client-rate-dl', text: '↓ —' });
+						const upEl = h('span', { class: 'cb-client-rate-ul', text: '↑ —' });
+						rateRow = h('div', { class: 'cb-client-rates' + (st.rateSeen ? '' : ' hidden') }, [downEl, upEl]);
+						view.clients.rateNodes.set(macKey, { row: rateRow, down: downEl, up: upEl });
+					}
 
 					view.clients.list.appendChild(h('li', { class: 'cb-client-tile' }, [
 						h('div', { class: 'cb-client-head' }, [
 							h('span', { class: 'cb-client-glyph', html: icon(glyph) }),
 							h('strong', { class: 'cb-client-name', text: titleStr, title: titleStr })
 						]),
-						h('div', { class: 'cb-client-meta', text: subStr, title: subStr })
+						h('div', { class: 'cb-client-meta', text: subStr, title: subStr }),
+						rateRow
 					]));
 				});
+				if (view.clients.rateNodes.size > 0)
+					paintDeviceRates();
 				if (list.length > collapsed) {
 					view.clients.more.classList.remove('hidden');
 					view.clients.more.textContent = st.showAll ? t('Show less') : t('Show all %d devices', list.length);
@@ -3315,7 +3350,7 @@
 				setTimeout(() => loop(slow, 10000), 10000);
 			});
 			loop(mid, 5000);
-			if (typeof P.deviceTraffic === 'function') loop(readDeviceRates, 5000);
+			if (typeof P.deviceTraffic === 'function') loop(readDeviceRates, 2000);
 
 			window.addEventListener('mwrt:refresh', (ev) => {
 				if (ev && ev.detail && typeof ev.detail.markHandled === 'function')

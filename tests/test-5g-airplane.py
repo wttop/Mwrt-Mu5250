@@ -10,15 +10,12 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "rootfs-overlay/usr/libexec/u60-5g-daemon.sh"
 SOURCE = SCRIPT.read_text()
 DMS = SOURCE[SOURCE.index("# 1. Wait for modem QRTR"):SOURCE.index("# Ensure MPSS OTA")]
-APN = SOURCE[SOURCE.index("# On live SIM hot-swap"):SOURCE.index("# Arm MPSS OTA QoS capture (0xB800")]
-
 NAS = SOURCE[SOURCE.index("# Wait for NAS PS registration"):SOURCE.index("QMI_PID=$!")]
 
 STUBS = r"""
 set -u
 event=$1
 flag=airplane-mode.enabled
-reattach_needed=true cid1_changed=false
 SUB=1 EP_IFACE=0 MUX_ID=1 PROFILE=0 IP_FAM=4 RX_PIPE=1 TX_PIPE=2
 COLD_FLAG="" APN_ARGS="" STATE_FILE=state cur_sim_iccid=synthetic-card
 fake_wwan() { echo dial >> calls; }
@@ -29,11 +26,6 @@ sleep() {
     if [ "$event" = last ] && [ "$nas_wait" -eq 25 ]; then : >mobile-data.disabled; fi
 }
 run_qmi_diag() { mark arm; }
-flock() {
-    n=$(wc -l < calls | tr -d ' ')
-    mark "lock$n"
-    [ "$event" != timeout ]
-}
 fake_at() {
     echo "$2" >> calls
     mark at
@@ -57,10 +49,6 @@ qmicli() {
 }
 : >calls
 : >messages
-case "$event" in
-    active) echo '{"call_state":"active"}' > u60-voice-state.json ;;
-    unchanged) reattach_needed=false ;;
-esac
 mark before
 """
 
@@ -83,13 +71,11 @@ class TestAirplane(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(run(DMS, event)[0], expected)
 
-    def test_reattach(self):
-        for event, expected in [("active", []), ("unchanged", []), ("before", []),
-                                ("lock0", []), ("delay", ["AT+CFUN=4"]),
-                                ("lock1", ["AT+CFUN=4"]), ("timeout", []),
-                                ("normal", ["AT+CFUN=4", "AT+CFUN=1"])]:
-            with self.subTest(event=event):
-                self.assertEqual(run(APN, event)[0], expected)
+    def test_reattach_owner(self):
+        # Radio transitions and pending state are tested in test-apn-auto.py.
+        self.assertIn("/usr/bin/u60-ctl apn-sync --reattach", SOURCE)
+        self.assertNotIn("--consume-reattach", SOURCE)
+        self.assertNotIn("AT+CFUN=4", SOURCE)
 
     def test_registration(self):
         for event, expected in [("before", []), ("flight", []), ("data-off", []), ("last", []),

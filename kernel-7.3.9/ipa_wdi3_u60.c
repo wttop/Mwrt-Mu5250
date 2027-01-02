@@ -30,13 +30,16 @@
 #include <linux/ipv6.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
+#include <linux/netfilter_bridge.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
@@ -208,8 +211,12 @@ MODULE_PARM_DESC(u60_usb_gsi_enable,
 #define U60_CNT_USB_UL_V6_EXC		8U
 #define U60_CNT_USB_DL_V4_OFFLOAD	9U
 #define U60_CNT_USB_DL_V6_OFFLOAD	10U
-#define U60_CNT_FLOW_BASE		12U
-#define U60_CNT_FLOW_LAST		127U	/* 116 dedicated per-flow HW counters */
+/* Dedicated per-peer AP DL route counters 12..39 (14 dl_rt_slots * V4/V6) */
+#define U60_CNT_DL_SLOT_BASE		12U
+#define U60_CNT_DL_SLOT_V4(slot)	((u8)(U60_CNT_DL_SLOT_BASE + (u32)(slot) * 2U))
+#define U60_CNT_DL_SLOT_V6(slot)	((u8)(U60_CNT_DL_SLOT_BASE + (u32)(slot) * 2U + 1U))
+#define U60_CNT_FLOW_BASE		40U
+#define U60_CNT_FLOW_LAST		127U	/* 88 dedicated per-flow UL HW counters */
 
 /* AP owns rule_ids 2..0x2ff (MPSS owns 0x300..0x3fe per QMI TLV 0x26; 0x3ff = MISS) */
 #define U60_RULE_ID_EXC_V4		2U
@@ -344,6 +351,22 @@ struct u60_dl_peer_rt_slot {
 	u8 ap_mac[ETH_ALEN];
 	u8 rt_tbl_idx;
 	bool valid;
+	u64 base_v4_bytes;
+	u64 base_v6_bytes;
+};
+
+#define U60_MAX_CLIENT_ACCT		64U
+
+struct u60_client_acct_entry {
+	u8 mac[ETH_ALEN];
+	bool used;
+	u64 sw_ul_bytes;
+	u64 sw_dl_bytes;
+	u64 retired_hw_ul_bytes;
+	u64 retired_hw_dl_bytes;
+	u64 max_hw_ul_bytes;
+	u64 max_hw_dl_bytes;
+	u64 last_seen_jiffies;
 };
 
 struct u60_bi_conn_entry {
@@ -757,6 +780,9 @@ static struct {
 
 	struct dentry *dbg_stats_file;
 	struct dentry *dbg_ctrl_file;
+	struct dentry *dbg_client_stats_file;
+	struct proc_dir_entry *proc_client_stats;
+	bool br_nf_registered;
 
 	struct u60_wdi3_vdev_entry vdevs[U60_WDI3_MAX_VDEVS];
 	struct u60_wdi3_peer_entry peers[U60_WDI3_MAX_PEERS];
@@ -877,6 +903,8 @@ static struct {
 	u8 dl_rt_host_mac[ETH_ALEN];
 	u8 dl_rt_dev_mac[ETH_ALEN];
 	u8 host_mac[ETH_ALEN];
+	u64 base_dl_v4_bytes;
+	u64 base_dl_v6_bytes;
 
 	atomic64_t cpu_rx_pkts;
 	atomic64_t cpu_rx_bytes;
@@ -898,6 +926,239 @@ static struct {
 static inline bool u60_any_ipa_pm_held(void)
 {
 	return READ_ONCE(g_wdi3.pm_held) || READ_ONCE(g_usb_gsi.pm_held);
+}
+
+/* ---------- Per-Client Hardware-Offload + Bridge Real-Time Accounting ---------- */
+static struct {
+	spinlock_t lock;
+	struct u60_client_acct_entry entries[U60_MAX_CLIENT_ACCT];
+} g_cli_acct = {
+	.lock = __SPIN_LOCK_UNLOCKED(g_cli_acct.lock),
+};
+
+static void u60_client_canonical_mac(const u8 *mac, u8 out_mac[ETH_ALEN])
+{
+	unsigned long flags;
+	int i;
+
+	ether_addr_copy(out_mac, mac);
+	spin_lock_irqsave(&g_wdi3.mac_lock, flags);
+	for (i = 0; i < U60_WDI3_MAX_PEERS; i++) {
+		const struct u60_wdi3_peer_entry *p = &g_wdi3.peers[i];
+
+		if (!p->valid || p->is_sta)
+			continue;
+		if (p->has_mld_mac && ether_addr_equal(p->mac, mac) &&
+		    is_valid_ether_addr(p->mld_mac)) {
+			ether_addr_copy(out_mac, p->mld_mac);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
+}
+
+static struct u60_client_acct_entry *
+u60_client_acct_get_locked(const u8 *mac, bool create)
+{
+	int i, free_idx = -1, oldest_idx = 0;
+	u64 oldest_j = U64_MAX;
+
+	if (!mac || !is_valid_ether_addr(mac))
+		return NULL;
+
+	for (i = 0; i < (int)U60_MAX_CLIENT_ACCT; i++) {
+		struct u60_client_acct_entry *e = &g_cli_acct.entries[i];
+
+		if (e->used) {
+			if (ether_addr_equal(e->mac, mac))
+				return e;
+			if (e->last_seen_jiffies < oldest_j) {
+				oldest_j = e->last_seen_jiffies;
+				oldest_idx = i;
+			}
+		} else if (free_idx < 0) {
+			free_idx = i;
+		}
+	}
+
+	if (!create)
+		return NULL;
+
+	i = (free_idx >= 0) ? free_idx : oldest_idx;
+	memset(&g_cli_acct.entries[i], 0, sizeof(g_cli_acct.entries[i]));
+	ether_addr_copy(g_cli_acct.entries[i].mac, mac);
+	g_cli_acct.entries[i].used = true;
+	g_cli_acct.entries[i].last_seen_jiffies = get_jiffies_64();
+	return &g_cli_acct.entries[i];
+}
+
+static void u60_client_acct_add_sw(const u8 *raw_mac, u64 bytes, bool is_ul)
+{
+	struct u60_client_acct_entry *e;
+	unsigned long flags;
+	u8 mac[ETH_ALEN];
+
+	if (!raw_mac || !bytes || !is_valid_ether_addr(raw_mac))
+		return;
+
+	u60_client_canonical_mac(raw_mac, mac);
+	spin_lock_irqsave(&g_cli_acct.lock, flags);
+	e = u60_client_acct_get_locked(mac, true);
+	if (e) {
+		if (is_ul)
+			e->sw_ul_bytes += bytes;
+		else
+			e->sw_dl_bytes += bytes;
+		e->last_seen_jiffies = get_jiffies_64();
+	}
+	spin_unlock_irqrestore(&g_cli_acct.lock, flags);
+}
+
+static void u60_client_acct_retire_hw(const u8 *raw_mac, u64 bytes, bool is_ul)
+{
+	struct u60_client_acct_entry *e;
+	unsigned long flags;
+	u8 mac[ETH_ALEN];
+
+	if (!raw_mac || !bytes || !is_valid_ether_addr(raw_mac))
+		return;
+
+	u60_client_canonical_mac(raw_mac, mac);
+	spin_lock_irqsave(&g_cli_acct.lock, flags);
+	e = u60_client_acct_get_locked(mac, true);
+	if (e) {
+		if (is_ul)
+			e->retired_hw_ul_bytes += bytes;
+		else
+			e->retired_hw_dl_bytes += bytes;
+		e->last_seen_jiffies = get_jiffies_64();
+	}
+	spin_unlock_irqrestore(&g_cli_acct.lock, flags);
+}
+
+static bool u60_is_br_lan_port_rcu(const struct net_device *dev)
+{
+	struct net_device *master;
+
+	if (!dev || !netif_is_bridge_port(dev))
+		return false;
+	master = netdev_master_upper_dev_get_rcu((struct net_device *)dev);
+	return master && strcmp(master->name, "br-lan") == 0;
+}
+
+static unsigned int u60_br_nf_pre_routing(void *priv, struct sk_buff *skb,
+					  const struct nf_hook_state *state)
+{
+	const struct ethhdr *eth;
+	u64 frame_len;
+
+	if (!skb || !state || !u60_is_br_lan_port_rcu(state->in) ||
+	    !skb_mac_header_was_set(skb))
+		return NF_ACCEPT;
+
+	eth = eth_hdr(skb);
+	if (!is_valid_ether_addr(eth->h_source) ||
+	    ether_addr_equal(eth->h_source, state->in->dev_addr))
+		return NF_ACCEPT;
+
+	frame_len = skb->len + ((skb->data > skb_mac_header(skb)) ? ETH_HLEN : 0U);
+	u60_client_acct_add_sw(eth->h_source, frame_len, true);
+	return NF_ACCEPT;
+}
+
+static unsigned int u60_br_nf_post_routing(void *priv, struct sk_buff *skb,
+					   const struct nf_hook_state *state)
+{
+	const struct ethhdr *eth;
+	u64 frame_len;
+
+	if (!skb || !state || !u60_is_br_lan_port_rcu(state->out) ||
+	    !skb_mac_header_was_set(skb))
+		return NF_ACCEPT;
+
+	eth = eth_hdr(skb);
+	if (is_multicast_ether_addr(eth->h_dest) ||
+	    !is_valid_ether_addr(eth->h_dest) ||
+	    ether_addr_equal(eth->h_dest, state->out->dev_addr))
+		return NF_ACCEPT;
+
+	frame_len = skb->len + ((skb->data > skb_mac_header(skb)) ? ETH_HLEN : 0U);
+	u60_client_acct_add_sw(eth->h_dest, frame_len, false);
+	return NF_ACCEPT;
+}
+
+static const struct nf_hook_ops u60_br_nf_ops[] = {
+	{
+		.hook		= u60_br_nf_pre_routing,
+		.pf		= NFPROTO_BRIDGE,
+		.hooknum	= NF_BR_PRE_ROUTING,
+		.priority	= NF_BR_PRI_FIRST,
+	},
+	{
+		.hook		= u60_br_nf_post_routing,
+		.pf		= NFPROTO_BRIDGE,
+		.hooknum	= NF_BR_POST_ROUTING,
+		.priority	= NF_BR_PRI_LAST,
+	},
+};
+
+static bool u60_wdi3_read_fnr_counter(struct ipa *ipa, u8 cnt_id,
+				      u64 *out_pkts, u64 *out_bytes);
+
+static void u60_client_retire_dl_slot_locked(struct ipa *ipa, u32 slot_idx)
+{
+	struct u60_dl_peer_rt_slot *s;
+	u64 p4 = 0, b4 = 0, p6 = 0, b6 = 0, delta = 0;
+
+	if (slot_idx >= U60_AP_DL_RT_MAX_SLOTS)
+		return;
+	s = &g_wdi3.dl_rt_slots[slot_idx];
+	if (!s->valid || !is_valid_ether_addr(s->sta_mac))
+		return;
+
+	if (ipa && g_wdi3.fnr_stats_ready && u60_any_ipa_pm_held() &&
+	    !g_wdi3.suspended && !g_wdi3.pm_suspending) {
+		if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V4(slot_idx),
+					      &p4, &b4)) {
+			if (b4 > s->base_v4_bytes)
+				delta += (b4 - s->base_v4_bytes);
+			s->base_v4_bytes = b4;
+		}
+		if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V6(slot_idx),
+					      &p6, &b6)) {
+			if (b6 > s->base_v6_bytes)
+				delta += (b6 - s->base_v6_bytes);
+			s->base_v6_bytes = b6;
+		}
+	}
+	if (delta)
+		u60_client_acct_retire_hw(s->sta_mac, delta, false);
+}
+
+static void u60_client_retire_usb_dl_locked(struct ipa *ipa)
+{
+	u64 p4 = 0, b4 = 0, p6 = 0, b6 = 0, delta = 0;
+
+	if (!g_usb_gsi.dl_rt_valid || !is_valid_ether_addr(g_usb_gsi.dl_rt_host_mac))
+		return;
+
+	if (ipa && g_wdi3.fnr_stats_ready && u60_any_ipa_pm_held() &&
+	    !g_wdi3.suspended && !g_wdi3.pm_suspending) {
+		if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V4_OFFLOAD,
+					      &p4, &b4)) {
+			if (b4 > g_usb_gsi.base_dl_v4_bytes)
+				delta += (b4 - g_usb_gsi.base_dl_v4_bytes);
+			g_usb_gsi.base_dl_v4_bytes = b4;
+		}
+		if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V6_OFFLOAD,
+					      &p6, &b6)) {
+			if (b6 > g_usb_gsi.base_dl_v6_bytes)
+				delta += (b6 - g_usb_gsi.base_dl_v6_bytes);
+			g_usb_gsi.base_dl_v6_bytes = b6;
+		}
+	}
+	if (delta)
+		u60_client_acct_retire_hw(g_usb_gsi.dl_rt_host_mac, delta, false);
 }
 
 static inline bool u60_any_offload_pipe_active(void)
@@ -2121,8 +2382,10 @@ static void u60_free_flow_cnt_id_locked(u8 cnt_id)
 		clear_bit(cnt_id, g_wdi3.flow_cnt_used);
 }
 
-static void u60_accum_and_free_flow_cnt_locked(struct ipa *ipa, u8 cnt_id,
-					       bool is_ipv6)
+static void u60_accum_and_free_flow_cnt_for_mac_locked(struct ipa *ipa,
+						       u8 cnt_id,
+						       bool is_ipv6,
+						       const u8 *mac)
 {
 	u64 p = 0, b = 0;
 
@@ -2135,8 +2398,16 @@ static void u60_accum_and_free_flow_cnt_locked(struct ipa *ipa, u8 cnt_id,
 			g_wdi3.cum_ul_v4_pkts += p;
 			g_wdi3.cum_ul_v4_bytes += b;
 		}
+		if (mac && b)
+			u60_client_acct_retire_hw(mac, b, true);
 	}
 	u60_free_flow_cnt_id_locked(cnt_id);
+}
+
+static void u60_accum_and_free_flow_cnt_locked(struct ipa *ipa, u8 cnt_id,
+					       bool is_ipv6)
+{
+	u60_accum_and_free_flow_cnt_for_mac_locked(ipa, cnt_id, is_ipv6, NULL);
 }
 
 static void u60_reset_fnr_single_counter_locked(struct ipa *ipa, u8 cnt_id)
@@ -3198,7 +3469,7 @@ static int u60_wdi3_ensure_peer_dl_route_locked(struct ipa *ipa,
 
 	v4_rule[0] = cpu_to_le64(u60_ipa55_rt_hdr_pack(
 		U60_FLT_EQ_OFFSET_MEQ32_0, U60_WDI3_EP_TX,
-		g_wdi3.fnr_stats_ready ? U60_CNT_DL_V4_OFFLOAD : 0,
+		g_wdi3.fnr_stats_ready ? U60_CNT_DL_SLOT_V4(slot) : 0,
 		10, U60_RULE_ID_DL_RT_BASE + (u16)(slot * 2),
 		(u16)v4_hdr_words, false, false, false));
 	v4_rule[1] = 0;
@@ -3207,7 +3478,7 @@ static int u60_wdi3_ensure_peer_dl_route_locked(struct ipa *ipa,
 
 	v6_rule[0] = cpu_to_le64(u60_ipa55_rt_hdr_pack(
 		U60_FLT_EQ_OFFSET_MEQ32_0, U60_WDI3_EP_TX,
-		g_wdi3.fnr_stats_ready ? U60_CNT_DL_V6_OFFLOAD : 0,
+		g_wdi3.fnr_stats_ready ? U60_CNT_DL_SLOT_V6(slot) : 0,
 		10, U60_RULE_ID_DL_RT_BASE + (u16)(slot * 2 + 1),
 		(u16)v6_hdr_words, false, false, false));
 	v6_rule[1] = 0;
@@ -3236,6 +3507,20 @@ static int u60_wdi3_ensure_peer_dl_route_locked(struct ipa *ipa,
 	if (ret)
 		return ret;
 
+	if (g_wdi3.dl_rt_slots[slot].valid &&
+	    !ether_addr_equal(g_wdi3.dl_rt_slots[slot].sta_mac, sta_mac))
+		u60_client_retire_dl_slot_locked(ipa, (u32)slot);
+	if (!g_wdi3.dl_rt_slots[slot].valid ||
+	    !ether_addr_equal(g_wdi3.dl_rt_slots[slot].sta_mac, sta_mac)) {
+		u64 sp4 = 0, sb4 = 0, sp6 = 0, sb6 = 0;
+
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V4(slot),
+						&sp4, &sb4);
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V6(slot),
+						&sp6, &sb6);
+		g_wdi3.dl_rt_slots[slot].base_v4_bytes = sb4;
+		g_wdi3.dl_rt_slots[slot].base_v6_bytes = sb6;
+	}
 	ether_addr_copy(g_wdi3.dl_rt_slots[slot].sta_mac, sta_mac);
 	ether_addr_copy(g_wdi3.dl_rt_slots[slot].ap_mac, eff_ap_mac);
 	g_wdi3.dl_rt_slots[slot].rt_tbl_idx = (u8)rt_idx;
@@ -3338,10 +3623,17 @@ static void u60_wdi3_retire_dl_slots_locked(struct ipa *ipa, int rc,
 		if (j != U60_WDI3_MAX_BI_CONNS)
 			continue;
 
-		spin_lock_irqsave(&g_wdi3.mac_lock, flags);
-		if (!u60_wdi3_has_authorized_peer_mac(slot->sta_mac))
-			slot->valid = false;
-		spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
+		{
+			bool unauth;
+
+			spin_lock_irqsave(&g_wdi3.mac_lock, flags);
+			unauth = !u60_wdi3_has_authorized_peer_mac(slot->sta_mac);
+			spin_unlock_irqrestore(&g_wdi3.mac_lock, flags);
+			if (unauth) {
+				u60_client_retire_dl_slot_locked(ipa, i);
+				slot->valid = false;
+			}
+		}
 	}
 }
 
@@ -3459,7 +3751,10 @@ static void u60_wdi3_teardown_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	}
 	c->nat_abs_idx = 0;
 	c->indx_abs_idx = 0;
-	u60_accum_and_free_flow_cnt_locked(g_wdi3.ipa, c->ul_cnt_id, c->is_ipv6);
+	u60_accum_and_free_flow_cnt_for_mac_locked(
+		g_wdi3.ipa, c->ul_cnt_id, c->is_ipv6,
+		c->is_usb ? (is_valid_ether_addr(c->sta_mac) ?
+			     c->sta_mac : g_usb_gsi.host_mac) : c->sta_mac);
 	c->ul_cnt_id = 0;
 	c->hw_installed = false;
 	c->hw_installed_jiffies = 0;
@@ -3744,12 +4039,19 @@ static int u60_wdi3_install_bi_conn_hw_locked(struct u60_bi_conn_entry *c,
 	u60_reset_fnr_single_counter_locked(ipa, c->ul_cnt_id);
 	c->last_ul_pkts = 0;
 	c->last_ul_bytes = 0;
-	if (c->is_usb)
+	if (c->is_usb) {
 		dl_cnt_id = c->is_ipv6 ? U60_CNT_USB_DL_V6_OFFLOAD :
 					 U60_CNT_USB_DL_V4_OFFLOAD;
-	else
+	} else if (c->ap_rt_idx >= U60_AP_DL_RT_BASE &&
+		   c->ap_rt_idx < U60_AP_DL_RT_BASE + U60_AP_DL_RT_MAX_SLOTS) {
+		u32 dslot = (u32)(c->ap_rt_idx - U60_AP_DL_RT_BASE);
+
+		dl_cnt_id = c->is_ipv6 ? U60_CNT_DL_SLOT_V6(dslot) :
+					 U60_CNT_DL_SLOT_V4(dslot);
+	} else {
 		dl_cnt_id = c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD :
 					 U60_CNT_DL_V4_OFFLOAD;
+	}
 	(void)u60_wdi3_read_fnr_counter(ipa, dl_cnt_id, &dl_rt_p, &dl_rt_b);
 	c->last_dl_rt_pkts = dl_rt_p;
 	c->last_used_jiffies = get_jiffies_64();
@@ -4287,23 +4589,27 @@ static int u60_wdi3_tc_ft_stats(struct net_device *dev,
 			u64 cur_dl_p = 0, cur_dl_b = 0;
 			u8 dl_cid;
 
-			if (c->is_usb)
+			if (c->is_usb) {
 				dl_cid = c->is_ipv6 ? U60_CNT_USB_DL_V6_OFFLOAD :
 						      U60_CNT_USB_DL_V4_OFFLOAD;
-			else
+			} else if (c->ap_rt_idx >= U60_AP_DL_RT_BASE &&
+				   c->ap_rt_idx < U60_AP_DL_RT_BASE + U60_AP_DL_RT_MAX_SLOTS) {
+				u32 dslot = (u32)(c->ap_rt_idx - U60_AP_DL_RT_BASE);
+
+				dl_cid = c->is_ipv6 ? U60_CNT_DL_SLOT_V6(dslot) :
+						      U60_CNT_DL_SLOT_V4(dslot);
+			} else {
 				dl_cid = c->is_ipv6 ? U60_CNT_DL_V6_OFFLOAD :
 						      U60_CNT_DL_V4_OFFLOAD;
+			}
 
 			if (u60_wdi3_read_fnr_counter(g_wdi3.ipa, dl_cid,
 						      &cur_dl_p, &cur_dl_b) &&
 			    cur_dl_p > c->last_dl_rt_pkts) {
 				c->last_dl_rt_pkts = cur_dl_p;
-				if (c->ip_proto == IPPROTO_UDP ||
-				    (g_wdi3.active_bi_v4_cnt + g_wdi3.active_bi_v6_cnt) <= 1U) {
-					c->last_used_jiffies = get_jiffies_64();
-					if (!c->is_usb)
-						u60_wdi3_touch_peer_activity(c->sta_mac);
-				}
+				c->last_used_jiffies = get_jiffies_64();
+				if (!c->is_usb)
+					u60_wdi3_touch_peer_activity(c->sta_mac);
 			}
 		}
 		last_used = c->last_used_jiffies;
@@ -5680,6 +5986,9 @@ bool ipa_u60_wdi3_rx_exception(struct ipa_endpoint *endpoint,
 		} else if (!ether_addr_equal(eth->h_dest, eth->h_source) &&
 			   !ether_addr_equal(eth->h_dest, ndev->dev_addr) &&
 			   u60_wdi3_has_authorized_peer_on_vdev(vdev_id, eth->h_dest)) {
+			u60_client_acct_add_sw(has_mld_sa ? mld_sa : eth->h_source,
+					       skb->len, true);
+			u60_client_acct_add_sw(eth->h_dest, skb->len, false);
 			skb->dev = ndev;
 			skb->protocol = eth->h_proto;
 			skb_reset_mac_header(skb);
@@ -5862,6 +6171,15 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		up = 0;
 		ub = 0;
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_V4_OFFLOAD, &p, &b);
+		for (i = 0; i < (int)U60_AP_DL_RT_MAX_SLOTS; i++) {
+			u64 sp = 0, sb = 0;
+
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V4(i),
+						      &sp, &sb)) {
+				p += sp;
+				b += sb;
+			}
+		}
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V4_OFFLOAD, &up, &ub);
 		seq_printf(m, "hw_fnr_dl_v4_offload: pkts=%llu bytes=%llu\n",
 			   p + up, b + ub);
@@ -5871,6 +6189,15 @@ static int u60_wdi3_stats_show(struct seq_file *m, void *v)
 		up = 0;
 		ub = 0;
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_V6_OFFLOAD, &p, &b);
+		for (i = 0; i < (int)U60_AP_DL_RT_MAX_SLOTS; i++) {
+			u64 sp = 0, sb = 0;
+
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V6(i),
+						      &sp, &sb)) {
+				p += sp;
+				b += sb;
+			}
+		}
 		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V6_OFFLOAD, &up, &ub);
 		seq_printf(m, "hw_fnr_dl_v6_offload: pkts=%llu bytes=%llu\n",
 			   p + up, b + ub);
@@ -6488,6 +6815,189 @@ static int u60_wdi3_pm_notify(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static int u60_client_stats_show(struct seq_file *m, void *v)
+{
+	struct u60_live_hw_row {
+		u8 mac[ETH_ALEN];
+		u64 live_ul_bytes;
+		u64 live_dl_bytes;
+	} hw_rows[U60_MAX_CLIENT_ACCT];
+	u32 n_hw = 0, i, j;
+	struct ipa *ipa;
+	bool fnr_ok;
+	unsigned long flags;
+	u64 mono_ms = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
+
+	mutex_lock(&g_wdi3.lock);
+	ipa = g_wdi3.ipa;
+	fnr_ok = g_wdi3.fnr_stats_ready && ipa && u60_any_ipa_pm_held() &&
+		 !g_wdi3.suspended && !g_wdi3.pm_suspending;
+
+	if (fnr_ok) {
+		for (i = 0; i < U60_WDI3_MAX_BI_CONNS; i++) {
+			const struct u60_bi_conn_entry *c = &g_wdi3.bi_conns[i];
+			const u8 *raw_mac;
+			u8 mac[ETH_ALEN];
+			u64 p = 0, b = 0;
+
+			if (!c->slot_used || !c->hw_installed ||
+			    c->ul_cnt_id < U60_CNT_FLOW_BASE)
+				continue;
+			raw_mac = c->is_usb ? (is_valid_ether_addr(c->sta_mac) ?
+					       c->sta_mac : g_usb_gsi.host_mac) :
+					      c->sta_mac;
+			if (!is_valid_ether_addr(raw_mac))
+				continue;
+			if (!u60_wdi3_read_fnr_counter(ipa, c->ul_cnt_id, &p, &b) || !b)
+				continue;
+			u60_client_canonical_mac(raw_mac, mac);
+			for (j = 0; j < n_hw; j++) {
+				if (ether_addr_equal(hw_rows[j].mac, mac)) {
+					hw_rows[j].live_ul_bytes += b;
+					break;
+				}
+			}
+			if (j == n_hw && n_hw < U60_MAX_CLIENT_ACCT) {
+				ether_addr_copy(hw_rows[n_hw].mac, mac);
+				hw_rows[n_hw].live_ul_bytes = b;
+				hw_rows[n_hw].live_dl_bytes = 0;
+				n_hw++;
+			}
+		}
+
+		for (i = 0; i < U60_AP_DL_RT_MAX_SLOTS; i++) {
+			const struct u60_dl_peer_rt_slot *s = &g_wdi3.dl_rt_slots[i];
+			u8 mac[ETH_ALEN];
+			u64 p4 = 0, b4 = 0, p6 = 0, b6 = 0, db = 0;
+
+			if (!s->valid || !is_valid_ether_addr(s->sta_mac))
+				continue;
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V4(i),
+						      &p4, &b4) &&
+			    b4 > s->base_v4_bytes)
+				db += (b4 - s->base_v4_bytes);
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_DL_SLOT_V6(i),
+						      &p6, &b6) &&
+			    b6 > s->base_v6_bytes)
+				db += (b6 - s->base_v6_bytes);
+			if (!db)
+				continue;
+			u60_client_canonical_mac(s->sta_mac, mac);
+			for (j = 0; j < n_hw; j++) {
+				if (ether_addr_equal(hw_rows[j].mac, mac)) {
+					hw_rows[j].live_dl_bytes += db;
+					break;
+				}
+			}
+			if (j == n_hw && n_hw < U60_MAX_CLIENT_ACCT) {
+				ether_addr_copy(hw_rows[n_hw].mac, mac);
+				hw_rows[n_hw].live_ul_bytes = 0;
+				hw_rows[n_hw].live_dl_bytes = db;
+				n_hw++;
+			}
+		}
+
+		if (g_usb_gsi.dl_rt_valid &&
+		    is_valid_ether_addr(g_usb_gsi.dl_rt_host_mac)) {
+			u8 mac[ETH_ALEN];
+			u64 p4 = 0, b4 = 0, p6 = 0, b6 = 0, db = 0;
+
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V4_OFFLOAD,
+						      &p4, &b4) &&
+			    b4 > g_usb_gsi.base_dl_v4_bytes)
+				db += (b4 - g_usb_gsi.base_dl_v4_bytes);
+			if (u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V6_OFFLOAD,
+						      &p6, &b6) &&
+			    b6 > g_usb_gsi.base_dl_v6_bytes)
+				db += (b6 - g_usb_gsi.base_dl_v6_bytes);
+			if (db) {
+				u60_client_canonical_mac(g_usb_gsi.dl_rt_host_mac, mac);
+				for (j = 0; j < n_hw; j++) {
+					if (ether_addr_equal(hw_rows[j].mac, mac)) {
+						hw_rows[j].live_dl_bytes += db;
+						break;
+					}
+				}
+				if (j == n_hw && n_hw < U60_MAX_CLIENT_ACCT) {
+					ether_addr_copy(hw_rows[n_hw].mac, mac);
+					hw_rows[n_hw].live_ul_bytes = 0;
+					hw_rows[n_hw].live_dl_bytes = db;
+					n_hw++;
+				}
+			}
+		}
+	}
+	mutex_unlock(&g_wdi3.lock);
+
+	seq_printf(m, "mono_ms %llu\n", (unsigned long long)mono_ms);
+
+	spin_lock_irqsave(&g_cli_acct.lock, flags);
+	for (j = 0; j < n_hw; j++)
+		(void)u60_client_acct_get_locked(hw_rows[j].mac, true);
+
+	for (i = 0; i < U60_MAX_CLIENT_ACCT; i++) {
+		struct u60_client_acct_entry *e = &g_cli_acct.entries[i];
+		u64 live_ul = 0, live_dl = 0, hw_ul, hw_dl, tot_dl, tot_up;
+
+		if (!e->used)
+			continue;
+		for (j = 0; j < n_hw; j++) {
+			if (ether_addr_equal(hw_rows[j].mac, e->mac)) {
+				live_ul = hw_rows[j].live_ul_bytes;
+				live_dl = hw_rows[j].live_dl_bytes;
+				break;
+			}
+		}
+		if (fnr_ok) {
+			hw_ul = e->retired_hw_ul_bytes + live_ul;
+			hw_dl = e->retired_hw_dl_bytes + live_dl;
+			if (hw_ul > e->max_hw_ul_bytes)
+				e->max_hw_ul_bytes = hw_ul;
+			else
+				hw_ul = e->max_hw_ul_bytes;
+			if (hw_dl > e->max_hw_dl_bytes)
+				e->max_hw_dl_bytes = hw_dl;
+			else
+				hw_dl = e->max_hw_dl_bytes;
+		} else {
+			hw_ul = max(e->max_hw_ul_bytes, e->retired_hw_ul_bytes);
+			hw_dl = max(e->max_hw_dl_bytes, e->retired_hw_dl_bytes);
+		}
+		tot_dl = hw_dl + e->sw_dl_bytes;
+		tot_up = hw_ul + e->sw_ul_bytes;
+		seq_printf(m, "%pM %llu %llu %llu %llu %llu %llu\n",
+			   e->mac,
+			   (unsigned long long)tot_dl,
+			   (unsigned long long)tot_up,
+			   (unsigned long long)hw_dl,
+			   (unsigned long long)hw_ul,
+			   (unsigned long long)e->sw_dl_bytes,
+			   (unsigned long long)e->sw_ul_bytes);
+	}
+	spin_unlock_irqrestore(&g_cli_acct.lock, flags);
+	return 0;
+}
+
+static int u60_client_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, u60_client_stats_show, NULL);
+}
+
+static const struct file_operations u60_client_stats_dbg_fops = {
+	.owner		= THIS_MODULE,
+	.open		= u60_client_stats_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static const struct proc_ops u60_client_stats_proc_ops = {
+	.proc_open	= u60_client_stats_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 {
 	INIT_WORK(&g_wdi3.peer_purge_work, u60_wdi3_peer_purge_work_fn);
@@ -6512,10 +7022,23 @@ void ipa_u60_wdi3_on_ipa_ready(struct ipa *ipa)
 		if (!flow_indr_dev_register(u60_wdi3_flow_indr_cb, &g_wdi3))
 			g_wdi3.ft_indr_registered = true;
 	}
+	if (!g_wdi3.br_nf_registered) {
+		if (!nf_register_net_hooks(&init_net, u60_br_nf_ops,
+					   ARRAY_SIZE(u60_br_nf_ops)))
+			g_wdi3.br_nf_registered = true;
+	}
 	if (!g_wdi3.dbg_stats_file)
 		g_wdi3.dbg_stats_file = debugfs_create_file("ipa_wdi3_stats", 0444,
 							    NULL, NULL,
 							    &u60_wdi3_stats_fops);
+	if (!g_wdi3.dbg_client_stats_file)
+		g_wdi3.dbg_client_stats_file = debugfs_create_file(
+			"ipa_client_stats", 0444, NULL, NULL,
+			&u60_client_stats_dbg_fops);
+	if (!g_wdi3.proc_client_stats && init_net.proc_net)
+		g_wdi3.proc_client_stats = proc_create(
+			"u60_client_stats", 0444, init_net.proc_net,
+			&u60_client_stats_proc_ops);
 	if (!g_wdi3.dbg_ctrl_file)
 		g_wdi3.dbg_ctrl_file = debugfs_create_file("ipa_wdi3_ctrl", 0200,
 							   NULL, NULL,
@@ -6627,6 +7150,11 @@ void ipa_u60_wdi3_on_ipa_teardown(struct ipa *ipa)
 		unregister_pm_notifier(&g_wdi3.pm_nb);
 		WRITE_ONCE(g_wdi3.pm_nb_registered, false);
 	}
+	if (READ_ONCE(g_wdi3.br_nf_registered)) {
+		nf_unregister_net_hooks(&init_net, u60_br_nf_ops,
+					ARRAY_SIZE(u60_br_nf_ops));
+		WRITE_ONCE(g_wdi3.br_nf_registered, false);
+	}
 	if (READ_ONCE(g_wdi3.ft_indr_registered)) {
 		flow_indr_dev_unregister(u60_wdi3_flow_indr_cb, &g_wdi3, NULL);
 		WRITE_ONCE(g_wdi3.ft_indr_registered, false);
@@ -6659,6 +7187,12 @@ void ipa_u60_wdi3_on_ipa_teardown(struct ipa *ipa)
 	g_wdi3.fnr_stats_ready = false;
 	g_wdi3.ipa_ready = false;
 	g_wdi3.ipa = NULL;
+	if (g_wdi3.proc_client_stats && init_net.proc_net) {
+		proc_remove(g_wdi3.proc_client_stats);
+		g_wdi3.proc_client_stats = NULL;
+	}
+	debugfs_remove(g_wdi3.dbg_client_stats_file);
+	g_wdi3.dbg_client_stats_file = NULL;
 	debugfs_remove(g_wdi3.dbg_ctrl_file);
 	g_wdi3.dbg_ctrl_file = NULL;
 	debugfs_remove(g_wdi3.dbg_stats_file);
@@ -7465,6 +7999,20 @@ static int u60_usb_ensure_dl_route_locked(struct ipa *ipa,
 	if (ret)
 		return ret;
 
+	if (g_usb_gsi.dl_rt_valid &&
+	    !ether_addr_equal(g_usb_gsi.dl_rt_host_mac, host_mac))
+		u60_client_retire_usb_dl_locked(ipa);
+	if (!g_usb_gsi.dl_rt_valid ||
+	    !ether_addr_equal(g_usb_gsi.dl_rt_host_mac, host_mac)) {
+		u64 up4 = 0, ub4 = 0, up6 = 0, ub6 = 0;
+
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V4_OFFLOAD,
+						&up4, &ub4);
+		(void)u60_wdi3_read_fnr_counter(ipa, U60_CNT_USB_DL_V6_OFFLOAD,
+						&up6, &ub6);
+		g_usb_gsi.base_dl_v4_bytes = ub4;
+		g_usb_gsi.base_dl_v6_bytes = ub6;
+	}
 	ether_addr_copy(g_usb_gsi.dl_rt_host_mac, host_mac);
 	ether_addr_copy(g_usb_gsi.dl_rt_dev_mac, eff_dev_mac);
 	g_usb_gsi.dl_rt_proto = proto;
@@ -7582,6 +8130,7 @@ static void u60_usb_gsi_purge_usb_flows_locked(void)
 			u60_wdi3_teardown_bi_conn_hw_locked(c, &bi_changed);
 		memset(c, 0, sizeof(*c));
 	}
+	u60_client_retire_usb_dl_locked(g_wdi3.ipa);
 	g_usb_gsi.dl_rt_valid = false;
 	if (g_wdi3.ipa && g_usb_gsi.pm_held && !g_wdi3.suspended)
 		(void)u60_usb_commit_ep0_filters_locked(g_wdi3.ipa);

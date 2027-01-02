@@ -29,13 +29,27 @@ let test = ARGV[2], cmd = ARGV[0], apn = 'private.example', slot = test == 'inte
 if (test == 'blank') apn = '';
 if (test == 'reserved') apn = 'ims.mnc001';
 function readActiveSimIdentity(fast) { return {iccid: '22222222222222222222', slot, carrier: 'test'}; }
-function simToken(s) { return test == 'swap' ? '33333333333333333333' : '22222222222222222222'; }
+function simToken(s) {
+    if (test == 'flight_before') fs.writefile('airplane-mode.enabled', '1');
+    if (test == 'call_before') fs.writefile('u60-voice-state.json', '{"call_state":"incoming"}');
+    return test == 'swap' ? '33333333333333333333' : '22222222222222222222';
+}
 function sq(s) { return s; }
 function safe_json_obj(s) { return s ? json(s) : {}; }
 function trigger_slow_refresh() {}
 function spawn_detached(s, p) { fs.writefile('restart', 'yes'); return 0; }
-function plmnAT(s) { return test == 'timeout' ? '' : `+CGDCONT: 1,"IPV4V6","${apn}"`; }
 function sh(s) {
+    if (s == '/usr/sbin/u60-nas-ctl at AT+CGDCONT?')
+        return sprintf('%J', { ok: true, response: test == 'timeout' ? '' : `+CGDCONT: 1,"IPV4V6","${apn}"\nOK` });
+    if (index(s, '/usr/sbin/u60-nas-ctl at AT+CFUN=') == 0) {
+        let mode = substr(s, -1);
+        if (!json(fs.readfile('last')).pending_reattach_iccid) die('pending cleared before AT');
+        if (test == 'ack_failed' && mode == '1') fs.mkdir('./last.tmp.fixture');
+        fs.writefile('calls', (fs.readfile('calls') || '') + mode);
+        if (test == 'flight_mid') fs.writefile('airplane-mode.enabled', '1');
+        let result = test == 'error' + mode ? 'ERROR' : 'OK';
+        return sprintf('%J', { ok: true, response: `AT+CFUN=${mode}\n${result}` });
+    }
     if (s == '/usr/sbin/u60-sim current') return slot;
     if (index(s,'uim-read-ef') >= 0) return '';
     if (index(s,'--wds-get-lte-attach') >= 0) return "Current list: '1'";
@@ -54,11 +68,13 @@ function sh(s) {
     die('Unexpected command');
 }
 '''
+fixture += section("function plmnAT(", "function readPlmnSelection(")
 fixture += section("function apnProfilePlan(", "function readNasMode(")
 fixture += section("function decodeEfIccid(", "function simCarrierFromSlot(")
 fixture += section("function normalizeApnEntry(", "function changeMode(")
 handlers = section("} else if (cmd == 'apn-sync')", "} else if (cmd == 'modem-bands')")
-fixture += "if (false) {\n" + handlers.replace("/tmp/", "./").replace("/data/openwrt-custom/state/", "./") + "}\n"
+fixture += "if (false) {\n" + handlers + "}\n"
+fixture = fixture.replace("/tmp/", "./").replace("/data/openwrt-custom/state/", "./").replace("sleep(1000)", "sleep(1)")
 
 
 def run(case="", cfg=LEGACY, payload=RESET, cmd="apn-set"):
@@ -66,7 +82,7 @@ def run(case="", cfg=LEGACY, payload=RESET, cmd="apn-set"):
         d = Path(tmp)
         (d / "cfg").write_text(json.dumps(cfg))
         (d / "fixture.uc").write_text(fixture)
-        args = [cmd, json.dumps(payload) if cmd == "apn-set" else "--consume-reattach", case]
+        args = [cmd, json.dumps(payload) if cmd == "apn-set" else "", case]
         # apn-sync treats ARGV[2] as a possible previous ICCID. Case labels are not ICCIDs.
         out = subprocess.run(["ucode", "fixture.uc", *args], cwd=d, text=True, capture_output=True, timeout=5)
         if not out.stdout.strip():
@@ -76,6 +92,48 @@ def run(case="", cfg=LEGACY, payload=RESET, cmd="apn-set"):
 
 
 class TestAuto(unittest.TestCase):
+    def test_reattach_pending(self):
+        for case, calls in [("active", ""), ("flight", ""), ("data_off", ""), ("busy", ""),
+                            ("swap", ""), ("flight_before", ""), ("call_before", ""),
+                            ("flight_mid", "4"), ("error4", "41"), ("error1", "41"),
+                            ("ack_failed", "41"), ("normal", "41")]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "fixture.uc").write_text(fixture)
+                (d / "cfg").write_text(json.dumps(LEGACY))
+                (d / "last").write_text(json.dumps(dict(iccid=B, pending_reattach_iccid=B)))
+
+                def sync(event, option="--reattach"):
+                    out = subprocess.check_output(["ucode", "fixture.uc", "apn-sync", option, event],
+                                                  cwd=d, text=True, timeout=5)
+                    pending = json.loads((d / "last").read_text())["pending_reattach_iccid"]
+                    self.assertEqual(json.loads(out)["reattach_needed"], bool(pending))
+                    return pending
+
+                # Background sync must not send CFUN or lose a pending reattach.
+                self.assertEqual(sync("normal", ""), B)
+                self.assertEqual(sync("normal", "--consume-reattach"), B)
+                if case == "active":
+                    (d / "u60-voice-state.json").write_text(json.dumps({"call_state": "active"}))
+                if case == "flight":
+                    (d / "airplane-mode.enabled").touch()
+                if case == "data_off":
+                    (d / "mobile-data.disabled").touch()
+                if case == "busy":
+                    (d / "u60-at.lock").mkdir()
+                self.assertEqual(sync(case), "" if case == "normal" else B)
+                sent = d / "calls"
+                self.assertEqual(sent.read_text() if sent.exists() else "", calls)
+                for flag in ["u60-voice-state.json", "airplane-mode.enabled", "mobile-data.disabled"]:
+                    (d / flag).unlink(missing_ok=True)
+                if case == "busy":
+                    (d / "u60-at.lock").rmdir()
+                if case == "ack_failed":
+                    (d / "last.tmp.fixture").rmdir()
+                self.assertEqual(sync("normal"), "")
+                self.assertEqual(sync("normal"), "")
+                self.assertEqual(sent.read_text(), calls if case == "normal" else calls + "41")
+
     def test_reset_orphan(self):
         reply, cfg, write, last = run()
         self.assertEqual(write, "\n")

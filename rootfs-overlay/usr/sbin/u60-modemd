@@ -297,6 +297,10 @@ function decode_sms_pdu_summary(hex_str) {
 
 // Persistent state across loop ticks
 let prev_rx = null, prev_tx = null, prev_net_ms = 0;
+let prev_sw_rx = null, prev_sw_tx = null, prev_sw_ms = 0;
+let prev_hw_rx = null, prev_hw_tx = null, prev_hw_ms = 0;
+let g_last_hw_rx_bps = 0, g_last_hw_tx_bps = 0;
+let g_last_ipa_hw_ms = 0;
 let prev_cpu_total = 0, prev_cpu_idle = 0;
 let prev_iccid = null;
 let g_sim_ef_ticks = 0;
@@ -3366,48 +3370,49 @@ function read_ipa_tether_hwstats() {
 	return { rx_b, tx_b, rx_p, tx_p };
 }
 
-function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
+function poll_ipa_accel_state(wan_if, ui_active, mono_s, sample_ms) {
 	let dev_st = fs.stat('/dev/ipa');
 	let nat_st = fs.stat('/dev/ipaNatTable');
 	let is_ml_ipa = !dev_st && fs.access('/sys/class/net/rmnet_ipa0');
 	let enabled = !fs.access('/data/openwrt-custom/state/ipa-accel.disabled');
 	if (is_ml_ipa) {
-		if (ui_active || g_last_ipa_hw_s == 0 || (mono_s - g_last_ipa_hw_s) >= 15 || mono_s < g_last_ipa_hw_s) {
-			g_last_ipa_hw_s = mono_s;
-			let ipa_rx = +read_num('/sys/class/net/rmnet_ipa0/statistics/rx_bytes', 0);
-			let ipa_tx = +read_num('/sys/class/net/rmnet_ipa0/statistics/tx_bytes', 0);
-			let ipa_rx_p = +read_num('/sys/class/net/rmnet_ipa0/statistics/rx_packets', 0);
-			let ipa_tx_p = +read_num('/sys/class/net/rmnet_ipa0/statistics/tx_packets', 0);
-			let wdi_rx = 0, wdi_tx = 0, wdi_rx_p = 0, wdi_tx_p = 0;
-			let hw_v4_f = 0, hw_v6_f = 0;
-			let wraw = fs.readfile('/sys/kernel/debug/ipa_wdi3_stats') || '';
-			if (wraw != '') {
-				for (let wln in split(wraw, '\n')) {
-					let wm;
-					if ((wm = match(wln, /^hw_fnr_dl_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
-						wdi_rx_p += +wm[1];
-						wdi_rx += +wm[2];
-					} else if ((wm = match(wln, /^hw_fnr_ul_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
-						let tm = match(wln, /total_pkts=([0-9]+)\s+total_bytes=([0-9]+)/);
-						wdi_tx_p += +(tm ? tm[1] : wm[1]);
-						wdi_tx += +(tm ? tm[2] : wm[2]);
-					} else if ((wm = match(wln, /^active_(bi_v4_conns|ul_v4_flows):\s+([0-9]+)/))) {
-						hw_v4_f += +wm[2];
-					} else if ((wm = match(wln, /^active_(bi_v6_conns|ul_v6_flows):\s+([0-9]+)/))) {
-						hw_v6_f += +wm[2];
-					}
+		// In-memory sysfs/debugfs reads (0 process forks): always sample synchronously with sw_rx_b/sw_tx_b
+		// so transitioning from idle/screen-off to active UI never divides a 15s HW delta by a 2s SW window.
+		g_last_ipa_hw_s = mono_s;
+		g_last_ipa_hw_ms = sample_ms || now_monotonic_ms();
+		let ipa_rx = +read_num('/sys/class/net/rmnet_ipa0/statistics/rx_bytes', 0);
+		let ipa_tx = +read_num('/sys/class/net/rmnet_ipa0/statistics/tx_bytes', 0);
+		let ipa_rx_p = +read_num('/sys/class/net/rmnet_ipa0/statistics/rx_packets', 0);
+		let ipa_tx_p = +read_num('/sys/class/net/rmnet_ipa0/statistics/tx_packets', 0);
+		let wdi_rx = 0, wdi_tx = 0, wdi_rx_p = 0, wdi_tx_p = 0;
+		let hw_v4_f = 0, hw_v6_f = 0;
+		let wraw = fs.readfile('/sys/kernel/debug/ipa_wdi3_stats') || '';
+		if (wraw != '') {
+			for (let wln in split(wraw, '\n')) {
+				let wm;
+				if ((wm = match(wln, /^hw_fnr_dl_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
+					wdi_rx_p += +wm[1];
+					wdi_rx += +wm[2];
+				} else if ((wm = match(wln, /^hw_fnr_ul_v[46]_offload:\s+pkts=([0-9]+)\s+bytes=([0-9]+)/))) {
+					let tm = match(wln, /total_pkts=([0-9]+)\s+total_bytes=([0-9]+)/);
+					wdi_tx_p += +(tm ? tm[1] : wm[1]);
+					wdi_tx += +(tm ? tm[2] : wm[2]);
+				} else if ((wm = match(wln, /^active_(bi_v4_conns|ul_v4_flows):\s+([0-9]+)/))) {
+					hw_v4_f += +wm[2];
+				} else if ((wm = match(wln, /^active_(bi_v6_conns|ul_v6_flows):\s+([0-9]+)/))) {
+					hw_v6_f += +wm[2];
 				}
 			}
-			g_ipa_hw_rx = ipa_rx + wdi_rx;
-			g_ipa_hw_tx = ipa_tx + wdi_tx;
-			g_ipa_hw_rx_pkts = ipa_rx_p + wdi_rx_p;
-			g_ipa_hw_tx_pkts = ipa_tx_p + wdi_tx_p;
-			g_wdi3_only_rx = wdi_rx;
-			g_wdi3_only_tx = wdi_tx;
-			g_ipa_offload_flows = enabled ? (hw_v4_f + hw_v6_f) : 0;
-			g_ipa_v4_flows = enabled ? hw_v4_f : 0;
-			g_ipa_v6_flows = enabled ? hw_v6_f : 0;
 		}
+		g_ipa_hw_rx = ipa_rx + wdi_rx;
+		g_ipa_hw_tx = ipa_tx + wdi_tx;
+		g_ipa_hw_rx_pkts = ipa_rx_p + wdi_rx_p;
+		g_ipa_hw_tx_pkts = ipa_tx_p + wdi_tx_p;
+		g_wdi3_only_rx = wdi_rx;
+		g_wdi3_only_tx = wdi_tx;
+		g_ipa_offload_flows = enabled ? (hw_v4_f + hw_v6_f) : 0;
+		g_ipa_v4_flows = enabled ? hw_v4_f : 0;
+		g_ipa_v6_flows = enabled ? hw_v6_f : 0;
 		return {
 			supported: true,
 			enabled,
@@ -3427,7 +3432,8 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 			hw_rx_bytes: g_ipa_hw_rx,
 			hw_tx_bytes: g_ipa_hw_tx,
 			hw_rx_pkts: g_ipa_hw_rx_pkts,
-			hw_tx_pkts: g_ipa_hw_tx_pkts
+			hw_tx_pkts: g_ipa_hw_tx_pkts,
+			hw_sample_ms: g_last_ipa_hw_ms
 		};
 	}
 	let supported = !!(dev_st && dev_st.type == 'char' && nat_st && nat_st.type == 'char' &&
@@ -3452,6 +3458,7 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 		let iv = ui_active ? 2 : 30;
 		if (g_last_ipa_hw_s == 0 || (mono_s - g_last_ipa_hw_s) >= iv || mono_s < g_last_ipa_hw_s) {
 			g_last_ipa_hw_s = mono_s;
+			g_last_ipa_hw_ms = sample_ms || now_monotonic_ms();
 			let st = read_ipa_tether_hwstats();
 			if (st) {
 				if (st.rx_b >= g_ipa_hw_rx) g_ipa_hw_rx = st.rx_b;
@@ -3473,7 +3480,8 @@ function poll_ipa_accel_state(wan_if, ui_active, mono_s) {
 		hw_rx_bytes: g_ipa_hw_rx,
 		hw_tx_bytes: g_ipa_hw_tx,
 		hw_rx_pkts: g_ipa_hw_rx_pkts,
-		hw_tx_pkts: g_ipa_hw_tx_pkts
+		hw_tx_pkts: g_ipa_hw_tx_pkts,
+		hw_sample_ms: g_last_ipa_hw_ms
 	};
 }
 
@@ -3486,19 +3494,37 @@ function build_full_state(ui_active) {
 	// WAN interface stats & live bps (software RMNET + IPAv6.0 WDI3 hardware offload bytes)
 	let env5g = read_live_5g_env();
 	let wan_if = (env5g.iface == 'rmnet_eth0') ? 'rmnet_eth0' : 'rmnet_data0';
-	let ipa_st = poll_ipa_accel_state(wan_if, ui_active, mono_s);
+	let ipa_st = poll_ipa_accel_state(wan_if, ui_active, mono_s, t_ms);
 	let sw_rx_b = read_num(`/sys/class/net/${wan_if}/statistics/rx_bytes`, 0);
 	let sw_tx_b = read_num(`/sys/class/net/${wan_if}/statistics/tx_bytes`, 0);
-	let rx_b = ipa_st.kernel_native ? (sw_rx_b + (ipa_st.wdi3_rx_bytes || 0)) : (sw_rx_b + ipa_st.hw_rx_bytes);
-	let tx_b = ipa_st.kernel_native ? (sw_tx_b + (ipa_st.wdi3_tx_bytes || 0)) : (sw_tx_b + ipa_st.hw_tx_bytes);
-	let rx_bps = 0, tx_bps = 0;
-	if (prev_rx != null && t_ms > prev_net_ms) {
-		let dt_s = (t_ms - prev_net_ms) / 1000.0;
-		if (dt_s > 0.05) {
-			if (rx_b >= prev_rx) rx_bps = int(((rx_b - prev_rx) * 8) / dt_s);
-			if (tx_b >= prev_tx) tx_bps = int(((tx_b - prev_tx) * 8) / dt_s);
+	let hw_rx_b = ipa_st.kernel_native ? (ipa_st.wdi3_rx_bytes || 0) : (ipa_st.hw_rx_bytes || 0);
+	let hw_tx_b = ipa_st.kernel_native ? (ipa_st.wdi3_tx_bytes || 0) : (ipa_st.hw_tx_bytes || 0);
+	let rx_b = sw_rx_b + hw_rx_b;
+	let tx_b = sw_tx_b + hw_tx_b;
+	let sw_rx_bps = 0, sw_tx_bps = 0;
+	if (prev_sw_rx != null && t_ms > prev_sw_ms) {
+		let dt_sw_s = (t_ms - prev_sw_ms) / 1000.0;
+		if (dt_sw_s > 0.05) {
+			if (sw_rx_b >= prev_sw_rx) sw_rx_bps = int(((sw_rx_b - prev_sw_rx) * 8) / dt_sw_s);
+			if (sw_tx_b >= prev_sw_tx) sw_tx_bps = int(((sw_tx_b - prev_sw_tx) * 8) / dt_sw_s);
 		}
 	}
+	prev_sw_rx = sw_rx_b; prev_sw_tx = sw_tx_b; prev_sw_ms = t_ms;
+
+	let hw_ms = ipa_st.hw_sample_ms || t_ms;
+	if (prev_hw_rx == null || hw_rx_b < prev_hw_rx || hw_tx_b < prev_hw_tx) {
+		prev_hw_rx = hw_rx_b; prev_hw_tx = hw_tx_b; prev_hw_ms = hw_ms;
+		g_last_hw_rx_bps = 0; g_last_hw_tx_bps = 0;
+	} else if (hw_ms > prev_hw_ms) {
+		let dt_hw_s = (hw_ms - prev_hw_ms) / 1000.0;
+		if (dt_hw_s > 0.05) {
+			g_last_hw_rx_bps = int(((hw_rx_b - prev_hw_rx) * 8) / dt_hw_s);
+			g_last_hw_tx_bps = int(((hw_tx_b - prev_hw_tx) * 8) / dt_hw_s);
+		}
+		prev_hw_rx = hw_rx_b; prev_hw_tx = hw_tx_b; prev_hw_ms = hw_ms;
+	}
+	let rx_bps = sw_rx_bps + g_last_hw_rx_bps;
+	let tx_bps = sw_tx_bps + g_last_hw_tx_bps;
 	prev_rx = rx_b; prev_tx = tx_b; prev_net_ms = t_ms;
 	g_live_wan_bps = rx_bps + tx_bps;
 
@@ -3750,7 +3776,9 @@ function build_full_state(ui_active) {
 
 	// Wi-Fi live snapshot via u60-wifi-mgr (polled every 6s when active, or 0 forks when idle-sleeping)
 	if (!cached_wifi || ARGV[0] == '--once' || force_wifi_refresh) {
-		cached_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status --daemon'), {});
+		let fresh_wifi = safe_json(sh('/usr/sbin/u60-wifi-mgr status --daemon'), null);
+		if (fresh_wifi && fresh_wifi.ok) cached_wifi = fresh_wifi;
+		else if (!cached_wifi) cached_wifi = {};
 		force_wifi_refresh = false;
 	}
 	let wj = cached_wifi;
@@ -3997,7 +4025,7 @@ function build_full_state(ui_active) {
 		let keep_wifi_always_on = any_radio_en && (wifi_idle_off_min <= 0);
 		let has_ipa_ready = fs.access('/dev/ipa') || fs.access('/sys/class/net/rmnet_ipa0') ||
 		                    fs.access('/sys/class/net/ipa') || fs.access('/sys/class/net/rmnet_data0');
-		let three_idle_ok = has_ipa_ready && (w_cli == 0) &&
+		let three_idle_ok = !!(wj && wj.ok) && has_ipa_ready && (w_cli == 0) &&
 		                    !scr_is_on &&
 		                    !has_usb_any &&
 		                    !keep_wifi_always_on &&

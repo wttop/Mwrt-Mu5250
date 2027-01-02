@@ -1036,6 +1036,27 @@ body.cb-has-dash .main-right > header::after {
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
+.cb-client-rates {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding-left: 23.5px;
+	margin-top: 1px;
+	font-size: 12px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	color: var(--cb-text-2);
+	white-space: nowrap;
+}
+.cb-client-rates.hidden {
+	display: none;
+}
+.cb-client-rate-dl.is-active {
+	color: var(--cb-green, #10b981);
+}
+.cb-client-rate-ul.is-active {
+	color: var(--cb-blue, #3b82f6);
+}
 
 /* Clean Wireless & Interface Rows */
 .cb-list { margin: 0; padding: 0; list-style: none; }

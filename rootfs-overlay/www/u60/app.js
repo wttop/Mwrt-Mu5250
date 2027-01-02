@@ -1028,6 +1028,45 @@
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
+  const clientRatesTrack = { monoMs: 0, byMac: {} };
+
+  function updateClientRatesFromState(st) {
+    if (!st || typeof st !== 'object') return;
+    const cs = st.client_stats;
+    let monoMs = Number((cs && cs.mono_ms) || (st.wifi && st.wifi.client_stats_ms) || 0);
+    const curMap = {};
+    if (cs && cs.macs && typeof cs.macs === 'object') {
+      Object.keys(cs.macs).forEach(k => {
+        const pair = cs.macs[k];
+        if (Array.isArray(pair) && pair.length >= 2) {
+          curMap[String(k).toLowerCase()] = { downBytes: Number(pair[0] || 0), upBytes: Number(pair[1] || 0) };
+        }
+      });
+    } else if (st.wifi && Array.isArray(st.wifi.clients) && monoMs > 0) {
+      st.wifi.clients.forEach(c => {
+        if (c && c.mac && (c.down_bytes != null || c.up_bytes != null)) {
+          curMap[String(c.mac).toLowerCase()] = { downBytes: Number(c.down_bytes || 0), upBytes: Number(c.up_bytes || 0) };
+        }
+      });
+    }
+    if (!(monoMs > 0)) return;
+    const dtMs = clientRatesTrack.monoMs > 0 ? (monoMs - clientRatesTrack.monoMs) : 0;
+    if (clientRatesTrack.monoMs > 0 && dtMs > 0 && dtMs < 400) return;
+    const nextByMac = {};
+    Object.keys(curMap).forEach(mac => {
+      const cur = curMap[mac];
+      const old = clientRatesTrack.byMac[mac];
+      let downBps = 0, upBps = 0;
+      if (old && dtMs >= 400 && dtMs <= 30000 && cur.downBytes >= old.downBytes && cur.upBytes >= old.upBytes) {
+        downBps = Math.round(((cur.downBytes - old.downBytes) * 8000) / dtMs);
+        upBps = Math.round(((cur.upBytes - old.upBytes) * 8000) / dtMs);
+      }
+      nextByMac[mac] = { downBytes: cur.downBytes, upBytes: cur.upBytes, downBps, upBps };
+    });
+    clientRatesTrack.monoMs = monoMs;
+    clientRatesTrack.byMac = nextByMac;
+  }
+
   function fmtBps(bps) {
     bps = Number(bps || 0);
     if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' Gbps';
@@ -1465,7 +1504,7 @@
       const arfcnNum = c && c.arfcn ? c.arfcn : (isPcc && m.arfcn ? m.arfcn : 0);
       const arfcnVal = arfcnNum ? String(arfcnNum) : '-';
       const bwNum = c && c.bandwidth_mhz ? c.bandwidth_mhz : (isPcc && rawList.length <= 1 && m.bandwidth_mhz ? m.bandwidth_mhz : 0);
-      const bwHtml = bwNum ? (esc(String(bwNum)) + 'M<span class="ca-bw-hz">hz</span>') : '-';
+      const bwHtml = bwNum ? (esc(String(bwNum)) + 'M') : '-';
 
       const rawRsrp = (c && c.rsrp != null) ? c.rsrp : (isPcc ? m.rsrp : null);
       const rawRsrq = (c && c.rsrq != null) ? c.rsrq : (isPcc ? m.rsrq : null);
@@ -3180,15 +3219,25 @@
         ? `<div class="muted">暂无有线或无线终端接入</div>`
         : list.map(c => {
             const bLbl = c.wired ? ((c.band && c.band !== '有线') ? c.band : (c.usb_proto || (wf && wf.usb_protocol) || 'USB-CDC-NCM')) : (c.band || 'Wi-Fi');
+            const phyMbps = Number(c.tx_mbps || 0) || Number(c.rx_mbps || 0) || Number(c.rate_mbps || 0);
             const rLbl = c.wired
               ? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + (c.rate_mbps || 480) + ' Mbps'))
-              : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (c.tx_mbps || 0) + ' Mbps');
-            return `<div class="row-between" style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.12);">
-              <div>
-                <div style="font-weight:700;font-size:13.5px;">${esc(c.hostname || (c.wired ? (bLbl + ' 终端') : '无线终端'))}</div>
+              : ((c.signal_dbm != null ? c.signal_dbm + ' dBm · ' : '') + (phyMbps > 0 ? (phyMbps + ' Mbps') : '速率同步中'));
+            const macLc = String(c.mac || '').toLowerCase();
+            const trk = clientRatesTrack.byMac[macLc];
+            const dBps = trk ? trk.downBps : Number(c.down_bps || 0);
+            const uBps = trk ? trk.upBps : Number(c.up_bps || 0);
+            return `<div class="row-between" style="padding:8px 0;border-top:1px solid rgba(148,163,184,0.12);gap:8px;">
+              <div style="min-width:0;">
+                <div style="font-weight:700;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.hostname || (c.wired ? (bLbl + ' 终端') : '无线终端'))}</div>
                 <div class="muted" style="font-size:12px;">${esc(c.ip || '--')} · <span style="font-family:monospace;">${esc(c.mac || '--')}</span></div>
+                <div style="font-size:12px;font-weight:600;margin-top:3px;font-variant-numeric:tabular-nums;">
+                  <span style="color:${dBps >= 1000 ? 'var(--c-ok)' : 'var(--sub)'};">↓ ${esc(fmtBps(dBps))}</span>
+                  <span class="muted" style="margin:0 5px;">·</span>
+                  <span style="color:${uBps >= 1000 ? '#3b82f6' : 'var(--sub)'};">↑ ${esc(fmtBps(uBps))}</span>
+                </div>
               </div>
-              <div style="text-align:right;">
+              <div style="text-align:right;flex:none;">
                 <span class="badge ${c.wired ? 'b-blue' : 'b-green'}">${esc(bLbl)}</span>
                 <div class="muted" style="font-size:11.5px;margin-top:3px;">${esc(rLbl)}</div>
               </div>
@@ -5855,6 +5904,7 @@
         smsPendingReload = true;
       }
 
+      updateClientRatesFromState(st);
       updateHeader(st);
       updateCallFloat();
       updateHubBadgesLive();

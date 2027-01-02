@@ -76,6 +76,63 @@ function bandShortName(bandKey) {
 	return '5G';
 }
 
+function fmtClientLiveBps(bps) {
+	bps = Math.max(0, Number(bps || 0));
+	if (bps >= 1e9) return (bps / 1e9).toFixed(2) + ' Gbps';
+	if (bps >= 1e6) return (bps / 1e6).toFixed(bps >= 1e8 ? 0 : (bps >= 1e7 ? 1 : 2)) + ' Mbps';
+	if (bps >= 1e3) return (bps / 1e3).toFixed(1) + ' Kbps';
+	return Math.round(bps) + ' bps';
+}
+
+var gWifiClientRates = {
+	monoMs: 0,
+	byMac: {}
+};
+
+function updateWifiClientRatesRaw(raw) {
+	if (typeof raw !== 'string' || !raw) return;
+	var monoMs = 0;
+	var curMap = {};
+	raw.split('\n').forEach(function(ln) {
+		var s = ln.trim();
+		if (!s) return;
+		var m = s.match(/^mono_ms\s+(\d+)/);
+		if (m) {
+			monoMs = Number(m[1]);
+			return;
+		}
+		m = s.match(/^([0-9a-fA-F:]{17})\s+(\d+)\s+(\d+)/);
+		if (m) {
+			curMap[m[1].toLowerCase()] = {
+				downBytes: Number(m[2]),
+				upBytes: Number(m[3])
+			};
+		}
+	});
+	if (!(monoMs > 0)) return;
+	var dtMs = gWifiClientRates.monoMs > 0 ? (monoMs - gWifiClientRates.monoMs) : 0;
+	if (gWifiClientRates.monoMs > 0 && dtMs > 0 && dtMs < 500) return;
+	var nextByMac = {};
+	Object.keys(curMap).forEach(function(mac) {
+		var cur = curMap[mac];
+		var old = gWifiClientRates.byMac[mac];
+		var downBps = 0, upBps = 0;
+		if (old && dtMs >= 500 && dtMs <= 30000 &&
+		    cur.downBytes >= old.downBytes && cur.upBytes >= old.upBytes) {
+			downBps = ((cur.downBytes - old.downBytes) * 8000) / dtMs;
+			upBps = ((cur.upBytes - old.upBytes) * 8000) / dtMs;
+		}
+		nextByMac[mac] = {
+			downBytes: cur.downBytes,
+			upBytes: cur.upBytes,
+			downBps: downBps,
+			upBps: upBps
+		};
+	});
+	gWifiClientRates.monoMs = monoMs;
+	gWifiClientRates.byMac = nextByMac;
+}
+
 function isWifiMloMode(wf) {
 	var rep = (wf && wf.repeater) || {};
 	var repOn = !!(rep.enabled && rep.ssid);
@@ -233,27 +290,40 @@ return view.extend({
 				E('th', { 'class': 'th' }, [ 'MAC 地址' ]),
 				E('th', { 'class': 'th' }, [ '连接方式' ]),
 				E('th', { 'class': 'th' }, [ '信号强度' ]),
-				E('th', { 'class': 'th' }, [ '协商速率' ])
+				E('th', { 'class': 'th' }, [ '协商速率' ]),
+				E('th', { 'class': 'th' }, [ '实时速率 (下行 / 上行)' ])
 			])
 		]);
 		if (clients.length === 0) {
 			cliTbl.appendChild(E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td', 'colspan': '6' }, [ '当前暂无已连接终端' ])
+				E('td', { 'class': 'td', 'colspan': '7' }, [ '当前暂无已连接终端' ])
 			]));
 		} else {
 			clients.forEach(function(c) {
 				var sigStr = c.wired ? '有线直连' : (c.signal_dbm + ' dBm');
+				var txR = Number(c.tx_mbps || 0);
+				var rxR = Number(c.rx_mbps || 0);
+				var bestR = txR > 0 ? txR : (rxR > 0 ? rxR : Number(c.rate_mbps || 0));
 				var rateStr = c.wired
 					? (c.rate_mbps >= 1000 ? ('USB ' + (c.rate_mbps / 1000) + ' Gbps') : ('USB ' + c.rate_mbps + ' Mbps'))
-					: (c.tx_mbps + ' / ' + c.rx_mbps + ' Mbps');
+					: ((txR > 0 && rxR > 0) ? (txR + ' / ' + rxR + ' Mbps') : (bestR > 0 ? (bestR + ' Mbps') : '速率同步中'));
 				var usbLbl = (c.band && c.band !== '有线') ? c.band : (c.usb_proto || 'USB-CDC-NCM');
+				var macLc = String(c.mac || '').toLowerCase();
+				var tracked = gWifiClientRates.byMac[macLc];
+				var dBps = tracked ? tracked.downBps : Number(c.down_bps || 0);
+				var uBps = tracked ? tracked.upBps : Number(c.up_bps || 0);
 				cliTbl.appendChild(E('tr', { 'class': 'tr' }, [
 					E('td', { 'class': 'td', 'style': 'font-weight:600;' }, [ c.hostname || (c.wired ? (usbLbl + ' 终端') : '无线终端') ]),
 					E('td', { 'class': 'td' }, [ c.ip || '--' ]),
 					E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, [ c.mac || '--' ]),
 					E('td', { 'class': 'td' }, [ (c.wired ? usbLbl : c.band) + ' (' + c.iface + ')' ]),
 					E('td', { 'class': 'td' }, [ sigStr ]),
-					E('td', { 'class': 'td' }, [ rateStr ])
+					E('td', { 'class': 'td' }, [ rateStr ]),
+					E('td', { 'class': 'td', 'style': 'font-variant-numeric:tabular-nums;white-space:nowrap;' }, [
+						E('span', { 'style': 'color:' + (dBps >= 1000 ? '#10b981' : 'inherit') + ';font-weight:600;' }, [ '↓ ' + fmtClientLiveBps(dBps) ]),
+						E('span', { 'style': 'opacity:0.45;margin:0 6px;' }, [ '·' ]),
+						E('span', { 'style': 'color:' + (uBps >= 1000 ? '#3b82f6' : 'inherit') + ';font-weight:600;' }, [ '↑ ' + fmtClientLiveBps(uBps) ])
+					])
 				]));
 			});
 		}
@@ -1175,17 +1245,26 @@ return view.extend({
 		var pollTick = 0;
 		poll.add(function() {
 			pollTick++;
+			var statsP = L.resolveDefault(fs.read('/proc/net/u60_client_stats'), '');
 			if (pollTick % 15 === 0) {
-				return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'status' ]).then(function(res) {
+				return Promise.all([
+					fs.exec('/usr/sbin/u60-wifi-mgr', [ 'status' ]),
+					statsP
+				]).then(function(arr) {
+					updateWifiClientRatesRaw(arr[1]);
 					try {
-						var d = JSON.parse((res && res.stdout) || '{}');
+						var d = JSON.parse((arr[0] && arr[0].stdout) || '{}');
 						if (d && d.ok) self.refreshLiveUi(d);
 					} catch (e) {}
 				});
 			}
-			return L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}').then(function(raw) {
+			return Promise.all([
+				L.resolveDefault(fs.read('/tmp/u60-state.json'), '{}'),
+				statsP
+			]).then(function(arr) {
+				updateWifiClientRatesRaw(arr[1]);
 				try {
-					var st = JSON.parse(raw || '{}');
+					var st = JSON.parse(arr[0] || '{}');
 					var d = st && st.wifi;
 					if (d && d.ok) self.refreshLiveUi(d);
 				} catch (e) {}

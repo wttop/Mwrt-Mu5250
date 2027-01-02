@@ -12,6 +12,7 @@
 				"/proc/stat": [ "read" ],
 				"/proc/meminfo": [ "read" ],
 				"/proc/net/arp": [ "read" ],
+				"/proc/net/u60_client_stats": [ "read" ],
 				"/proc/[0-9]*/net/arp": [ "read" ],
 				"/proc/sys/net/netfilter/nf_conntrack_count": [ "read" ],
 				"/proc/sys/net/netfilter/nf_conntrack_max": [ "read" ],

@@ -1,0 +1,72 @@
+# Persist original client-supplied DHCP Option 12 hostnames per MAC so that
+# multiple same-named devices (e.g. several "iPhone" or "Watch" clients whose
+# DNS names dnsmasq deduplicates to '*' in /tmp/dhcp.leases) keep their names.
+
+u60_record_dhcp_hostname() {
+	case "${ACTION:-}" in
+		add|update) ;;
+		*) return 0 ;;
+	esac
+
+	local mac ip raw clean tmp_f persist_f ts cur_line
+	mac=$(printf '%s' "${MACADDR:-}" | tr 'A-F' 'a-f')
+	case "$mac" in
+		00:00:00:00:00:00) return 0 ;;
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+		*) return 0 ;;
+	esac
+
+	ip=$(printf '%s' "${IPADDR:-}" | tr -d ' \t\r\n')
+	raw="${DNSMASQ_SUPPLIED_HOSTNAME:-${HOSTNAME:-}}"
+	clean=$(printf '%s' "$raw" | tr -d '\r\n\t' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\.[lL][aA][nN]$//' -e 's/\.[lL][oO][cC][aA][lL]$//')
+
+	case "$clean" in
+		""|"*"|"-"|"?"|"localhost"|"LOCALHOST") return 0 ;;
+	esac
+	# Reject bare IPv4 / IPv6 literals used as hostnames
+	if printf '%s' "$clean" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9a-fA-F:]+:[0-9a-fA-F:]+$'; then
+		return 0
+	fi
+	clean=$(printf '%.64s' "$clean")
+
+	tmp_f="/tmp/u60-dhcp-names.tsv"
+	persist_f="/data/openwrt-custom/state/dhcp-hostnames.tsv"
+
+	if [ ! -f "$tmp_f" ] && [ -f "$persist_f" ]; then
+		cp -f "$persist_f" "$tmp_f" 2>/dev/null || true
+	fi
+
+	if [ -f "$tmp_f" ]; then
+		cur_line=$(awk -F '\t' -v m="$mac" '$1 == m { print $2 "\t" $3; exit }' "$tmp_f" 2>/dev/null)
+		if [ "$cur_line" = "${clean}	${ip}" ]; then
+			return 0
+		fi
+	fi
+
+	local src_f="/dev/null"
+	[ -f "$tmp_f" ] && src_f="$tmp_f"
+	ts=$(date +%s 2>/dev/null || echo 0)
+	awk -F '\t' -v m="$mac" -v h="$clean" -v ip="$ip" -v ts="$ts" '
+		BEGIN { OFS = "\t" }
+		NF >= 2 && $1 != "" && $1 != m { rows[++n] = $0 }
+		END {
+			start = (n >= 128) ? (n - 126) : 1
+			for (i = start; i <= n; i++) print rows[i]
+			print m, h, ip, ts
+		}
+	' "$src_f" 2>/dev/null > "${tmp_f}.tmp.$$" && mv -f "${tmp_f}.tmp.$$" "$tmp_f" 2>/dev/null || rm -f "${tmp_f}.tmp.$$"
+
+	if [ -d "/data/openwrt-custom/state" ] && [ -f "$tmp_f" ]; then
+		local p_host=""
+		if [ -f "$persist_f" ]; then
+			p_host=$(awk -F '\t' -v m="$mac" '$1 == m { print $2; exit }' "$persist_f" 2>/dev/null)
+		fi
+		if [ "$p_host" != "$clean" ]; then
+			cp -f "$tmp_f" "${persist_f}.tmp.$$" 2>/dev/null && mv -f "${persist_f}.tmp.$$" "$persist_f" 2>/dev/null || rm -f "${persist_f}.tmp.$$"
+		fi
+	fi
+	return 0
+}
+
+u60_record_dhcp_hostname
+unset -f u60_record_dhcp_hostname 2>/dev/null || true

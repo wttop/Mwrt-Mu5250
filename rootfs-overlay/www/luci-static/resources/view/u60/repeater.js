@@ -218,13 +218,15 @@ return view.extend({
 						E('button', {
 							'class': 'btn cbi-button cbi-button-action',
 							'click': function() {
-								document.getElementById('u60-rep-ssid').value = n.ssid;
+								var ssidEl = document.getElementById('u60-rep-ssid');
+								var prevSsid = ssidEl ? ssidEl.value : '';
+								if (ssidEl) ssidEl.value = n.ssid;
 								document.getElementById('u60-rep-enc').value = ([ 'none', 'psk2', 'sae', 'sae-mixed' ].indexOf(n.encryption) >= 0) ? n.encryption : 'sae-mixed';
 								var lockBssid = document.getElementById('u60-rep-lock-bssid');
 								document.getElementById('u60-rep-bssid').value = (lockBssid && lockBssid.checked) ? n.bssid : '';
 								var keyEl = document.getElementById('u60-rep-key');
-								if (n.encryption === 'none') keyEl.value = '';
-								else keyEl.focus();
+								if (n.encryption === 'none' || n.ssid !== prevSsid) keyEl.value = '';
+								if (n.encryption !== 'none') keyEl.focus();
 								document.getElementById('u60-rep-form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
 							}
 						}, [ '选择此网络' ])
